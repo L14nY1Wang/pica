@@ -1,0 +1,251 @@
+/* ==========================================================================
+   Plugins View & Plugin Auth Panel (CSS Module)
+   ========================================================================== */
+
+.plugin-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.plugin-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-card);
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.plugin-card.disabled {
+  opacity: 0.58;
+}
+
+.plugin-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.plugin-card-ident {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.plugin-card-name {
+  font-weight: 550;
+  font-size: 14px;
+  letter-spacing: -0.015em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---------- Plugin Auth Panel (Add / Edit Provider Modals) ---------- */
+
+.plugin-auth-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+}
+
+.plugin-auth-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.plugin-auth-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.plugin-auth-status :global(.status-dot) {
+  margin-top: 5px;
+  flex-shrink: 0;
+}
+
+.plugin-auth-status-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.plugin-auth-title {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.plugin-auth-detail {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.plugin-auth-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.plugin-auth-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.plugin-auth-feedback {
+  font-size: 11.5px;
+  line-height: 1.4;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  word-break: break-word;
+}
+
+.plugin-auth-feedback.tone-ok {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.plugin-auth-feedback.tone-danger {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.plugin-site-select {
+  height: 28px;
+  padding: 0 22px 0 8px;
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  width: auto;
+  min-width: 112px;
+}
+
+.plugin-site-select.compact {
+  height: 24px;
+  font-size: 11px;
+  min-width: 98px;
+}
+
+.plugin-accounts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
+.plugin-accounts-list.compact {
+  padding-top: 6px;
+  gap: 4px;
+}
+
+.plugin-account-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.plugin-accounts-list.compact .plugin-account-row {
+  padding: 4px 7px;
+  background: var(--surface);
+}
+
+.plugin-account-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.plugin-account-site {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+
+.plugin-account-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+
+.plugin-account-badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.plugin-account-badge.tone-ok {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.plugin-account-badge.tone-warn {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.plugin-account-badge.tone-muted {
+  color: var(--text-muted);
+  background: transparent;
+}
+
+.plugin-account-ops {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+/* ---------- Responsive Breakpoints ---------- */
+
+@media (max-width: 860px) {
+  .plugin-grid {
+    grid-template-columns: 1fr;
+  }
+}

@@ -1,0 +1,1127 @@
+/* ==========================================================================
+   Routing Domain — Unified Live Topology, Decision Ledger & Group Editor
+   ========================================================================== */
+
+.topo-panel-head {
+  flex-wrap: nowrap;
+  gap: 14px;
+}
+
+.topo-head-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.topo-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.topo-live-dot {
+  position: relative;
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-subtle);
+  flex-shrink: 0;
+}
+
+.topo-live-dot.is-live {
+  background: var(--ok);
+}
+
+.topo-live-dot.is-live::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  background: var(--ok);
+  opacity: 0.28;
+  animation: topoLivePulse 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@keyframes topoLivePulse {
+  0% { transform: scale(0.65); opacity: 0.36; }
+  70% { transform: scale(1.65); opacity: 0; }
+  100% { transform: scale(1.65); opacity: 0; }
+}
+
+.topo-head-right {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+.topo-summary {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.flow-canvas {
+  position: relative;
+  padding: 20px 24px 26px;
+  background: var(--surface);
+}
+
+.topo-canvas-empty {
+  padding: 36px 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  font-size: 12.5px;
+}
+
+.flow-svg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+  overflow: visible;
+}
+
+.topo-col-labels {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr) minmax(0, 1.45fr);
+  column-gap: 64px;
+  width: 100%;
+  margin-bottom: 8px;
+}
+
+.topo-col-label {
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-subtle);
+  padding-left: 2px;
+}
+
+.topo-col-label-center {
+  text-align: center;
+  padding-left: 0;
+}
+
+.flow-grid {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr) minmax(0, 1.45fr);
+  column-gap: 64px;
+  align-items: center;
+  width: 100%;
+}
+
+.flow-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  width: 100%;
+}
+
+/* Presence Enter / Exit Slots (Zero-Snap Sibling Glide) */
+.topo-slot {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 1fr;
+  min-width: 0;
+  width: 100%;
+  padding-block: 5px;
+  transition:
+    grid-template-rows 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    padding-block 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.topo-slot-inner {
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+}
+
+.topo-slot.is-entering .topo-slot-inner,
+.topo-slot.is-exiting .topo-slot-inner {
+  overflow: hidden;
+}
+
+.topo-slot.is-entering .topo-slot-inner > * {
+  animation: topoNodeEnter 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.topo-slot.is-exiting {
+  grid-template-rows: 0fr;
+  padding-block: 0;
+  pointer-events: none;
+}
+
+.topo-slot.is-exiting .topo-slot-inner > * {
+  animation: topoNodeExit 260ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+@keyframes topoNodeEnter {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes topoNodeExit {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.95) translateY(-4px);
+  }
+}
+
+/* SVG Curve Draw-In, Fade-Out & Hover Spotlight */
+.topo-edge-group {
+  transition: opacity 200ms ease;
+}
+
+.topo-edge-group.is-dimmed {
+  opacity: 0.24;
+}
+
+.topo-edge-group.is-exiting {
+  opacity: 0;
+  transition: opacity 240ms ease;
+}
+
+.topo-edge-path {
+  transition: stroke-width 180ms ease, stroke 180ms ease;
+}
+
+.topo-edge-path.is-entering-draw {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: topoEdgeDrawIn 420ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.topo-edge-path.is-entering-fade {
+  animation: topoEdgeFadeIn 320ms ease forwards;
+}
+
+.topo-signal-pulse {
+  pointer-events: none;
+}
+
+@keyframes topoEdgeDrawIn {
+  from {
+    stroke-dashoffset: 1;
+    opacity: 0.25;
+  }
+  to {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+@keyframes topoEdgeFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* Topology Cards (Sources, Central pica Hub, Grouped Providers) */
+.flow-node {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  min-width: 0;
+  width: 100%;
+  transition:
+    opacity 200ms ease,
+    border-color 180ms ease,
+    background 160ms ease,
+    box-shadow 180ms ease;
+}
+
+.flow-node:hover {
+  border-color: var(--border-strong);
+}
+
+.flow-node.empty {
+  justify-content: center;
+  padding: 16px;
+  background: transparent;
+  border: 1px dashed var(--border);
+  font-size: 12px;
+  color: var(--text-subtle);
+}
+
+.flow-source.is-virtual-api {
+  border-style: dashed;
+  border-color: var(--border-strong);
+  background: var(--surface-subtle);
+}
+
+.topo-api-icon-tile {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-strong);
+  background: var(--surface);
+  color: var(--text-muted);
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.flow-node-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.flow-node-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px;
+  min-width: 0;
+}
+
+.flow-node-title {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text);
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.flow-node-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  display: block;
+  margin-top: 2px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.key-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+/* Center Column: Single Iconic pica Gateway Hub (Magpie-Style) */
+.pica-hub-card {
+  width: 100%;
+  min-width: 0;
+  padding: 16px 14px 14px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1.5px solid var(--border-strong);
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  transition:
+    border-color 180ms ease,
+    box-shadow 180ms ease,
+    background 160ms ease;
+}
+
+.pica-hub-card.is-spotlight {
+  border-color: var(--text);
+  box-shadow: 0 0 0 1px var(--border-strong), var(--shadow-card);
+}
+
+.pica-hub-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pica-hub-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.pica-hub-name {
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+  color: var(--text);
+}
+
+.pica-hub-addr {
+  font-size: 11px;
+  color: var(--text-subtle);
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pica-hub-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 12px 0 10px;
+}
+
+.pica-hub-routes {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.pica-hub-passthrough {
+  text-align: center;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px dashed var(--border);
+  background: var(--surface-subtle);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.pica-hub-pill {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  transition:
+    opacity 180ms ease,
+    border-color 160ms ease,
+    background 160ms ease,
+    box-shadow 160ms ease;
+}
+
+.pica-hub-pill.is-group {
+  cursor: pointer;
+}
+
+.pica-hub-pill.is-group:hover,
+.pica-hub-pill.is-group:focus-visible {
+  border-color: var(--text);
+  background: var(--surface-hover);
+  outline: none;
+}
+
+.pica-hub-pill.is-direct {
+  border-style: dashed;
+  background: transparent;
+  cursor: default;
+}
+
+.pica-hub-pill.is-direct:hover {
+  border-color: var(--text);
+  background: var(--surface-subtle);
+}
+
+.pica-hub-pill.is-disabled {
+  opacity: 0.52;
+}
+
+.pica-hub-pill.is-dimmed {
+  opacity: 0.24;
+}
+
+.pica-hub-pill.is-spotlight {
+  border-color: var(--text);
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--border-strong);
+}
+
+.pica-hub-pill-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+}
+
+.pica-hub-pill-strat {
+  flex-shrink: 0;
+  font-size: 10px;
+  line-height: 1.35;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+}
+
+.pica-hub-pill-chev {
+  flex-shrink: 0;
+  color: var(--text-subtle);
+  opacity: 0.72;
+  transition: transform 140ms ease, color 140ms ease, opacity 140ms ease;
+}
+
+.pica-hub-pill.is-group:hover .pica-hub-pill-chev {
+  color: var(--text);
+  opacity: 1;
+  transform: translateX(1px);
+}
+
+/* Right Column: Grouped Provider Candidate Stack Cards (Magpie-Style) */
+.topo-prov-card {
+  width: 100%;
+  min-width: 0;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  transition:
+    opacity 200ms ease,
+    border-color 180ms ease,
+    background 160ms ease,
+    box-shadow 180ms ease;
+}
+
+.topo-prov-card:hover {
+  border-color: var(--border-strong);
+}
+
+.topo-prov-card.is-active {
+  border: 1.5px solid var(--text);
+}
+
+.topo-prov-card.is-disabled {
+  opacity: 0.52;
+}
+
+.topo-prov-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 12px;
+  min-width: 0;
+}
+
+.topo-prov-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.topo-prov-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.topo-usd-badge {
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+
+.topo-cand-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+}
+
+.topo-cand-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 12px;
+  min-width: 0;
+  transition: opacity 180ms ease;
+}
+
+.topo-cand-row + .topo-cand-row {
+  border-top: 1px solid var(--border);
+}
+
+.topo-cand-row.is-disabled {
+  opacity: 0.50;
+}
+
+.topo-cand-row.is-dimmed {
+  opacity: 0.30;
+}
+
+.topo-cand-line1 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.topo-cand-model-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.topo-cand-model {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.topo-cand-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.topo-cand-group-tag {
+  max-width: 86px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 10px;
+  color: var(--text-subtle);
+}
+
+.topo-hit-pill {
+  font-size: 10.5px;
+  color: var(--text-subtle);
+  white-space: nowrap;
+}
+
+.topo-cand-quota {
+  gap: 7px;
+}
+
+.topo-cand-usd {
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--text);
+}
+
+.topo-cand-pct {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.topo-cand-reset {
+  font-size: 10.5px;
+  color: var(--text-subtle);
+}
+
+/* Hover Spotlight & Live Arrival Burst */
+.flow-node.is-dimmed,
+.topo-prov-card.is-dimmed {
+  opacity: 0.24;
+}
+
+.flow-node.is-spotlight,
+.topo-prov-card.is-spotlight {
+  border-color: var(--text);
+  box-shadow: 0 0 0 1px var(--border-strong);
+}
+
+@keyframes topoLiveBurst {
+  0% {
+    box-shadow: 0 0 0 0 var(--ok-border);
+    border-color: var(--ok);
+  }
+  55% {
+    box-shadow: 0 0 0 5px var(--ok-soft);
+    border-color: var(--ok);
+  }
+  100% {
+    box-shadow: 0 0 0 8px transparent;
+  }
+}
+
+.topo-live-burst {
+  animation: topoLiveBurst 900ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Compact All-Groups Management Footer Bar */
+.topo-groups-footer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--border);
+  background: var(--panel-subtle);
+  flex-wrap: wrap;
+}
+
+.topo-footer-label {
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-subtle);
+  flex-shrink: 0;
+}
+
+.topo-group-chips {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.topo-group-chip {
+  display: inline-flex;
+  align-items: stretch;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  overflow: hidden;
+  transition: border-color 140ms ease;
+}
+
+.topo-group-chip:hover {
+  border-color: var(--border-strong);
+}
+
+.topo-group-chip.is-disabled {
+  opacity: 0.62;
+}
+
+.topo-group-chip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms ease;
+}
+
+.topo-group-chip-main:hover {
+  background: var(--surface-hover);
+}
+
+.topo-group-chip-name {
+  color: var(--text);
+}
+
+.topo-group-chip-strat {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.topo-group-chip-off {
+  font-size: 10px;
+  color: var(--text-subtle);
+  padding-left: 2px;
+}
+
+.topo-group-chip-del {
+  display: inline-grid;
+  place-items: center;
+  padding: 0 7px;
+  border: none;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-subtle);
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.topo-group-chip-del:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.ledger-empty {
+  padding: 28px 20px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+/* ==========================================================================
+   Routing Group Editor Modal
+   ========================================================================== */
+
+.strategy-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.strategy-card {
+  text-align: left;
+  padding: 10px 11px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.strategy-card:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.strategy-card.active {
+  background: var(--ink-solid);
+  border-color: var(--ink-solid);
+  color: var(--ink-solid-text);
+}
+
+.strategy-card.active .strategy-id,
+.strategy-card.active .strategy-card-desc {
+  color: var(--ink-solid-text);
+  opacity: 0.72;
+}
+
+.strategy-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.strategy-id {
+  font-size: 10px;
+  color: var(--text-subtle);
+}
+
+.strategy-card-desc {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.member-editor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.member-editor-card {
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.member-editor-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.member-editor-row :global(.select),
+.member-editor-row :global(.input) {
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.member-editor-row :global(.select) {
+  flex: 1;
+  min-width: 105px;
+}
+
+.member-kind-seg {
+  flex-shrink: 0;
+}
+
+.member-kind-seg button {
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+.member-editor-knobs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.member-key-select {
+  flex: 1;
+  min-width: 140px;
+  max-width: 250px;
+  padding: 5px 8px;
+  font-size: 11.5px;
+}
+
+.member-num-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.member-num-field :global(.input) {
+  width: 84px;
+  padding: 5px 7px;
+  font-size: 12px;
+}
+
+.member-order-btns {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.member-order-btns :global(.icon-btn) {
+  width: 24px;
+  height: 24px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.advanced-section {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.advanced-toggle {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 11px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  text-align: left;
+  color: var(--text);
+}
+
+.advanced-toggle:hover {
+  background: var(--surface-hover);
+}
+
+.advanced-toggle-left {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.advanced-toggle-title {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text);
+}
+
+.advanced-toggle-summary {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.advanced-body {
+  border-radius: 0;
+  border-top: 1px solid var(--border);
+  border-left: none;
+  border-right: none;
+  border-bottom: none;
+  background: var(--surface);
+}
+
+.range-with-num {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.range-with-num input[type='range'] {
+  flex: 1;
+  accent-color: var(--ink-solid);
+  min-width: 80px;
+}
+
+.reserve-num {
+  width: 64px;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.pace-hold-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+}
+
+.pace-hold-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.failover-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.failover-pill-group {
+  gap: 6px;
+}
+
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.filter-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.filter-chip.active {
+  background: var(--ink-solid);
+  border-color: var(--ink-solid);
+  color: var(--ink-solid-text);
+}
+
+/* ==========================================================================
+   Responsive Breakpoints & Reduced Motion
+   ========================================================================== */
+
+@media (max-width: 1120px) {
+  .topo-col-labels,
+  .flow-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr) minmax(0, 1.38fr);
+    column-gap: 40px;
+  }
+}
+
+@media (max-width: 900px) {
+  .topo-panel-head {
+    flex-wrap: wrap;
+  }
+  .topo-col-labels {
+    display: none;
+  }
+  .flow-grid {
+    grid-template-columns: 1fr;
+    gap: 18px;
+  }
+  .flow-svg {
+    display: none;
+  }
+}
+
+@media (max-width: 860px) {
+  .strategy-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .topo-live-dot.is-live::after,
+  .topo-signal-pulse {
+    display: none;
+  }
+  .topo-slot,
+  .topo-edge-group,
+  .flow-node,
+  .pica-hub-card,
+  .pica-hub-pill,
+  .topo-prov-card,
+  .topo-cand-row {
+    transition-duration: 0.01ms !important;
+  }
+  .topo-slot.is-entering .topo-slot-inner > *,
+  .topo-slot.is-exiting .topo-slot-inner > *,
+  .topo-edge-path.is-entering-draw,
+  .topo-edge-path.is-entering-fade,
+  .topo-live-burst {
+    animation: none !important;
+  }
+}

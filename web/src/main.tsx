@@ -1,7 +1,7 @@
 import { render } from 'preact';
 import { App } from './App';
 import './styles/index.css';
-import { bootstrapTokenFromHash } from './api';
+import { bootstrapTokenFromHash } from './lib/api';
 
 // Strip `#token=<key>` from the address bar before first paint.
 bootstrapTokenFromHash();

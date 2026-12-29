@@ -1,0 +1,351 @@
+/* ==========================================================================
+   Agents Feature Styles
+   ========================================================================== */
+
+.agent-rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.agent-row {
+  transition: background 0.14s ease;
+}
+
+.agent-row:hover {
+  background: var(--row-hover);
+}
+
+.agent-rows .agent-row + .agent-row {
+  border-top: 1px solid var(--border);
+}
+
+.agent-row.wired {
+  /* Marker class for wired rows */
+}
+
+.agent-row-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 15px 20px;
+  min-width: 0;
+}
+
+.agent-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.agent-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.agent-title-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.agent-name {
+  font-weight: 550;
+  font-size: 14px;
+  letter-spacing: -0.015em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agent-status-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.agent-drift-url {
+  display: inline-block;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 11px;
+}
+
+.launch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease;
+}
+
+.launch-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.agent-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.agent-picker-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.model-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  min-width: 156px;
+  max-width: 240px;
+  text-align: left;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.model-pill:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-subtle);
+}
+
+.model-pill.active {
+  border-color: var(--border-strong);
+}
+
+.model-pill-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  line-height: 1.25;
+}
+
+.model-pill-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.model-pill-chev {
+  flex-shrink: 0;
+  opacity: 0.55;
+}
+
+.agent-paths-detail {
+  padding: 10px 20px 12px 62px;
+  background: var(--panel-subtle);
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.path-bullet {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.path-dot {
+  color: var(--text-subtle);
+}
+
+.path-short {
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.yaml-pre {
+  margin: 10px 0 0;
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  font-size: 11.5px;
+  line-height: 1.55;
+  overflow-x: auto;
+  white-space: pre;
+  color: var(--text);
+}
+
+.uninstalled-section {
+  border-top: 1px solid var(--border);
+}
+
+.uninstalled-toggle {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 12px 20px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.uninstalled-toggle:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.profiles-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 20px;
+  background: var(--panel-subtle);
+  border-top: 1px solid var(--border);
+}
+
+.profiles-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+
+.profiles-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.profile-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.profiles-empty {
+  font-size: 12px;
+  color: var(--text-subtle);
+}
+
+.profile-chip-wrap {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.profile-chip {
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 9px;
+  cursor: pointer;
+}
+
+.profile-chip:hover:not(:disabled) {
+  background: var(--ink-solid);
+  color: var(--ink-solid-text);
+}
+
+.profile-chip-del {
+  border: none;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-subtle);
+  padding: 4px 6px;
+  cursor: pointer;
+  display: inline-grid;
+  place-items: center;
+}
+
+.profile-chip-del:hover:not(:disabled) {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.profiles-bar-right {
+  flex-shrink: 0;
+}
+
+.profile-capture-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.profile-capture-input {
+  width: 210px;
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
+@media (max-width: 620px) {
+  .agent-row-main {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .agent-right {
+    justify-content: space-between;
+  }
+
+  .agent-picker-group {
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .model-pill {
+    max-width: none;
+    flex: 1;
+  }
+}

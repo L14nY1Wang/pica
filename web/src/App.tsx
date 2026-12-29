@@ -1,4 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { AgentsView } from './features/agents';
+import { GatewayView } from './features/gateway';
+import { PluginsView } from './features/plugins';
+import { ProvidersView } from './features/providers';
+import { QuotasView } from './features/quotas';
+import { RedactView } from './features/redact';
+import { RoutingView } from './features/routing';
+import { SettingsModal } from './features/settings';
+import { UsageView } from './features/usage';
 import {
   ApiError,
   api,
@@ -6,40 +15,24 @@ import {
   isAbortError,
   setStoredToken,
   setUnauthorizedHandler,
-} from './api';
-import { AgentsView } from './components/AgentsView';
-import { AuthGate } from './components/AuthGate';
-import { GatewayView } from './components/GatewayView';
-import { PluginsView } from './components/PluginsView';
-import { ProvidersView } from './components/ProvidersView';
-import { QuotasView } from './components/QuotasView';
-import { RedactView } from './components/RedactView';
-import { RoutingView } from './components/RoutingView';
-import { SettingsModal } from './components/SettingsModal';
-import { ToastContainer, type ToastItem } from './components/Toast';
-import { TopBar, type NavCounts, type NavTab } from './components/TopBar';
-import { UsageView } from './components/UsageView';
-import { MoonIcon, PicaLogo, SunIcon } from './icons';
-import type { GatewayInfo, OverviewResponse } from './types';
-import { parseTabFromHash } from './utils';
+} from './lib/api';
+import { restartGatewayAndWait } from './lib/restart';
+import type { GatewayInfo, OverviewResponse } from './lib/types';
+import { parseTabFromHash } from './lib/utils/index.ts';
+import { AuthGate } from './ui/AuthGate';
+import { DesignShowcase } from './ui/DesignShowcase';
+import { MoonIcon, PicaLogo, SunIcon } from './ui/icons';
+import { StatusBannerStack, type StatusBannerItem } from './ui/StatusBanner';
+import { ToastContainer, type ToastItem } from './ui/Toast';
+import { TopBar, type NavCounts, type NavTab } from './ui/TopBar';
 
 const THEME_KEY = 'pica_theme';
 const PRIVACY_KEY = 'pica_privacy_blur';
 
-const VALID_TABS: readonly NavTab[] = [
-  'agent',
-  'providers',
-  'routing',
-  'gateway',
-  'quotas',
-  'usage',
-  'redact',
-  'plugins',
-];
+const VALID_TABS: readonly NavTab[] = import.meta.env.DEV
+  ? ['agent', 'providers', 'routing', 'gateway', 'quotas', 'usage', 'redact', 'plugins', 'design']
+  : ['agent', 'providers', 'routing', 'gateway', 'quotas', 'usage', 'redact', 'plugins'];
 
-/**
- * Defaults to Obsidian Studio Dark Mode, respecting explicit saved preference.
- */
 function resolveInitialTheme(): 'dark' | 'light' {
   try {
     const saved = localStorage.getItem(THEME_KEY);
@@ -79,6 +72,9 @@ export function App() {
   const [gateway, setGateway] = useState<GatewayInfo | null>(null);
   const [secretBackend, setSecretBackend] = useState<string>('');
   const [navCounts, setNavCounts] = useState<NavCounts>({});
+  const [driftedAgentsCount, setDriftedAgentsCount] = useState<number>(0);
+  const [dismissedDriftBanner, setDismissedDriftBanner] = useState<boolean>(false);
+  const [restartingGateway, setRestartingGateway] = useState<boolean>(false);
 
   const [refreshSignal, setRefreshSignal] = useState<number>(0);
   const [refreshing, setRefreshing] = useState<boolean>(false);
@@ -101,7 +97,6 @@ export function App() {
     }
   }, []);
 
-  // Sync tab with browser Back/Forward hash navigation
   useEffect(() => {
     const onHashChange = () => {
       const next = parseTabFromHash(window.location.hash, VALID_TABS, 'agent');
@@ -142,6 +137,17 @@ export function App() {
 
   const loadAuxCounts = useCallback((signal?: AbortSignal) => {
     api
+      .agents(signal)
+      .then((list) => {
+        if (signal?.aborted) return;
+        const drifted = list.filter((a) => a.wired && a.port_drifted).length;
+        setDriftedAgentsCount(drifted);
+        if (drifted === 0) setDismissedDriftBanner(false);
+      })
+      .catch(() => {
+        // ignore agent drift fetch failures
+      });
+    api
       .plugins(signal)
       .then((list) => {
         if (signal?.aborted) return;
@@ -170,12 +176,10 @@ export function App() {
       });
   }, []);
 
-  // Apply theme attribute on <html>
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
 
-  // Apply privacy blur attribute on <html>
   useEffect(() => {
     if (privacyBlur) {
       document.documentElement.dataset.privacyBlur = 'on';
@@ -218,7 +222,6 @@ export function App() {
     setShowSettings(false);
   }, []);
 
-  // Register global 401 handler
   useEffect(() => {
     setUnauthorizedHandler(() => {
       setHasToken(false);
@@ -229,7 +232,6 @@ export function App() {
     return () => setUnauthorizedHandler(null);
   }, []);
 
-  // Probe health and decide lock/connection state (hash token already bootstrapped in main.tsx)
   useEffect(() => {
     const ac = new AbortController();
 
@@ -292,7 +294,6 @@ export function App() {
         } catch (err) {
           if (ac.signal.aborted || isAbortError(err)) return;
           if (err instanceof ApiError && err.status === 0) {
-            // Preserve stored token on transient network/restart errors
             setConnectionError(err.message);
             setHealthChecked(true);
             return;
@@ -322,7 +323,6 @@ export function App() {
     };
   }, [applyOverview, loadAuxCounts, notify, initRetrySeq]);
 
-  // Refresh overview & sidebar counts on manual refresh or unlock without preloaded overview
   useEffect(() => {
     if (locked || connectionError) return;
     if (refreshSignal === 0 && overviewLoadedRef.current) return;
@@ -388,7 +388,17 @@ export function App() {
     setRefreshSignal((v) => v + 1);
   }, []);
 
-  // Tab-scoped stable refreshing callbacks so unmounting/switching tabs never clobbers the active tab's spinner
+  const handleBannerRestart = useCallback(async () => {
+    if (restartingGateway) return;
+    setRestartingGateway(true);
+    try {
+      await restartGatewayAndWait({ onStatus: notify });
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '重启网关失败', 'danger');
+      setRestartingGateway(false);
+    }
+  }, [restartingGateway, notify]);
+
   const refreshHandlers = useMemo(() => {
     const map = {} as Record<NavTab, (busy: boolean) => void>;
     for (const t of VALID_TABS) {
@@ -427,6 +437,45 @@ export function App() {
 
   const liveGatewayHost = gateway?.runtime_host || gateway?.host;
   const liveGatewayPort = gateway?.runtime_port ?? gateway?.port;
+
+  const statusBanners = useMemo<StatusBannerItem[]>(() => {
+    const items: StatusBannerItem[] = [];
+    if (gateway?.restart_required) {
+      items.push({
+        id: 'restart-required',
+        tone: 'warn',
+        title: '网关监听配置已修改，重启后生效',
+        detail: `已保存 ${gateway.host}:${gateway.port}，当前仍运行在 ${liveGatewayHost}:${liveGatewayPort}`,
+        actionLabel: restartingGateway ? '重启中…' : '立即重启',
+        actionDisabled: restartingGateway,
+        onAction: () => {
+          void handleBannerRestart();
+        },
+      });
+    }
+    if (driftedAgentsCount > 0 && !dismissedDriftBanner && tab !== 'agent') {
+      items.push({
+        id: 'agent-port-drift',
+        tone: 'warn',
+        title: `${driftedAgentsCount} 个已接入 Agent 端口漂移`,
+        detail: '本地配置文件仍指向旧网关地址，建议同步到当前监听端口。',
+        actionLabel: '前往同步',
+        onAction: () => setTab('agent'),
+        onDismiss: () => setDismissedDriftBanner(true),
+      });
+    }
+    return items;
+  }, [
+    gateway,
+    liveGatewayHost,
+    liveGatewayPort,
+    restartingGateway,
+    handleBannerRestart,
+    driftedAgentsCount,
+    dismissedDriftBanner,
+    tab,
+    setTab,
+  ]);
 
   if (!healthChecked) {
     return (
@@ -506,6 +555,8 @@ export function App() {
       />
 
       <main class="workspace">
+        <StatusBannerStack items={statusBanners} />
+
         {tab === 'agent' && (
           <AgentsView
             onNotify={notify}
@@ -575,6 +626,13 @@ export function App() {
             refreshSignal={refreshSignal}
             onRefreshingChange={refreshHandlers.plugins}
             onCountChange={handlePluginsCountChange}
+          />
+        )}
+        {import.meta.env.DEV && tab === 'design' && (
+          <DesignShowcase
+            theme={theme}
+            onToggleTheme={toggleTheme}
+            onNotify={notify}
           />
         )}
       </main>
