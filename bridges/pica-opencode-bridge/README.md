@@ -1,0 +1,58 @@
+# `pica-opencode-bridge`
+
+Standalone optional `pica-plugin` bridge adapting the `@opencode-ai/plugin` **Provider `auth` subset** (`auth.methods` + `auth.loader(getAuth, provider) -> { apiKey, baseURL, fetch }`) for `pica` over JSON-RPC 2.0 NDJSON stdio (`http.fetch` / `http.chunk`).
+
+- **Zero dependencies**: Pure Node.js 20+ ESM using only built-in `node:*` modules (`node_modules` and `npm install` are never used).
+- **Explicit local paths only**: Rejects remote URLs (`http:`, `https:`), package specifiers (`npm:`), `file:` URLs, and `..` relative traversal.
+- **Isolated `0700` / `0600` credential store**: Stores `opencode-auth.json` keyed by `auth.provider` with `0700` directory and atomic `0600` file permissions. Never reads or writes `~/.config/opencode/`.
+
+## Usage with `pica`
+
+```sh
+# 1. Ensure executable bit (already set in git)
+chmod +x bridges/pica-opencode-bridge/bin/pica-opencode-bridge.mjs
+
+# 2. Register with pica (SHA-256 computed & pinned automatically)
+pica plugin add opencode-myprovider \
+  "$(pwd)/bridges/pica-opencode-bridge/bin/pica-opencode-bridge.mjs" \
+  --arg --plugin --arg /abs/path/to/local-opencode-plugin.mjs \
+  --providers myprovider \
+  --enable
+
+# 3. Probe manifest & auth status
+pica plugin probe opencode-myprovider
+
+# 4. Authenticate (API key or OAuth code/auto)
+pica plugin login opencode-myprovider --api-key "<KEY>"
+# or two-step OAuth code flow:
+pica plugin login opencode-myprovider
+pica plugin login opencode-myprovider --code "<AUTH_CODE>"
+```
+
+## CLI Options
+
+| Flag | Description |
+| :--- | :--- |
+| `--plugin <path>` | Explicit local path to the OpenCode plugin `.mjs`/`.js` file (required unless set in `bridge.json`). |
+| `--id <plugin_id>` | Plugin ID override (defaults to `PICA_PLUGIN_ID` or `pica-opencode-bridge`). |
+| `--provider <id>` | Fallback provider ID if `auth.provider` is omitted by the plugin. |
+| `--state-dir <path>` | Explicit directory for `opencode-auth.json` (overrides `$PICA_HOME`, `$XDG_CONFIG_HOME`, `~/.config`). |
+| `--config <path>` | Optional JSON config file providing `{ plugin, id, provider, stateDir }`. |
+
+## State Directory Precedence
+
+1. `--state-dir <path>`
+2. `$PICA_HOME/plugins/<plugin_id>`
+3. `$XDG_CONFIG_HOME/pica-plugins/<plugin_id>`
+4. `~/.config/pica-plugins/<plugin_id>`
+
+## Compatibility Boundary
+
+- **Supported**: `auth.provider`, `auth.methods` (`type: "api"` and `type: "oauth"` `code`/`auto`), `auth.loader(getAuth, provider)` returning `{ apiKey?, baseURL?, fetch? }`, and `provider.models` population for `models.list`.
+- **Unsupported (ignored / no-op)**: OpenCode TUI hooks (`tui`), custom tools (`tool`), editor event hooks (`event`), and automatic `npm install`.
+
+## Running Tests
+
+```sh
+cd bridges/pica-opencode-bridge && node --test 'test/*.test.mjs'
+```
