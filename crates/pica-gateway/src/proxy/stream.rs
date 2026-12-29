@@ -192,7 +192,8 @@ async fn run_sse_pump(
     );
 
     let idle_timeout = Duration::from_secs(params.timeout_secs.max(1));
-    let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
+    let idle_sleep = tokio::time::sleep(idle_timeout);
+    tokio::pin!(idle_sleep);
     let mut keepalive = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive.tick().await; // consume immediate initial tick
@@ -210,7 +211,7 @@ async fn run_sse_pump(
                 client_closed = true;
                 break 'pump;
             }
-            _ = tokio::time::sleep_until(idle_deadline) => {
+            _ = &mut idle_sleep => {
                 let kind_label = if is_plugin { "plugin" } else { "upstream" };
                 pump_err = Some(PumpError::StreamFailure {
                     status_code: None,
@@ -227,7 +228,7 @@ async fn run_sse_pump(
                     client_closed = true;
                     break 'pump;
                 }
-                // Intentionally do NOT reset `idle_deadline` on keepalive pings.
+                // Intentionally do NOT reset `idle_sleep` on keepalive pings.
                 continue 'pump;
             }
             step = next_source_step(&mut params.source) => step,
@@ -251,7 +252,9 @@ async fn run_sse_pump(
                 events,
                 flush_tool_idx,
             } => {
-                idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                idle_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + idle_timeout);
                 keepalive.reset();
 
                 if !emit_events_batch(

@@ -1,10 +1,13 @@
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, Utc};
-use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
+use rusqlite::{
+    params, params_from_iter, types::Value as SqlValue, Connection, OpenFlags, OptionalExtension,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
@@ -15,6 +18,19 @@ const MAX_PREFIX_HINT_CHARS: usize = 16;
 const MAX_MEDIAN_SAMPLES: usize = 10_000;
 const DEDUP_WINDOW_SECS: i64 = 30;
 const DEDUP_LOOKBACK_SECS: i64 = 600;
+const READ_POOL_SIZE: usize = 4;
+
+const INSERT_REQUEST_SQL: &str = "INSERT OR REPLACE INTO requests (
+    id, ts, client_key_id, provider_id, model_id, group_id, protocol,
+    status_code, input_tokens, output_tokens, cache_read_tokens,
+    cache_write_tokens, reasoning_tokens, cost_usd, latency_ms,
+    ttft_ms, redacted_count, streamed, error_kind, agent_id
+ ) VALUES (
+    ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+    ?8, ?9, ?10, ?11,
+    ?12, ?13, ?14, ?15,
+    ?16, ?17, ?18, ?19, ?20
+ )";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS requests (
@@ -125,7 +141,9 @@ fn init_schema(conn: &Connection) -> Result<()> {
     }
 
     conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_requests_agent_ts ON requests(agent_id, ts);",
+        "CREATE INDEX IF NOT EXISTS idx_requests_agent_ts ON requests(agent_id, ts);
+         CREATE INDEX IF NOT EXISTS idx_requests_client_ts_budget
+             ON requests(client_key_id, ts, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens);",
     )
     .map_err(db_err)?;
 
@@ -323,6 +341,10 @@ fn db_err(e: rusqlite::Error) -> CoreError {
     CoreError::Database(e.to_string())
 }
 
+fn from_sql_err(e: rusqlite::types::FromSqlError) -> CoreError {
+    CoreError::Database(e.to_string())
+}
+
 /// Aggregated per-provider usage breakdown.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderUsageStat {
@@ -470,13 +492,21 @@ pub struct RedactionSummary {
 }
 
 /// Thread-safe local SQLite usage, quota, and redaction-audit store.
+///
+/// File-backed databases open in WAL mode with a dedicated writer connection plus a pool of
+/// read-only connections so management/budget reads never stall concurrent proxy writes.
 pub struct UsageDb {
     conn: Mutex<Connection>,
+    read_conns: Vec<Mutex<Connection>>,
+    read_rr: AtomicUsize,
+    budget_dirty_gen: AtomicU64,
 }
 
 impl std::fmt::Debug for UsageDb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UsageDb").finish_non_exhaustive()
+        f.debug_struct("UsageDb")
+            .field("read_pool_size", &self.read_conns.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -501,6 +531,18 @@ impl UsageDb {
         .map_err(db_err)?;
         init_schema(&conn)?;
 
+        // Open independent read-only connections to leverage SQLite WAL concurrent readers
+        // without contending on the single writer connection mutex.
+        let read_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut read_conns = Vec::with_capacity(READ_POOL_SIZE);
+        for _ in 0..READ_POOL_SIZE {
+            let rconn = Connection::open_with_flags(path, read_flags).map_err(db_err)?;
+            rconn
+                .execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")
+                .map_err(db_err)?;
+            read_conns.push(Mutex::new(rconn));
+        }
+
         // Ensure main db and WAL sidecars carry 0600 permissions if present.
         set_file_perms_0600(path)?;
         for suffix in ["-wal", "-shm"] {
@@ -514,6 +556,9 @@ impl UsageDb {
 
         Ok(Self {
             conn: Mutex::new(conn),
+            read_conns,
+            read_rr: AtomicUsize::new(0),
+            budget_dirty_gen: AtomicU64::new(0),
         })
     }
 
@@ -528,71 +573,109 @@ impl UsageDb {
         init_schema(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            read_conns: Vec::new(),
+            read_rr: AtomicUsize::new(0),
+            budget_dirty_gen: AtomicU64::new(0),
         })
     }
 
-    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+    /// Monotonic generation counter bumped whenever `requests` budget-relevant rows are written
+    /// directly via [`Self::record_request`], [`Self::record_requests_batch`], or pruned via
+    /// [`Self::prune_older_than`]. Used by gateway-side budget caches for immediate invalidation.
+    pub fn budget_dirty_generation(&self) -> u64 {
+        self.budget_dirty_gen.load(Ordering::Acquire)
+    }
+
+    fn lock_write_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.conn
             .lock()
             .map_err(|_| CoreError::Config("usage db mutex poisoned".to_string()))
     }
 
+    fn lock_read_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        let len = self.read_conns.len();
+        if len == 0 {
+            return self.lock_write_conn();
+        }
+        let start = self.read_rr.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            match self.read_conns[idx].try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(CoreError::Config("usage db read mutex poisoned".to_string()));
+                }
+            }
+        }
+        self.read_conns[start]
+            .lock()
+            .map_err(|_| CoreError::Config("usage db read mutex poisoned".to_string()))
+    }
+
     pub fn record_request(&self, rec: &UsageRecord) -> Result<()> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT OR REPLACE INTO requests (
-                id, ts, client_key_id, provider_id, model_id, group_id, protocol,
-                status_code, input_tokens, output_tokens, cache_read_tokens,
-                cache_write_tokens, reasoning_tokens, cost_usd, latency_ms,
-                ttft_ms, redacted_count, streamed, error_kind, agent_id
-             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                ?8, ?9, ?10, ?11,
-                ?12, ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19, ?20
-             )",
-            params![
-                rec.id,
-                format_ts(rec.ts),
-                rec.client_key_id,
-                rec.provider_id,
-                rec.model_id,
-                rec.group_id,
-                rec.protocol,
-                i64::from(rec.status_code),
-                rec.input_tokens as i64,
-                rec.output_tokens as i64,
-                rec.cache_read_tokens as i64,
-                rec.cache_write_tokens as i64,
-                rec.reasoning_tokens as i64,
-                rec.cost_usd,
-                rec.latency_ms as i64,
-                rec.ttft_ms.map(|v| v as i64),
-                i64::from(rec.redacted_count),
-                i64::from(rec.streamed),
-                rec.error_kind,
-                rec.agent_id,
-            ],
-        ).map_err(db_err)?;
+        let conn = self.lock_write_conn()?;
+        let mut stmt = conn.prepare_cached(INSERT_REQUEST_SQL).map_err(db_err)?;
+        exec_insert_request(&mut stmt, rec)?;
+        if rec.client_key_id.is_some() {
+            self.budget_dirty_gen.fetch_add(1, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Inserts a batch of request usage records in a single SQLite transaction.
+    pub fn record_requests_batch(&self, records: &[UsageRecord]) -> Result<()> {
+        self.record_requests_batch_with_dirty(records, true)
+    }
+
+    /// Inserts a batch of request usage records in a single SQLite transaction, optionally
+    /// skipping the `budget_dirty_gen` bump when the caller updates its in-memory budget cache
+    /// directly after commit.
+    pub fn record_requests_batch_with_dirty(
+        &self,
+        records: &[UsageRecord],
+        bump_budget_dirty: bool,
+    ) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_write_conn()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        let mut has_client_key = false;
+        {
+            let mut stmt = tx.prepare_cached(INSERT_REQUEST_SQL).map_err(db_err)?;
+            for rec in records {
+                if rec.client_key_id.is_some() {
+                    has_client_key = true;
+                }
+                exec_insert_request(&mut stmt, rec)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        if bump_budget_dirty && has_client_key {
+            self.budget_dirty_gen.fetch_add(1, Ordering::Release);
+        }
         Ok(())
     }
 
     pub fn record_redaction_event(&self, ev: &RedactionEventRecord) -> Result<i64> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_write_conn()?;
         let safe_hint: String = ev.prefix_hint.chars().take(MAX_PREFIX_HINT_CHARS).collect();
-        conn.execute(
-            "INSERT INTO redaction_events (
-                ts, request_id, kind, action, value_len, prefix_hint
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                format_ts(ev.ts),
-                ev.request_id,
-                ev.kind,
-                ev.action,
-                i64::from(ev.value_len),
-                safe_hint,
-            ],
-        )
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO redaction_events (
+                    ts, request_id, kind, action, value_len, prefix_hint
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .map_err(db_err)?;
+        stmt.execute(params![
+            format_ts(ev.ts),
+            ev.request_id,
+            ev.kind,
+            ev.action,
+            i64::from(ev.value_len),
+            safe_hint,
+        ])
         .map_err(db_err)?;
         Ok(conn.last_insert_rowid())
     }
@@ -602,7 +685,7 @@ impl UsageDb {
         if events.is_empty() {
             return Ok(());
         }
-        let mut conn = self.lock_conn()?;
+        let mut conn = self.lock_write_conn()?;
         let tx = conn.transaction().map_err(db_err)?;
         {
             let mut stmt = tx
@@ -631,30 +714,33 @@ impl UsageDb {
     }
 
     pub fn upsert_quota(&self, signal: &QuotaSignal) -> Result<()> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO quota_snapshots (
-                member_key, window_name, remaining_pct, resets_at, remaining_usd, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(member_key, window_name) DO UPDATE SET
-                remaining_pct = excluded.remaining_pct,
-                resets_at = excluded.resets_at,
-                remaining_usd = excluded.remaining_usd,
-                updated_at = excluded.updated_at",
-            params![
-                signal.member_key,
-                signal.window_name,
-                signal.remaining_pct,
-                signal.resets_at.map(format_ts),
-                signal.remaining_usd,
-                format_ts(signal.updated_at),
-            ],
-        ).map_err(db_err)?;
+        let conn = self.lock_write_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO quota_snapshots (
+                    member_key, window_name, remaining_pct, resets_at, remaining_usd, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(member_key, window_name) DO UPDATE SET
+                    remaining_pct = excluded.remaining_pct,
+                    resets_at = excluded.resets_at,
+                    remaining_usd = excluded.remaining_usd,
+                    updated_at = excluded.updated_at",
+            )
+            .map_err(db_err)?;
+        stmt.execute(params![
+            signal.member_key,
+            signal.window_name,
+            signal.remaining_pct,
+            signal.resets_at.map(format_ts),
+            signal.remaining_usd,
+            format_ts(signal.updated_at),
+        ])
+        .map_err(db_err)?;
         Ok(())
     }
 
     pub fn list_quotas(&self) -> Result<Vec<QuotaSignal>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT member_key, window_name, remaining_pct, resets_at, remaining_usd, updated_at
              FROM quota_snapshots
@@ -718,7 +804,7 @@ impl UsageDb {
 
         let since_str = format_ts(since);
         let (total_events, unique_requests, by_kind, day_rows) = {
-            let conn = self.lock_conn()?;
+            let conn = self.lock_read_conn()?;
 
             let (total, unique): (i64, i64) = conn
                 .query_row(
@@ -802,19 +888,21 @@ impl UsageDb {
         client_key_id: &str,
         since_utc: DateTime<Utc>,
     ) -> Result<(f64, u64)> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let since_str = format_ts(since_utc);
-        let row: Option<(f64, i64)> = conn
-            .query_row(
+        let mut stmt = conn
+            .prepare_cached(
                 "SELECT
                     COALESCE(SUM(cost_usd), 0.0),
                     COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0)
                  FROM requests
                  WHERE client_key_id = ?1 AND ts >= ?2",
-                params![client_key_id, since_str],
-                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional().map_err(db_err)?;
+            .map_err(db_err)?;
+        let row: Option<(f64, i64)> = stmt
+            .query_row(params![client_key_id, since_str], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(db_err)?;
         let (cost, tokens) = row.unwrap_or((0.0, 0));
         Ok((cost, tokens.max(0) as u64))
     }
@@ -827,19 +915,12 @@ impl UsageDb {
         day_since: DateTime<Utc>,
         month_since: DateTime<Utc>,
     ) -> Result<ClientKeyUsageSnapshot> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let day_str = format_ts(day_since);
         let month_str = format_ts(month_since);
 
-        let (
-            today_cost_usd,
-            today_tokens,
-            today_requests,
-            month_cost_usd,
-            month_tokens,
-            last_used_raw,
-        ): (f64, i64, i64, f64, i64, Option<String>) = conn
-            .query_row(
+        let mut stmt = conn
+            .prepare_cached(
                 "SELECT
                     COALESCE(SUM(CASE WHEN ts >= ?2 THEN cost_usd ELSE 0.0 END), 0.0),
                     COALESCE(SUM(CASE WHEN ts >= ?2 THEN input_tokens + output_tokens + cache_read_tokens + cache_write_tokens ELSE 0 END), 0),
@@ -849,18 +930,27 @@ impl UsageDb {
                     MAX(ts)
                  FROM requests
                  WHERE client_key_id = ?1",
-                params![client_key_id, day_str, month_str],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                },
             )
+            .map_err(db_err)?;
+
+        let (
+            today_cost_usd,
+            today_tokens,
+            today_requests,
+            month_cost_usd,
+            month_tokens,
+            last_used_raw,
+        ): (f64, i64, i64, f64, i64, Option<String>) = stmt
+            .query_row(params![client_key_id, day_str, month_str], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
             .map_err(db_err)?;
 
         let last_used_at = match last_used_raw {
@@ -879,17 +969,19 @@ impl UsageDb {
     }
 
     pub fn recent_requests(&self, limit: usize) -> Result<Vec<UsageRecord>> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT
-                id, ts, client_key_id, provider_id, model_id, group_id, protocol,
-                status_code, input_tokens, output_tokens, cache_read_tokens,
-                cache_write_tokens, reasoning_tokens, cost_usd, latency_ms,
-                ttft_ms, redacted_count, streamed, error_kind, agent_id
-             FROM requests
-             ORDER BY ts DESC
-             LIMIT ?1",
-        ).map_err(db_err)?;
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT
+                    id, ts, client_key_id, provider_id, model_id, group_id, protocol,
+                    status_code, input_tokens, output_tokens, cache_read_tokens,
+                    cache_write_tokens, reasoning_tokens, cost_usd, latency_ms,
+                    ttft_ms, redacted_count, streamed, error_kind, agent_id
+                 FROM requests
+                 ORDER BY ts DESC
+                 LIMIT ?1",
+            )
+            .map_err(db_err)?;
 
         let rows = stmt.query_map(params![limit as i64], row_to_usage_record).map_err(db_err)?;
         collect_usage_records(rows)
@@ -900,13 +992,15 @@ impl UsageDb {
         &self,
         request_id: &str,
     ) -> Result<Vec<RedactionEventRecord>> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, ts, request_id, kind, action, value_len, prefix_hint
-             FROM redaction_events
-             WHERE request_id = ?1
-             ORDER BY id ASC",
-        ).map_err(db_err)?;
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, ts, request_id, kind, action, value_len, prefix_hint
+                 FROM redaction_events
+                 WHERE request_id = ?1
+                 ORDER BY id ASC",
+            )
+            .map_err(db_err)?;
         let rows = stmt.query_map(params![request_id], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -922,13 +1016,15 @@ impl UsageDb {
     }
 
     pub fn recent_redactions(&self, limit: usize) -> Result<Vec<RedactionEventRecord>> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, ts, request_id, kind, action, value_len, prefix_hint
-             FROM redaction_events
-             ORDER BY ts DESC, id DESC
-             LIMIT ?1",
-        ).map_err(db_err)?;
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, ts, request_id, kind, action, value_len, prefix_hint
+                 FROM redaction_events
+                 ORDER BY ts DESC, id DESC
+                 LIMIT ?1",
+            )
+            .map_err(db_err)?;
 
         let rows = stmt.query_map(params![limit as i64], |row| {
             Ok((
@@ -950,7 +1046,7 @@ impl UsageDb {
     ///
     /// Returns the total number of rows removed across all three tables.
     pub fn prune_older_than(&self, days: u32) -> Result<u64> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_write_conn()?;
         let clamped_days = i64::from(days.min(36_500));
         let cutoff = Utc::now() - Duration::days(clamped_days);
         let cutoff_str = format_ts(cutoff);
@@ -971,13 +1067,18 @@ impl UsageDb {
             )
             .map_err(db_err)?;
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        if req_deleted > 0 {
+            self.budget_dirty_gen.fetch_add(1, Ordering::Release);
+        }
         Ok((req_deleted + ev_deleted + local_deleted) as u64)
     }
 
     /// Lists cached local session files as `path -> (mtime_ns, size_bytes)` for incremental sync.
     pub fn list_local_session_files(&self) -> Result<HashMap<String, (i64, u64)>> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare("SELECT path, mtime_ns, size_bytes FROM local_session_files").map_err(db_err)?;
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached("SELECT path, mtime_ns, size_bytes FROM local_session_files")
+            .map_err(db_err)?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -1001,7 +1102,7 @@ impl UsageDb {
         updates: &[(LocalSessionFileRow, Vec<LocalSessionCallRow>)],
         deleted_paths: &[String],
     ) -> Result<(usize, usize)> {
-        let mut conn = self.lock_conn()?;
+        let mut conn = self.lock_write_conn()?;
         let scanned_at = format_ts(Utc::now());
         let tx = conn.transaction().map_err(db_err)?;
 
@@ -1028,7 +1129,7 @@ impl UsageDb {
 
     /// Returns `(scanned_files_count, max_scanned_at, distinct_agent_ids)` for cached local files.
     pub fn local_session_scan_meta(&self) -> Result<(u64, Option<DateTime<Utc>>, Vec<String>)> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         local_session_scan_meta_conn(&conn)
     }
 
@@ -1036,8 +1137,9 @@ impl UsageDb {
     /// returning combined summary (with side-by-side `source_breakdown`), continuous time series,
     /// and recent records scoped to `scope`.
     ///
-    /// Releases the SQLite connection lock immediately after SQL reads finish so deduplication,
-    /// aggregation, bucketing, and top-K recent selection run lock-free.
+    /// Uses the read-only WAL connection pool so concurrent proxy writes are never stalled.
+    /// When no local session rows require deduplication, aggregates gateway rows via a single
+    /// streaming zero-allocation pass instead of materializing all `UsageRecord` structs in RAM.
     pub fn usage_combined(
         &self,
         since: DateTime<Utc>,
@@ -1067,7 +1169,33 @@ impl UsageDb {
             agents_detected,
             event_redactions,
         ) = {
-            let conn = self.lock_conn()?;
+            let conn = self.lock_read_conn()?;
+
+            let raw_locals = if has_gateway_only_filter {
+                Vec::new()
+            } else {
+                load_raw_local_calls(&conn, &since_str, filter)?
+            };
+
+            let (scanned_files, last_scan_at, agents_detected) =
+                local_session_scan_meta_conn(&conn)?;
+
+            // Fast path: when no local session calls require deduplication against gateway rows,
+            // aggregate directly while streaming SQLite rows without materializing `Vec<UsageRecord>`.
+            if raw_locals.is_empty() {
+                return usage_combined_gateway_only_fast(
+                    &conn,
+                    since,
+                    &since_str,
+                    bucket_hours,
+                    recent_limit,
+                    scope,
+                    filter,
+                    scanned_files,
+                    last_scan_at,
+                    agents_detected,
+                );
+            }
 
             let gw_all = if push_gw_sql_filter {
                 let (gw_where, gw_values) = build_filter_where(&gw_since_str, filter);
@@ -1088,7 +1216,7 @@ impl UsageDb {
                 collect_usage_records(gw_rows)?
             } else {
                 let mut gw_stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT
                             id, ts, client_key_id, provider_id, model_id, group_id, protocol,
                             status_code, input_tokens, output_tokens, cache_read_tokens,
@@ -1105,113 +1233,7 @@ impl UsageDb {
                 collect_usage_records(gw_rows)?
             };
 
-            let raw_locals = if has_gateway_only_filter {
-                Vec::new()
-            } else {
-                let (local_where, local_values) = build_local_filter_where(&since_str, filter);
-                let local_sql = format!(
-                    "SELECT
-                        id, ts, agent_id, provider_id, model_id,
-                        input_tokens, output_tokens, cache_read_tokens,
-                        cache_write_tokens, reasoning_tokens, cost_usd,
-                        latency_ms, ttft_ms
-                     FROM local_session_calls
-                     WHERE {local_where} AND via_pica = 0
-                     ORDER BY ts ASC"
-                );
-                let mut local_stmt = conn.prepare(&local_sql).map_err(db_err)?;
-                let local_rows = local_stmt
-                    .query_map(params_from_iter(local_values.iter()), |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, String>(3)?,
-                            row.get::<_, String>(4)?,
-                            row.get::<_, i64>(5)?,
-                            row.get::<_, i64>(6)?,
-                            row.get::<_, i64>(7)?,
-                            row.get::<_, i64>(8)?,
-                            row.get::<_, i64>(9)?,
-                            row.get::<_, f64>(10)?,
-                            row.get::<_, i64>(11)?,
-                            row.get::<_, Option<i64>>(12)?,
-                        ))
-                    })
-                    .map_err(db_err)?;
-
-                let mut out = Vec::new();
-                for row in local_rows {
-                    let (
-                        id,
-                        ts_str,
-                        agent_id,
-                        provider_id,
-                        model_id,
-                        input_tokens,
-                        output_tokens,
-                        cache_read_tokens,
-                        cache_write_tokens,
-                        reasoning_tokens,
-                        cost_usd,
-                        latency_ms,
-                        ttft_ms,
-                    ) = row.map_err(db_err)?;
-                    out.push(UsageRecord {
-                        id,
-                        ts: parse_ts(&ts_str)?,
-                        client_key_id: None,
-                        provider_id,
-                        model_id,
-                        group_id: None,
-                        protocol: "local_session".to_string(),
-                        status_code: 200,
-                        input_tokens: input_tokens.max(0) as u64,
-                        output_tokens: output_tokens.max(0) as u64,
-                        cache_read_tokens: cache_read_tokens.max(0) as u64,
-                        cache_write_tokens: cache_write_tokens.max(0) as u64,
-                        reasoning_tokens: reasoning_tokens.max(0) as u64,
-                        cost_usd,
-                        latency_ms: latency_ms.max(0) as u64,
-                        ttft_ms: ttft_ms.map(|v| v.max(0) as u64),
-                        redacted_count: 0,
-                        streamed: false,
-                        error_kind: None,
-                        agent_id: if agent_id.trim().is_empty() {
-                            None
-                        } else {
-                            Some(agent_id)
-                        },
-                        source: Some("local".to_string()),
-                    });
-                }
-                out
-            };
-
-            let (scanned_files, last_scan_at, agents_detected) =
-                local_session_scan_meta_conn(&conn)?;
-
-            let event_redactions: u64 = if scope == UsageScope::Local {
-                0
-            } else {
-                let (where_sql, values) = build_filter_where(&since_str, filter);
-                let count: i64 = if filter.is_empty() {
-                    conn.query_row(
-                        "SELECT COUNT(*) FROM redaction_events WHERE ts >= ?1",
-                        params![&since_str],
-                        |row| row.get(0),
-                    )
-                    .map_err(db_err)?
-                } else {
-                    let red_sql = format!(
-                        "SELECT COUNT(*) FROM redaction_events
-                         WHERE ts >= ?1 AND request_id IN (SELECT id FROM requests WHERE {where_sql})"
-                    );
-                    conn.query_row(&red_sql, params_from_iter(values.iter()), |row| row.get(0))
-                        .map_err(db_err)?
-                };
-                count.max(0) as u64
-            };
+            let event_redactions = query_event_redactions_count(&conn, &since_str, scope, filter)?;
 
             (
                 gw_all,
@@ -1318,6 +1340,476 @@ impl UsageDb {
             recent_requests,
         })
     }
+}
+
+fn exec_insert_request(
+    stmt: &mut rusqlite::CachedStatement<'_>,
+    rec: &UsageRecord,
+) -> Result<()> {
+    stmt.execute(params![
+        rec.id,
+        format_ts(rec.ts),
+        rec.client_key_id,
+        rec.provider_id,
+        rec.model_id,
+        rec.group_id,
+        rec.protocol,
+        i64::from(rec.status_code),
+        rec.input_tokens as i64,
+        rec.output_tokens as i64,
+        rec.cache_read_tokens as i64,
+        rec.cache_write_tokens as i64,
+        rec.reasoning_tokens as i64,
+        rec.cost_usd,
+        rec.latency_ms as i64,
+        rec.ttft_ms.map(|v| v as i64),
+        i64::from(rec.redacted_count),
+        i64::from(rec.streamed),
+        rec.error_kind,
+        rec.agent_id,
+    ])
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn load_raw_local_calls(
+    conn: &Connection,
+    since_str: &str,
+    filter: &UsageFilter,
+) -> Result<Vec<UsageRecord>> {
+    let (local_where, local_values) = build_local_filter_where(since_str, filter);
+    let local_sql = format!(
+        "SELECT
+            id, ts, agent_id, provider_id, model_id,
+            input_tokens, output_tokens, cache_read_tokens,
+            cache_write_tokens, reasoning_tokens, cost_usd,
+            latency_ms, ttft_ms
+         FROM local_session_calls
+         WHERE {local_where} AND via_pica = 0
+         ORDER BY ts ASC"
+    );
+    let mut local_stmt = conn.prepare_cached(&local_sql).map_err(db_err)?;
+    let local_rows = local_stmt
+        .query_map(params_from_iter(local_values.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, f64>(10)?,
+                row.get::<_, i64>(11)?,
+                row.get::<_, Option<i64>>(12)?,
+            ))
+        })
+        .map_err(db_err)?;
+
+    let mut out = Vec::new();
+    for row in local_rows {
+        let (
+            id,
+            ts_str,
+            agent_id,
+            provider_id,
+            model_id,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            reasoning_tokens,
+            cost_usd,
+            latency_ms,
+            ttft_ms,
+        ) = row.map_err(db_err)?;
+        out.push(UsageRecord {
+            id,
+            ts: parse_ts(&ts_str)?,
+            client_key_id: None,
+            provider_id,
+            model_id,
+            group_id: None,
+            protocol: "local_session".to_string(),
+            status_code: 200,
+            input_tokens: input_tokens.max(0) as u64,
+            output_tokens: output_tokens.max(0) as u64,
+            cache_read_tokens: cache_read_tokens.max(0) as u64,
+            cache_write_tokens: cache_write_tokens.max(0) as u64,
+            reasoning_tokens: reasoning_tokens.max(0) as u64,
+            cost_usd,
+            latency_ms: latency_ms.max(0) as u64,
+            ttft_ms: ttft_ms.map(|v| v.max(0) as u64),
+            redacted_count: 0,
+            streamed: false,
+            error_kind: None,
+            agent_id: if agent_id.trim().is_empty() {
+                None
+            } else {
+                Some(agent_id)
+            },
+            source: Some("local".to_string()),
+        });
+    }
+    Ok(out)
+}
+
+fn query_event_redactions_count(
+    conn: &Connection,
+    since_str: &str,
+    scope: UsageScope,
+    filter: &UsageFilter,
+) -> Result<u64> {
+    if scope == UsageScope::Local {
+        return Ok(0);
+    }
+    let count: i64 = if filter.is_empty() {
+        let mut stmt = conn
+            .prepare_cached("SELECT COUNT(*) FROM redaction_events WHERE ts >= ?1")
+            .map_err(db_err)?;
+        stmt.query_row(params![since_str], |row| row.get(0))
+            .map_err(db_err)?
+    } else {
+        let (where_sql, values) = build_filter_where(since_str, filter);
+        let red_sql = format!(
+            "SELECT COUNT(*) FROM redaction_events
+             WHERE ts >= ?1 AND request_id IN (SELECT id FROM requests WHERE {where_sql})"
+        );
+        let mut stmt = conn.prepare_cached(&red_sql).map_err(db_err)?;
+        stmt.query_row(params_from_iter(values.iter()), |row| row.get(0))
+            .map_err(db_err)?
+    };
+    Ok(count.max(0) as u64)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn usage_combined_gateway_only_fast(
+    conn: &Connection,
+    since: DateTime<Utc>,
+    since_str: &str,
+    bucket_hours: u32,
+    recent_limit: usize,
+    scope: UsageScope,
+    filter: &UsageFilter,
+    scanned_files: u64,
+    last_scan_at: Option<DateTime<Utc>>,
+    agents_detected: Vec<String>,
+) -> Result<CombinedUsageResult> {
+    let (gw_where, gw_values) = build_filter_where(since_str, filter);
+    let now = Utc::now();
+
+    if scope == UsageScope::Local {
+        let totals_sql = format!(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(MAX(input_tokens, 0)), 0),
+                COALESCE(SUM(MAX(output_tokens, 0)), 0),
+                COALESCE(SUM(MAX(cache_read_tokens, 0)), 0),
+                COALESCE(SUM(MAX(cache_write_tokens, 0)), 0),
+                COALESCE(SUM(MAX(reasoning_tokens, 0)), 0),
+                COALESCE(SUM(cost_usd), 0.0)
+             FROM requests
+             WHERE {gw_where}"
+        );
+        let mut stmt = conn.prepare_cached(&totals_sql).map_err(db_err)?;
+        let (req_cnt, in_t, out_t, cr_t, cw_t, rs_t, cost): (i64, i64, i64, i64, i64, i64, f64) =
+            stmt.query_row(params_from_iter(gw_values.iter()), |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .map_err(db_err)?;
+        let source_breakdown = UsageSourceBreakdown {
+            gateway: SourceTotals {
+                requests: req_cnt.max(0) as u64,
+                input_tokens: in_t.max(0) as u64,
+                output_tokens: out_t.max(0) as u64,
+                cache_read_tokens: cr_t.max(0) as u64,
+                cache_write_tokens: cw_t.max(0) as u64,
+                reasoning_tokens: rs_t.max(0) as u64,
+                cost_usd: cost,
+            },
+            local: SourceTotals::default(),
+            scanned_files,
+            last_scan_at,
+            agents_detected,
+        };
+        let effective_series_since = if since == DateTime::<Utc>::UNIX_EPOCH {
+            now - Duration::days(365)
+        } else {
+            since
+        };
+        let series = init_usage_buckets(effective_series_since, now, bucket_hours)?
+            .map(|(_, _, b)| b)
+            .unwrap_or_default();
+        return Ok(CombinedUsageResult {
+            summary: aggregate_combined_summary(since, &[], 0, source_breakdown),
+            series,
+            recent_requests: Vec::new(),
+        });
+    }
+
+    let effective_series_since = if since == DateTime::<Utc>::UNIX_EPOCH {
+        let default_365d = now - Duration::days(365);
+        let min_floor = now - Duration::days(3650);
+        let min_sql = format!("SELECT MIN(ts) FROM requests WHERE {gw_where}");
+        let mut min_stmt = conn.prepare_cached(&min_sql).map_err(db_err)?;
+        let min_raw: Option<String> = min_stmt
+            .query_row(params_from_iter(gw_values.iter()), |r| r.get(0))
+            .map_err(db_err)?;
+        match min_raw
+            .as_deref()
+            .and_then(|s| parse_ts(s).ok())
+            .filter(|&ts| ts < default_365d)
+        {
+            Some(earliest) => earliest.max(min_floor),
+            None => default_365d,
+        }
+    } else {
+        since
+    };
+
+    let mut bucket_state = init_usage_buckets(effective_series_since, now, bucket_hours)?;
+
+    let mut gw_totals = SourceTotals::default();
+    let mut error_requests = 0u64;
+    let mut req_redacted_sum = 0u64;
+    let mut ttft_sum = 0.0f64;
+    let mut ttft_count = 0u64;
+    let mut ttft_samples = BoundedNewestSamples::new(MAX_MEDIAN_SAMPLES);
+    let mut tps_samples = BoundedNewestSamples::new(MAX_MEDIAN_SAMPLES);
+
+    let mut by_provider_map: BTreeMap<String, DimAccum> = BTreeMap::new();
+    let mut by_model_nested: BTreeMap<String, BTreeMap<String, DimAccum>> = BTreeMap::new();
+    let mut by_group_map: BTreeMap<String, DimAccum> = BTreeMap::new();
+    let mut by_client_key_map: BTreeMap<String, DimAccum> = BTreeMap::new();
+    let mut by_agent_map: BTreeMap<String, DimAccum> = BTreeMap::new();
+
+    let agg_sql = format!(
+        "SELECT
+            ts, provider_id, model_id, group_id, client_key_id, agent_id,
+            status_code, error_kind, input_tokens, output_tokens,
+            cache_read_tokens, cache_write_tokens, reasoning_tokens,
+            cost_usd, latency_ms, ttft_ms, redacted_count, streamed
+         FROM requests
+         WHERE {gw_where}"
+    );
+    {
+        let mut stmt = conn.prepare_cached(&agg_sql).map_err(db_err)?;
+        let mut rows = stmt
+            .query(params_from_iter(gw_values.iter()))
+            .map_err(db_err)?;
+        while let Some(row) = rows.next().map_err(db_err)? {
+            let ts_str = row.get_ref(0).map_err(db_err)?.as_str().map_err(from_sql_err)?;
+            let ts = parse_ts(ts_str)?;
+            let provider_id = row.get_ref(1).map_err(db_err)?.as_str().map_err(from_sql_err)?;
+            let model_id = row.get_ref(2).map_err(db_err)?.as_str().map_err(from_sql_err)?;
+            let group_id = row
+                .get_ref(3)
+                .map_err(db_err)?
+                .as_str_or_null()
+                .map_err(from_sql_err)?;
+            let client_key_id = row
+                .get_ref(4)
+                .map_err(db_err)?
+                .as_str_or_null()
+                .map_err(from_sql_err)?;
+            let agent_id = row
+                .get_ref(5)
+                .map_err(db_err)?
+                .as_str_or_null()
+                .map_err(from_sql_err)?;
+            let status_code = row
+                .get::<_, i64>(6)
+                .map_err(db_err)?
+                .clamp(0, u16::MAX as i64) as u16;
+            let error_kind = row
+                .get_ref(7)
+                .map_err(db_err)?
+                .as_str_or_null()
+                .map_err(from_sql_err)?;
+            let input_tokens = row.get::<_, i64>(8).map_err(db_err)?.max(0) as u64;
+            let output_tokens = row.get::<_, i64>(9).map_err(db_err)?.max(0) as u64;
+            let cache_read_tokens = row.get::<_, i64>(10).map_err(db_err)?.max(0) as u64;
+            let cache_write_tokens = row.get::<_, i64>(11).map_err(db_err)?.max(0) as u64;
+            let reasoning_tokens = row.get::<_, i64>(12).map_err(db_err)?.max(0) as u64;
+            let cost_usd: f64 = row.get(13).map_err(db_err)?;
+            let latency_ms = row.get::<_, i64>(14).map_err(db_err)?.max(0) as u64;
+            let ttft_ms = row
+                .get::<_, Option<i64>>(15)
+                .map_err(db_err)?
+                .map(|v| v.max(0) as u64);
+            let redacted_count = row.get::<_, i64>(16).map_err(db_err)?.max(0) as u32;
+            let streamed = row.get::<_, i64>(17).map_err(db_err)? != 0;
+
+            let is_err = status_code >= 400
+                || error_kind.is_some_and(|k| k != "client_disconnected");
+
+            gw_totals.requests = gw_totals.requests.saturating_add(1);
+            if is_err {
+                error_requests = error_requests.saturating_add(1);
+            }
+            gw_totals.input_tokens = gw_totals.input_tokens.saturating_add(input_tokens);
+            gw_totals.output_tokens = gw_totals.output_tokens.saturating_add(output_tokens);
+            gw_totals.cache_read_tokens =
+                gw_totals.cache_read_tokens.saturating_add(cache_read_tokens);
+            gw_totals.cache_write_tokens =
+                gw_totals.cache_write_tokens.saturating_add(cache_write_tokens);
+            gw_totals.reasoning_tokens =
+                gw_totals.reasoning_tokens.saturating_add(reasoning_tokens);
+            gw_totals.cost_usd += cost_usd;
+            req_redacted_sum = req_redacted_sum.saturating_add(u64::from(redacted_count));
+
+            if let Some(ttft) = ttft_ms.filter(|&v| v > 0) {
+                let ttft_f = ttft as f64;
+                ttft_sum += ttft_f;
+                ttft_count = ttft_count.saturating_add(1);
+                ttft_samples.push(ts, ttft_f);
+            }
+            if streamed && output_tokens >= 16 {
+                let ttft = ttft_ms.unwrap_or(0);
+                if latency_ms > ttft {
+                    let decode_ms = latency_ms - ttft;
+                    let tps = (output_tokens as f64) * 1000.0 / (decode_ms as f64);
+                    if tps.is_finite() {
+                        tps_samples.push(ts, tps);
+                    }
+                }
+            }
+
+            if let Some((aligned_since_secs, step_secs, ref mut buckets)) = bucket_state {
+                let last_idx = (buckets.len() - 1) as i64;
+                let idx = (ts.timestamp() - aligned_since_secs).div_euclid(step_secs);
+                if idx >= 0 && idx <= last_idx {
+                    let bucket = &mut buckets[idx as usize];
+                    bucket.requests = bucket.requests.saturating_add(1);
+                    bucket.input_tokens = bucket.input_tokens.saturating_add(input_tokens);
+                    bucket.output_tokens = bucket.output_tokens.saturating_add(output_tokens);
+                    bucket.cache_read_tokens =
+                        bucket.cache_read_tokens.saturating_add(cache_read_tokens);
+                    bucket.reasoning_tokens =
+                        bucket.reasoning_tokens.saturating_add(reasoning_tokens);
+                    bucket.cost_usd += cost_usd;
+                }
+            }
+
+            let row_metrics = RowMetrics {
+                is_err,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                reasoning_tokens,
+                cost_usd,
+                latency_ms,
+            };
+
+            add_dim_str(&mut by_provider_map, provider_id, &row_metrics);
+            add_nested_dim_str(&mut by_model_nested, provider_id, model_id, &row_metrics);
+            if let Some(gid) = group_id.filter(|s| !s.trim().is_empty()) {
+                add_dim_str(&mut by_group_map, gid, &row_metrics);
+            }
+            if let Some(ck) = client_key_id.filter(|s| !s.trim().is_empty()) {
+                add_dim_str(&mut by_client_key_map, ck, &row_metrics);
+            }
+            if let Some(aid) = agent_id.filter(|s| !s.trim().is_empty()) {
+                add_dim_str(&mut by_agent_map, aid, &row_metrics);
+            }
+        }
+    }
+
+    let event_redactions = query_event_redactions_count(conn, since_str, scope, filter)?;
+    let total_redactions = event_redactions.max(req_redacted_sum);
+
+    let recent_requests = if recent_limit == 0 {
+        Vec::new()
+    } else {
+        let mut recent_values = gw_values;
+        let limit_idx = recent_values.len() + 1;
+        recent_values.push(SqlValue::Integer(recent_limit as i64));
+        let recent_sql = format!(
+            "SELECT
+                id, ts, client_key_id, provider_id, model_id, group_id, protocol,
+                status_code, input_tokens, output_tokens, cache_read_tokens,
+                cache_write_tokens, reasoning_tokens, cost_usd, latency_ms,
+                ttft_ms, redacted_count, streamed, error_kind, agent_id
+             FROM requests
+             WHERE {gw_where}
+             ORDER BY ts DESC, id DESC
+             LIMIT ?{limit_idx}"
+        );
+        let mut recent_stmt = conn.prepare_cached(&recent_sql).map_err(db_err)?;
+        let rows = recent_stmt
+            .query_map(params_from_iter(recent_values.iter()), row_to_usage_record)
+            .map_err(db_err)?;
+        let mut recs = collect_usage_records(rows)?;
+        for rec in &mut recs {
+            rec.source = Some("gateway".to_string());
+        }
+        recs.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.id.cmp(&a.id)));
+        recs
+    };
+
+    let by_model_map: BTreeMap<(String, String), DimAccum> = by_model_nested
+        .into_iter()
+        .flat_map(|(prov, models)| {
+            models
+                .into_iter()
+                .map(move |(model, acc)| ((prov.clone(), model), acc))
+        })
+        .collect();
+
+    let source_breakdown = UsageSourceBreakdown {
+        gateway: gw_totals.clone(),
+        local: SourceTotals::default(),
+        scanned_files,
+        last_scan_at,
+        agents_detected,
+    };
+
+    let avg_ttft_ms = if ttft_count == 0 {
+        0.0
+    } else {
+        ttft_sum / ttft_count as f64
+    };
+    let summary = finalize_usage_summary(
+        since,
+        gw_totals.requests,
+        error_requests,
+        gw_totals.input_tokens,
+        gw_totals.output_tokens,
+        gw_totals.cache_read_tokens,
+        gw_totals.cache_write_tokens,
+        gw_totals.reasoning_tokens,
+        gw_totals.cost_usd,
+        total_redactions,
+        avg_ttft_ms,
+        ttft_samples.into_median(),
+        tps_samples.into_median(),
+        by_provider_map,
+        by_model_map,
+        by_group_map,
+        by_client_key_map,
+        by_agent_map,
+        source_breakdown,
+    );
+
+    let series = bucket_state.map(|(_, _, b)| b).unwrap_or_default();
+
+    Ok(CombinedUsageResult {
+        summary,
+        series,
+        recent_requests,
+    })
 }
 
 fn replace_single_file_in_tx(
@@ -1830,7 +2322,59 @@ struct DimAccum {
     latency_sum: u128,
 }
 
+struct RowMetrics {
+    is_err: bool,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    reasoning_tokens: u64,
+    cost_usd: f64,
+    latency_ms: u64,
+}
+
+fn add_dim_str(map: &mut BTreeMap<String, DimAccum>, key: &str, m: &RowMetrics) {
+    if let Some(acc) = map.get_mut(key) {
+        acc.add_metrics(m);
+    } else {
+        let mut acc = DimAccum::default();
+        acc.add_metrics(m);
+        map.insert(key.to_string(), acc);
+    }
+}
+
+fn add_nested_dim_str(
+    map: &mut BTreeMap<String, BTreeMap<String, DimAccum>>,
+    outer: &str,
+    inner: &str,
+    m: &RowMetrics,
+) {
+    if let Some(inner_map) = map.get_mut(outer) {
+        add_dim_str(inner_map, inner, m);
+    } else {
+        let mut inner_map = BTreeMap::new();
+        let mut acc = DimAccum::default();
+        acc.add_metrics(m);
+        inner_map.insert(inner.to_string(), acc);
+        map.insert(outer.to_string(), inner_map);
+    }
+}
+
 impl DimAccum {
+    fn add_metrics(&mut self, m: &RowMetrics) {
+        self.request_count = self.request_count.saturating_add(1);
+        if m.is_err {
+            self.error_count = self.error_count.saturating_add(1);
+        }
+        self.input_tokens = self.input_tokens.saturating_add(m.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(m.output_tokens);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(m.cache_read_tokens);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(m.cache_write_tokens);
+        self.reasoning_tokens = self.reasoning_tokens.saturating_add(m.reasoning_tokens);
+        self.cost_usd += m.cost_usd;
+        self.latency_sum = self.latency_sum.saturating_add(u128::from(m.latency_ms));
+    }
+
     fn add(&mut self, rec: &UsageRecord, is_err: bool) {
         self.request_count = self.request_count.saturating_add(1);
         if is_err {
@@ -1955,9 +2499,51 @@ fn aggregate_combined_summary(
     } else {
         ttft_sum / ttft_count as f64
     };
-    let median_ttft_ms = ttft_samples.into_median();
-    let median_tps = tps_samples.into_median();
+    finalize_usage_summary(
+        since,
+        total_requests,
+        error_requests,
+        total_input_tokens,
+        total_output_tokens,
+        total_cache_read_tokens,
+        total_cache_write_tokens,
+        total_reasoning_tokens,
+        total_cost_usd,
+        total_redactions,
+        avg_ttft_ms,
+        ttft_samples.into_median(),
+        tps_samples.into_median(),
+        by_provider_map,
+        by_model_map,
+        by_group_map,
+        by_client_key_map,
+        by_agent_map,
+        source_breakdown,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn finalize_usage_summary(
+    since: DateTime<Utc>,
+    total_requests: u64,
+    error_requests: u64,
+    total_input_tokens: u64,
+    total_output_tokens: u64,
+    total_cache_read_tokens: u64,
+    total_cache_write_tokens: u64,
+    total_reasoning_tokens: u64,
+    total_cost_usd: f64,
+    total_redactions: u64,
+    avg_ttft_ms: f64,
+    median_ttft_ms: f64,
+    median_tps: f64,
+    by_provider_map: BTreeMap<String, DimAccum>,
+    by_model_map: BTreeMap<(String, String), DimAccum>,
+    by_group_map: BTreeMap<String, DimAccum>,
+    by_client_key_map: BTreeMap<String, DimAccum>,
+    by_agent_map: BTreeMap<String, DimAccum>,
+    source_breakdown: UsageSourceBreakdown,
+) -> UsageSummary {
     let by_provider: Vec<ProviderUsageStat> = by_provider_map
         .into_iter()
         .map(|(provider_id, a)| ProviderUsageStat {
@@ -4164,5 +4750,73 @@ mod tests {
             kept.is_empty(),
             "earlier long call overlapping later short call must still be matched via prefix_max_end"
         );
+    }
+
+    #[test]
+    fn wal_read_pool_batch_write_and_streaming_fast_path_consistency() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = UsageDb::open(&tmp.path().join("usage.db")).expect("open wal db");
+        assert_eq!(db.read_conns.len(), READ_POOL_SIZE);
+
+        let now = Utc::now();
+        let batch: Vec<UsageRecord> = (0..50)
+            .map(|i| UsageRecord {
+                id: format!("batch-{i:03}"),
+                ts: now - Duration::seconds((50 - i) as i64 * 10),
+                client_key_id: Some("ck-1".to_string()),
+                provider_id: if i % 2 == 0 { "openai" } else { "anthropic" }.to_string(),
+                model_id: if i % 2 == 0 { "gpt-4o" } else { "claude-sonnet-4" }.to_string(),
+                group_id: Some("g1".to_string()),
+                protocol: "openai_chat".to_string(),
+                status_code: if i % 10 == 0 { 502 } else { 200 },
+                input_tokens: 100,
+                output_tokens: 40,
+                cache_read_tokens: 10,
+                cache_write_tokens: 0,
+                reasoning_tokens: 5,
+                cost_usd: 0.01,
+                latency_ms: 200,
+                ttft_ms: Some(40),
+                redacted_count: if i % 5 == 0 { 1 } else { 0 },
+                streamed: true,
+                error_kind: if i % 10 == 0 {
+                    Some("upstream_error".to_string())
+                } else {
+                    None
+                },
+                agent_id: Some("omp".to_string()),
+                source: Some("gateway".to_string()),
+            })
+            .collect();
+
+        let gen_before = db.budget_dirty_generation();
+        db.record_requests_batch_with_dirty(&batch, false)
+            .expect("batch insert");
+        assert_eq!(db.budget_dirty_generation(), gen_before);
+
+        let snap = db
+            .client_key_usage_snapshot("ck-1", now - Duration::days(1), now - Duration::days(30))
+            .expect("snapshot");
+        assert_eq!(snap.today_requests, 50);
+        assert_eq!(snap.today_tokens, 50 * 150);
+        assert!((snap.today_cost_usd - 0.50).abs() < 1e-9);
+
+        let combined = db
+            .usage_combined(
+                now - Duration::hours(24),
+                1,
+                10,
+                UsageScope::Gateway,
+                &UsageFilter::default(),
+            )
+            .expect("combined fast path");
+        assert_eq!(combined.summary.total_requests, 50);
+        assert_eq!(combined.summary.error_requests, 5);
+        assert_eq!(combined.summary.total_redactions, 10);
+        assert_eq!(combined.summary.by_provider.len(), 2);
+        assert_eq!(combined.summary.by_model.len(), 2);
+        assert_eq!(combined.recent_requests.len(), 10);
+        assert_eq!(combined.recent_requests[0].id, "batch-049");
+        assert!((combined.summary.median_ttft_ms - 40.0).abs() < 1e-9);
     }
 }

@@ -6,7 +6,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use chrono::{Duration, Utc};
-use pica_core::{AppConfig, AuthPrincipal, GatewayConfig};
+use pica_core::{AuthPrincipal, GatewayConfig, TokenVerifyResult};
 
 use crate::error::GatewayError;
 use crate::state::GatewayState;
@@ -153,31 +153,6 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn constant_time_str_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in ab.iter().zip(bb.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn matches_expired_client_key(token: &str, cfg: &AppConfig) -> bool {
-    let candidate_hash = pica_core::hash_token(token);
-    let now = Utc::now();
-    let mut expired_match = false;
-    for ck in &cfg.client_keys {
-        if ck.enabled && ck.is_expired(now) && constant_time_str_eq(&candidate_hash, &ck.key_hash) {
-            expired_match = true;
-        }
-    }
-    expired_match
-}
-
 fn parse_host_header(raw: &str) -> Option<(String, Option<u16>)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -210,15 +185,12 @@ pub async fn guard_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let gw_cfg = {
-        let cfg = state.config_read();
-        let mut gw = cfg.gateway.clone();
-        gw.host = state.runtime_host();
-        gw.port = state.runtime_port();
-        gw
-    };
+    let cfg = state.config_read();
+    let runtime_host = state.runtime_host();
+    let runtime_port = state.runtime_port();
     let effective_require_local_auth =
-        gw_cfg.require_local_auth || !pica_core::is_loopback_host(&gw_cfg.host);
+        cfg.gateway.require_local_auth || !pica_core::is_loopback_host(&runtime_host);
+    let allow_lan_admin = cfg.gateway.allow_lan_admin;
 
     let origin = req
         .headers()
@@ -228,14 +200,15 @@ pub async fn guard_middleware(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let host_header = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-
     if let Some(ref origin_val) = origin {
-        if !is_origin_allowed(origin_val, &gw_cfg, host_header.as_deref()) {
+        let host_header = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok());
+        let mut gw_cfg = cfg.gateway.clone();
+        gw_cfg.host = runtime_host;
+        gw_cfg.port = runtime_port;
+        if !is_origin_allowed(origin_val, &gw_cfg, host_header) {
             return GatewayError::Forbidden("origin not allowed".to_string()).into_response();
         }
 
@@ -243,15 +216,18 @@ pub async fn guard_middleware(
             return build_preflight_response(origin_val);
         }
     }
+    drop(cfg);
 
-    let path = req.uri().path().to_string();
-    let method = req.method().clone();
-    let is_management_api = path == "/api" || path.starts_with("/api/");
-    let is_proxy_path = path == "/v1"
-        || path.starts_with("/v1/")
-        || path == "/v1beta"
-        || path.starts_with("/v1beta/");
-    let is_health_get = path == "/api/health" && method == Method::GET;
+    let (is_management_api, is_proxy_path, is_health_get) = {
+        let path = req.uri().path();
+        let is_mgmt = path == "/api" || path.starts_with("/api/");
+        let is_proxy = path == "/v1"
+            || path.starts_with("/v1/")
+            || path == "/v1beta"
+            || path.starts_with("/v1beta/");
+        let is_health = path == "/api/health" && *req.method() == Method::GET;
+        (is_mgmt, is_proxy, is_health)
+    };
 
     // LAN management guardrail: restrict management API to loopback unless explicitly enabled.
     let peer_ip = req
@@ -259,7 +235,7 @@ pub async fn guard_middleware(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
     if let Some(ip) = peer_ip {
-        if !is_loopback_ip(ip) && is_management_api && !is_health_get && !gw_cfg.allow_lan_admin {
+        if !is_loopback_ip(ip) && is_management_api && !is_health_get && !allow_lan_admin {
             return GatewayError::Forbidden(
                 "management API is restricted to localhost; enable allow_lan_admin in gateway settings or use a scoped client key on /v1/*"
                     .to_string(),
@@ -273,30 +249,21 @@ pub async fn guard_middleware(
     let requires_auth = is_proxy_path || (is_management_api && !is_health_get);
 
     // Authenticate token if present, or require it when on protected paths.
-    let token = extract_token(req.headers(), req.uri());
     let principal: Option<AuthPrincipal> = if requires_auth {
-        match token {
-            Some(tok) => {
-                let (verified, expired) = {
-                    let cfg = state.config_read();
-                    let verified = state.verify_token(&tok, &cfg);
-                    let expired = verified.is_none() && matches_expired_client_key(&tok, &cfg);
-                    (verified, expired)
-                };
-                match verified {
-                    Some(p) => Some(p),
-                    None if expired => {
-                        return GatewayError::Unauthorized("client key has expired".to_string())
-                            .into_response();
-                    }
-                    None => {
-                        return GatewayError::Unauthorized(
-                            "invalid or missing local API key".to_string(),
-                        )
+        match extract_token(req.headers(), req.uri()) {
+            Some(tok) => match state.verify_token_fast(&tok) {
+                TokenVerifyResult::Valid(p) => Some(p),
+                TokenVerifyResult::ExpiredClientKey => {
+                    return GatewayError::Unauthorized("client key has expired".to_string())
                         .into_response();
-                    }
                 }
-            }
+                TokenVerifyResult::Invalid => {
+                    return GatewayError::Unauthorized(
+                        "invalid or missing local API key".to_string(),
+                    )
+                    .into_response();
+                }
+            },
             None => {
                 if effective_require_local_auth {
                     return GatewayError::Unauthorized("missing local API key".to_string())
@@ -451,44 +418,41 @@ pub async fn enforce_client_budget(
         ));
     }
 
-    let day_ago = now - Duration::days(1);
-    let month_ago = now - Duration::days(30);
+    let needs_daily = ck.daily_budget_usd.is_some() || ck.daily_token_limit.is_some();
+    let needs_monthly = ck.monthly_budget_usd.is_some() || ck.monthly_token_limit.is_some();
 
-    if ck.daily_budget_usd.is_some() || ck.daily_token_limit.is_some() {
-        let (spend, tokens) = state
-            .client_spend_and_tokens_since_async(ck.id.clone(), day_ago)
+    if needs_daily || needs_monthly {
+        let day_ago = now - Duration::days(1);
+        let month_ago = now - Duration::days(30);
+        let (today_spend, today_tokens, month_spend, month_tokens) = state
+            .client_budget_snapshot_async(&ck.id, day_ago, month_ago)
             .await?;
+
         if let Some(daily_usd) = ck.daily_budget_usd {
-            if spend >= daily_usd {
+            if today_spend >= daily_usd {
                 return Err(GatewayError::TooManyRequests(format!(
-                    "daily USD budget exceeded ({spend:.4} >= {daily_usd:.4})"
+                    "daily USD budget exceeded ({today_spend:.4} >= {daily_usd:.4})"
                 )));
             }
         }
         if let Some(daily_tokens) = ck.daily_token_limit {
-            if tokens >= daily_tokens {
+            if today_tokens >= daily_tokens {
                 return Err(GatewayError::TooManyRequests(format!(
-                    "daily token limit exceeded ({tokens} >= {daily_tokens})"
+                    "daily token limit exceeded ({today_tokens} >= {daily_tokens})"
                 )));
             }
         }
-    }
-
-    if ck.monthly_budget_usd.is_some() || ck.monthly_token_limit.is_some() {
-        let (spend, tokens) = state
-            .client_spend_and_tokens_since_async(ck.id.clone(), month_ago)
-            .await?;
         if let Some(monthly_usd) = ck.monthly_budget_usd {
-            if spend >= monthly_usd {
+            if month_spend >= monthly_usd {
                 return Err(GatewayError::TooManyRequests(format!(
-                    "monthly USD budget exceeded ({spend:.4} >= {monthly_usd:.4})"
+                    "monthly USD budget exceeded ({month_spend:.4} >= {monthly_usd:.4})"
                 )));
             }
         }
         if let Some(monthly_tokens) = ck.monthly_token_limit {
-            if tokens >= monthly_tokens {
+            if month_tokens >= monthly_tokens {
                 return Err(GatewayError::TooManyRequests(format!(
-                    "monthly token limit exceeded ({tokens} >= {monthly_tokens})"
+                    "monthly token limit exceeded ({month_tokens} >= {monthly_tokens})"
                 )));
             }
         }

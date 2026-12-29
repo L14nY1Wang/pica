@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -28,6 +29,59 @@ const RANDOM_TOKEN_BYTES: usize = 24; // 48 hex chars (192 bits of entropy)
 pub enum AuthPrincipal {
     LocalAdmin,
     ClientKey { id: String },
+}
+
+/// Outcome of indexed bearer token verification (distinguishing expired client keys in one pass).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenVerifyResult {
+    Valid(AuthPrincipal),
+    ExpiredClientKey,
+    Invalid,
+}
+
+#[derive(Debug, Clone)]
+struct IndexedClientKey {
+    digest: [u8; 32],
+    id: String,
+    enabled: bool,
+    expires_at: Option<DateTime<Utc>>,
+}
+
+/// Pre-decoded O(1) SHA-256 lookup index over configured [`ClientKeyConfig`] entries.
+///
+/// Built once when config loads or mutates so hot-path authentication never re-runs
+/// `hex::decode` or linearly scans all client keys on every request.
+#[derive(Debug, Clone, Default)]
+pub struct ClientKeyIndex {
+    entries: Vec<IndexedClientKey>,
+    by_digest: HashMap<[u8; 32], Vec<usize>>,
+}
+
+impl ClientKeyIndex {
+    pub fn from_config(config: &AppConfig) -> Self {
+        let mut entries = Vec::with_capacity(config.client_keys.len());
+        let mut by_digest: HashMap<[u8; 32], Vec<usize>> =
+            HashMap::with_capacity(config.client_keys.len());
+        for ck in &config.client_keys {
+            let Ok(decoded) = hex::decode(&ck.key_hash) else {
+                continue;
+            };
+            if decoded.len() != 32 {
+                continue;
+            }
+            let mut digest = [0u8; 32];
+            digest.copy_from_slice(&decoded);
+            let idx = entries.len();
+            entries.push(IndexedClientKey {
+                digest,
+                id: ck.id.clone(),
+                enabled: ck.enabled,
+                expires_at: ck.expires_at,
+            });
+            by_digest.entry(digest).or_default().push(idx);
+        }
+        Self { entries, by_digest }
+    }
 }
 
 /// Specification for issuing a new scoped downstream client API key.
@@ -215,6 +269,54 @@ impl LocalAuthManager {
             }
         }
         matched
+    }
+
+    /// O(1) indexed variant of [`Self::verify_token`] using a pre-decoded [`ClientKeyIndex`].
+    ///
+    /// Computes SHA-256 once, performs an O(1) digest bucket lookup followed by constant-time
+    /// digest comparison (`subtle::ConstantTimeEq`), and distinguishes expired enabled keys
+    /// without a second hash/scan pass.
+    pub fn verify_token_indexed(
+        &self,
+        token: &str,
+        index: &ClientKeyIndex,
+    ) -> TokenVerifyResult {
+        if token.trim().is_empty() {
+            return TokenVerifyResult::Invalid;
+        }
+        let candidate_digest = sha256_bytes(token.as_bytes());
+        if bool::from(candidate_digest.ct_eq(&self.local_key_digest)) {
+            return TokenVerifyResult::Valid(AuthPrincipal::LocalAdmin);
+        }
+
+        let Some(indices) = index.by_digest.get(&candidate_digest) else {
+            return TokenVerifyResult::Invalid;
+        };
+
+        let now = Utc::now();
+        let mut saw_expired = false;
+        for &idx in indices {
+            let entry = &index.entries[idx];
+            if !entry.enabled {
+                continue;
+            }
+            if !bool::from(candidate_digest.ct_eq(&entry.digest)) {
+                continue;
+            }
+            if entry.expires_at.is_some_and(|exp| now >= exp) {
+                saw_expired = true;
+                continue;
+            }
+            return TokenVerifyResult::Valid(AuthPrincipal::ClientKey {
+                id: entry.id.clone(),
+            });
+        }
+
+        if saw_expired {
+            TokenVerifyResult::ExpiredClientKey
+        } else {
+            TokenVerifyResult::Invalid
+        }
     }
 }
 
@@ -479,5 +581,45 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn verify_token_indexed_matches_linear_semantics_including_expiry_and_disabled() {
+        use chrono::Duration;
+        let mgr = LocalAuthManager::from_key("pica-local-0123456789abcdef0123456789").unwrap();
+        let mut cfg = AppConfig::default();
+
+        let (raw_ok, ck_ok) = mgr.issue_client_key("ok", None, None, None);
+        let (raw_exp, mut ck_exp) = mgr.issue_client_key("exp", None, None, None);
+        ck_exp.expires_at = Some(Utc::now() - Duration::seconds(5));
+        let (raw_dis, mut ck_dis) = mgr.issue_client_key("dis", None, None, None);
+        ck_dis.enabled = false;
+
+        let ok_id = ck_ok.id.clone();
+        cfg.upsert_client_key(ck_ok);
+        cfg.upsert_client_key(ck_exp);
+        cfg.upsert_client_key(ck_dis);
+
+        let index = ClientKeyIndex::from_config(&cfg);
+        assert_eq!(
+            mgr.verify_token_indexed(mgr.local_key(), &index),
+            TokenVerifyResult::Valid(AuthPrincipal::LocalAdmin)
+        );
+        assert_eq!(
+            mgr.verify_token_indexed(&raw_ok, &index),
+            TokenVerifyResult::Valid(AuthPrincipal::ClientKey { id: ok_id })
+        );
+        assert_eq!(
+            mgr.verify_token_indexed(&raw_exp, &index),
+            TokenVerifyResult::ExpiredClientKey
+        );
+        assert_eq!(
+            mgr.verify_token_indexed(&raw_dis, &index),
+            TokenVerifyResult::Invalid
+        );
+        assert_eq!(
+            mgr.verify_token_indexed("pica-ck-nonexistent", &index),
+            TokenVerifyResult::Invalid
+        );
     }
 }

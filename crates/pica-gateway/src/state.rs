@@ -7,10 +7,10 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::{DateTime, Utc};
 use pica_agents::{CatalogEntry, GatewayEndpoint};
 use pica_core::{
-    open_secret_store, AppConfig, AppPaths, AuthPrincipal, ClientKeyConfig, ClientKeySpec,
-    CoreError, LocalAuthManager, LocalSessionSyncReport, ModelInfo, QuotaSignal, RedactConfig,
-    RedactMode, RedactionEventRecord, ResolvedProxy, Result, RoutingGroup, SecretStore, UsageDb,
-    UsageRecord,
+    open_secret_store, AppConfig, AppPaths, AuthPrincipal, ClientKeyConfig, ClientKeyIndex,
+    ClientKeySpec, CoreError, LocalAuthManager, LocalSessionSyncReport, ModelInfo, QuotaSignal,
+    RedactConfig, RedactMode, RedactionEventRecord, ResolvedProxy, Result, RoutingGroup,
+    SecretStore, TokenVerifyResult, UsageDb, UsageRecord,
 };
 use pica_plugin::PluginHost;
 use pica_proto::CatalogModel;
@@ -25,6 +25,318 @@ use crate::transport::build_no_redirect_http_client;
 
 const HTTP_CLIENT_CACHE_CAP: usize = 64;
 const ICON_LOCK_MAP_SOFT_CAP: usize = 256;
+const CLIENT_BUDGET_CACHE_TTL: Duration = Duration::from_secs(30);
+const CLIENT_BUDGET_CACHE_CAP: usize = 4096;
+const DB_WRITE_QUEUE_CAP: usize = 4096;
+const DB_WRITE_MAX_BATCH: usize = 128;
+
+#[derive(Debug, Clone, Copy)]
+struct CachedClientBudget {
+    today_cost_usd: f64,
+    today_tokens: u64,
+    month_cost_usd: f64,
+    month_tokens: u64,
+    db_dirty_gen: u64,
+    loaded_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct ClientBudgetCacheInner {
+    entries: HashMap<String, CachedClientBudget>,
+    commit_seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct ClientBudgetCache {
+    inner: RwLock<ClientBudgetCacheInner>,
+}
+
+impl ClientBudgetCache {
+    fn get_fresh(&self, client_key_id: &str, db_dirty_gen: u64) -> Option<(f64, u64, f64, u64)> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner());
+        let entry = guard.entries.get(client_key_id)?;
+        if entry.db_dirty_gen == db_dirty_gen && entry.loaded_at.elapsed() < CLIENT_BUDGET_CACHE_TTL
+        {
+            Some((
+                entry.today_cost_usd,
+                entry.today_tokens,
+                entry.month_cost_usd,
+                entry.month_tokens,
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn current_commit_seq(&self) -> u64 {
+        self.inner
+            .read()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner())
+            .commit_seq
+    }
+
+    fn store_if_unchanged(
+        &self,
+        client_key_id: String,
+        pre_commit_seq: u64,
+        entry: CachedClientBudget,
+    ) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner());
+        if guard.commit_seq != pre_commit_seq {
+            return;
+        }
+        if guard.entries.len() >= CLIENT_BUDGET_CACHE_CAP
+            && !guard.entries.contains_key(&client_key_id)
+        {
+            guard
+                .entries
+                .retain(|_, v| v.loaded_at.elapsed() < CLIENT_BUDGET_CACHE_TTL);
+            if guard.entries.len() >= CLIENT_BUDGET_CACHE_CAP {
+                guard.entries.clear();
+            }
+        }
+        guard.entries.insert(client_key_id, entry);
+    }
+
+    fn apply_committed_batch(&self, records: &[UsageRecord], current_dirty_gen: u64) {
+        if !records.iter().any(|r| r.client_key_id.is_some()) {
+            return;
+        }
+        let now = Utc::now();
+        let day_ago = now - chrono::Duration::days(1);
+        let month_ago = now - chrono::Duration::days(30);
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner());
+        guard.commit_seq = guard.commit_seq.wrapping_add(1);
+        for rec in records {
+            let Some(ref ck_id) = rec.client_key_id else {
+                continue;
+            };
+            let Some(entry) = guard.entries.get_mut(ck_id) else {
+                continue;
+            };
+            if entry.db_dirty_gen != current_dirty_gen
+                || entry.loaded_at.elapsed() >= CLIENT_BUDGET_CACHE_TTL
+            {
+                continue;
+            }
+            let tokens = rec
+                .input_tokens
+                .saturating_add(rec.output_tokens)
+                .saturating_add(rec.cache_read_tokens)
+                .saturating_add(rec.cache_write_tokens);
+            if rec.ts >= day_ago {
+                entry.today_cost_usd += rec.cost_usd;
+                entry.today_tokens = entry.today_tokens.saturating_add(tokens);
+            }
+            if rec.ts >= month_ago {
+                entry.month_cost_usd += rec.cost_usd;
+                entry.month_tokens = entry.month_tokens.saturating_add(tokens);
+            }
+        }
+    }
+}
+
+enum DbWriteOp {
+    Request {
+        record: Box<UsageRecord>,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    RedactionEvents {
+        records: Vec<RedactionEventRecord>,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    Quota {
+        signal: QuotaSignal,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+}
+
+/// Dedicated single-thread SQLite group-commit writer for gateway telemetry.
+///
+/// Batches concurrently arriving `UsageRecord` and `RedactionEventRecord` writes into
+/// a single SQLite transaction while preserving strict commit-before-return durability
+/// (zero extra latency at concurrency 1; dramatic WAL commit amortization under load).
+struct UsageWriteBatcher {
+    tx: Option<tokio::sync::mpsc::Sender<DbWriteOp>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl UsageWriteBatcher {
+    fn spawn(db: Arc<UsageDb>, budgets: Arc<ClientBudgetCache>) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<DbWriteOp>(DB_WRITE_QUEUE_CAP);
+        let worker = std::thread::Builder::new()
+            .name("pica-usage-writer".to_string())
+            .spawn(move || {
+                let mut deferred: Option<DbWriteOp> = None;
+                let mut req_records: Vec<UsageRecord> = Vec::with_capacity(DB_WRITE_MAX_BATCH);
+                let mut req_replies: Vec<tokio::sync::oneshot::Sender<Result<()>>> =
+                    Vec::with_capacity(DB_WRITE_MAX_BATCH);
+                let mut red_records: Vec<RedactionEventRecord> = Vec::new();
+                let mut red_replies: Vec<tokio::sync::oneshot::Sender<Result<()>>> = Vec::new();
+
+                loop {
+                    let first = match deferred.take() {
+                        Some(op) => op,
+                        None => match rx.blocking_recv() {
+                            Some(op) => op,
+                            None => break,
+                        },
+                    };
+
+                    match first {
+                        DbWriteOp::Request { record, reply } => {
+                            req_records.clear();
+                            req_replies.clear();
+                            req_records.push(*record);
+                            req_replies.push(reply);
+
+                            while req_records.len() < DB_WRITE_MAX_BATCH {
+                                match rx.try_recv() {
+                                    Ok(DbWriteOp::Request { record, reply }) => {
+                                        req_records.push(*record);
+                                        req_replies.push(reply);
+                                    }
+                                    Ok(other) => {
+                                        deferred = Some(other);
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+
+                            let res = db.record_requests_batch_with_dirty(&req_records, false);
+                            match res {
+                                Ok(()) => {
+                                    budgets.apply_committed_batch(
+                                        &req_records,
+                                        db.budget_dirty_generation(),
+                                    );
+                                    for reply in req_replies.drain(..) {
+                                        let _ = reply.send(Ok(()));
+                                    }
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    for reply in req_replies.drain(..) {
+                                        let _ = reply.send(Err(CoreError::Database(msg.clone())));
+                                    }
+                                }
+                            }
+                        }
+                        DbWriteOp::RedactionEvents { records, reply } => {
+                            red_records.clear();
+                            red_replies.clear();
+                            red_records.extend(records);
+                            red_replies.push(reply);
+
+                            while red_replies.len() < DB_WRITE_MAX_BATCH {
+                                match rx.try_recv() {
+                                    Ok(DbWriteOp::RedactionEvents { records, reply }) => {
+                                        red_records.extend(records);
+                                        red_replies.push(reply);
+                                    }
+                                    Ok(other) => {
+                                        deferred = Some(other);
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+
+                            let res = db.record_redaction_events(&red_records);
+                            match res {
+                                Ok(()) => {
+                                    for reply in red_replies.drain(..) {
+                                        let _ = reply.send(Ok(()));
+                                    }
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    for reply in red_replies.drain(..) {
+                                        let _ = reply.send(Err(CoreError::Database(msg.clone())));
+                                    }
+                                }
+                            }
+                        }
+                        DbWriteOp::Quota { signal, reply } => {
+                            let res = db.upsert_quota(&signal);
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        let tx_opt = worker.as_ref().map(|_| tx);
+        Self { tx: tx_opt, worker }
+    }
+
+    async fn send_request(&self, rec: UsageRecord) -> Option<Result<()>> {
+        let tx = self.tx.as_ref()?;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if tx
+            .send(DbWriteOp::Request {
+                record: Box::new(rec),
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return None;
+        }
+        reply_rx.await.ok()
+    }
+
+    async fn send_redaction_events(&self, records: Vec<RedactionEventRecord>) -> Option<Result<()>> {
+        let tx = self.tx.as_ref()?;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if tx
+            .send(DbWriteOp::RedactionEvents {
+                records,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return None;
+        }
+        reply_rx.await.ok()
+    }
+
+    async fn send_quota(&self, signal: QuotaSignal) -> Option<Result<()>> {
+        let tx = self.tx.as_ref()?;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if tx
+            .send(DbWriteOp::Quota {
+                signal,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return None;
+        }
+        reply_rx.await.ok()
+    }
+}
+
+impl Drop for UsageWriteBatcher {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 pub(crate) type FileSignature = (Option<SystemTime>, u64);
 
@@ -113,7 +425,10 @@ pub struct GatewayState {
     restart_notify: Arc<tokio::sync::Notify>,
     pub secrets: Arc<dyn SecretStore>,
     pub auth: RwLock<LocalAuthManager>,
+    client_key_index: RwLock<Arc<ClientKeyIndex>>,
+    client_budgets: Arc<ClientBudgetCache>,
     pub db: Arc<UsageDb>,
+    usage_writer: UsageWriteBatcher,
     pub router: Arc<RouterEngine>,
     pub redactor: RwLock<RedactorSlot>,
     pub plugins: Arc<PluginHost>,
@@ -209,6 +524,9 @@ impl GatewayState {
         }
 
         let redactor = build_redactor_slot(&config.redaction);
+        let client_key_index = Arc::new(ClientKeyIndex::from_config(&config));
+        let client_budgets = Arc::new(ClientBudgetCache::default());
+        let usage_writer = UsageWriteBatcher::spawn(Arc::clone(&db), Arc::clone(&client_budgets));
 
         let runtime_host = RwLock::new(config.gateway.host.clone());
         let runtime_port = RwLock::new(config.gateway.port);
@@ -237,7 +555,10 @@ impl GatewayState {
             restart_notify: Arc::new(tokio::sync::Notify::new()),
             secrets,
             auth: RwLock::new(auth),
+            client_key_index: RwLock::new(client_key_index),
+            client_budgets,
             db,
+            usage_writer,
             router,
             redactor: RwLock::new(redactor),
             plugins: Arc::new(PluginHost::default()),
@@ -373,6 +694,25 @@ impl GatewayState {
     /// Verifies a raw bearer token against the active local admin key and client keys.
     pub fn verify_token(&self, token: &str, cfg: &AppConfig) -> Option<AuthPrincipal> {
         self.auth_read().verify_token(token, cfg)
+    }
+
+    /// O(1) indexed token verification distinguishing valid, expired, and invalid keys in one pass.
+    pub fn verify_token_fast(&self, token: &str) -> TokenVerifyResult {
+        let index = Arc::clone(
+            &self
+                .client_key_index
+                .read()
+                .unwrap_or_else(|e: PoisonError<_>| e.into_inner()),
+        );
+        self.auth_read().verify_token_indexed(token, &index)
+    }
+
+    fn refresh_client_key_index(&self, cfg: &AppConfig) {
+        let next = Arc::new(ClientKeyIndex::from_config(cfg));
+        *self
+            .client_key_index
+            .write()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner()) = next;
     }
 
     /// Returns a zeroizing copy of the active local admin bearer key.
@@ -541,6 +881,7 @@ impl GatewayState {
                 }
             };
             if actually_changed {
+                self.refresh_client_key_index(&disk_cfg);
                 if redaction_changed {
                     let slot = match prebuilt_redactor {
                         Some(s) if *s.config() == disk_cfg.redaction => s,
@@ -607,6 +948,7 @@ impl GatewayState {
                 }
             };
             if cfg_changed {
+                self.refresh_client_key_index(&disk_cfg);
                 if redaction_changed {
                     *self.redactor_write() = build_redactor_slot(&disk_cfg.redaction);
                 }
@@ -680,8 +1022,12 @@ impl GatewayState {
         Ok(client)
     }
 
-    /// Offloads a blocking secret lookup onto Tokio's blocking thread pool.
+    /// Looks up a secret, serving up-to-date in-memory cache hits without thread-pool
+    /// hopping and offloading cache misses / OS IPC onto Tokio's blocking thread pool.
     pub async fn secret_get_async(&self, key: String) -> Result<Option<Zeroizing<String>>> {
+        if let Some(res) = self.secrets.get_fast(&key) {
+            return res;
+        }
         let secrets = Arc::clone(&self.secrets);
         tokio::task::spawn_blocking(move || secrets.get(&key))
             .await
@@ -721,8 +1067,12 @@ impl GatewayState {
         .map_err(|e| CoreError::SecretStore(format!("secret list task failed: {e}")))?
     }
 
-    /// Offloads a blocking usage record write onto Tokio's blocking thread pool.
+    /// Persists a usage record via the group-commit writer (falling back to `spawn_blocking`
+    /// if the writer thread is unavailable) and updates the in-memory client budget cache.
     pub async fn record_request_async(&self, rec: UsageRecord) -> Result<()> {
+        if let Some(res) = self.usage_writer.send_request(rec.clone()).await {
+            return res;
+        }
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || db.record_request(&rec))
             .await
@@ -731,6 +1081,57 @@ impl GatewayState {
                     "usage db task failed: {e}"
                 )))
             })?
+    }
+
+    /// Returns `(today_spend_usd, today_tokens, month_spend_usd, month_tokens)` for
+    /// `client_key_id`, backed by a TTL-bounded incremental in-memory cache that invalidates
+    /// immediately on any external DB mutation (`budget_dirty_generation`).
+    pub async fn client_budget_snapshot_async(
+        &self,
+        client_key_id: &str,
+        day_since: DateTime<Utc>,
+        month_since: DateTime<Utc>,
+    ) -> Result<(f64, u64, f64, u64)> {
+        let dirty_gen = self.db.budget_dirty_generation();
+        if let Some(cached) = self.client_budgets.get_fresh(client_key_id, dirty_gen) {
+            return Ok(cached);
+        }
+
+        let pre_seq = self.client_budgets.current_commit_seq();
+        let db = Arc::clone(&self.db);
+        let ck_id = client_key_id.to_string();
+        let snap = tokio::task::spawn_blocking(move || {
+            db.client_key_usage_snapshot(&ck_id, day_since, month_since)
+        })
+        .await
+        .map_err(|e| {
+            CoreError::Io(std::io::Error::other(format!(
+                "budget snapshot task failed: {e}"
+            )))
+        })??;
+
+        let after_gen = self.db.budget_dirty_generation();
+        if after_gen == dirty_gen {
+            self.client_budgets.store_if_unchanged(
+                client_key_id.to_string(),
+                pre_seq,
+                CachedClientBudget {
+                    today_cost_usd: snap.today_cost_usd,
+                    today_tokens: snap.today_tokens,
+                    month_cost_usd: snap.month_cost_usd,
+                    month_tokens: snap.month_tokens,
+                    db_dirty_gen: dirty_gen,
+                    loaded_at: Instant::now(),
+                },
+            );
+        }
+
+        Ok((
+            snap.today_cost_usd,
+            snap.today_tokens,
+            snap.month_cost_usd,
+            snap.month_tokens,
+        ))
     }
 
     /// Offloads a blocking client budget/token query onto Tokio's blocking thread pool.
@@ -749,8 +1150,11 @@ impl GatewayState {
             })?
     }
 
-    /// Offloads a blocking quota upsert onto Tokio's blocking thread pool.
+    /// Persists a quota signal via the dedicated writer thread.
     pub async fn upsert_quota_async(&self, signal: QuotaSignal) -> Result<()> {
+        if let Some(res) = self.usage_writer.send_quota(signal.clone()).await {
+            return res;
+        }
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || db.upsert_quota(&signal))
             .await
@@ -773,14 +1177,16 @@ impl GatewayState {
             })?
     }
 
-    /// Offloads a blocking batch redaction audit write (single SQLite transaction) onto
-    /// Tokio's blocking thread pool.
+    /// Persists a batch of redaction audit events via the group-commit writer.
     pub async fn record_redaction_events_async(
         &self,
         records: Vec<RedactionEventRecord>,
     ) -> Result<()> {
         if records.is_empty() {
             return Ok(());
+        }
+        if let Some(res) = self.usage_writer.send_redaction_events(records.clone()).await {
+            return res;
         }
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || db.record_redaction_events(&records))
@@ -903,6 +1309,7 @@ impl GatewayState {
         };
 
         self.set_config_signature(next_sig);
+        self.refresh_client_key_index(&updated);
         if redaction_changed {
             let slot = match prebuilt_redactor {
                 Some(pre) if *pre.config() == updated.redaction => pre,
@@ -963,6 +1370,7 @@ impl GatewayState {
         };
 
         self.set_config_signature(next_sig);
+        self.refresh_client_key_index(&updated);
         if redaction_changed {
             *self.redactor_write() = build_redactor_slot(&updated.redaction);
         }
@@ -1383,5 +1791,84 @@ mod tests {
             gateway_base_url("fd00::10", 3426),
             "http://[fd00::10]:3426"
         );
+    }
+
+    #[tokio::test]
+    async fn client_budget_cache_tracks_batched_writes_and_invalidates_on_direct_db_writes() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let paths = AppPaths::from_root(tmp.path().join("pica-home"));
+        paths.ensure_dirs().expect("dirs");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+
+        let db = Arc::new(UsageDb::open(&paths.usage_db()).expect("wal db"));
+        let state = GatewayState::new_custom(
+            paths,
+            home,
+            AppConfig::default(),
+            Arc::new(pica_core::MemorySecretStore::new()),
+            Arc::new(
+                LocalAuthManager::from_key("pica-local-cachetest0123456789abcdef").expect("auth"),
+            ),
+            Arc::clone(&db),
+        )
+        .expect("state");
+
+        let now = Utc::now();
+        let day_ago = now - chrono::Duration::days(1);
+        let month_ago = now - chrono::Duration::days(30);
+
+        // Prime cache at zero.
+        let s0 = state
+            .client_budget_snapshot_async("ck-cache", day_ago, month_ago)
+            .await
+            .expect("s0");
+        assert_eq!(s0, (0.0, 0, 0.0, 0));
+
+        // Write via gateway batcher -> cache increments immediately without dirty invalidation.
+        let mk_rec = |id: &str, cost: f64, tokens: u64| UsageRecord {
+            id: id.to_string(),
+            ts: Utc::now(),
+            client_key_id: Some("ck-cache".to_string()),
+            provider_id: "openai".to_string(),
+            model_id: "gpt-4o".to_string(),
+            group_id: None,
+            protocol: "openai_chat".to_string(),
+            status_code: 200,
+            input_tokens: tokens,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            cost_usd: cost,
+            latency_ms: 10,
+            ttft_ms: None,
+            redacted_count: 0,
+            streamed: false,
+            error_kind: None,
+            agent_id: None,
+            source: Some("gateway".to_string()),
+        };
+
+        state
+            .record_request_async(mk_rec("gw-1", 0.25, 100))
+            .await
+            .expect("gw write");
+        let s1 = state
+            .client_budget_snapshot_async("ck-cache", day_ago, month_ago)
+            .await
+            .expect("s1");
+        assert!((s1.0 - 0.25).abs() < 1e-9);
+        assert_eq!(s1.1, 100);
+
+        // Direct DB write bypassing GatewayState must invalidate cache immediately.
+        db.record_request(&mk_rec("direct-2", 0.50, 200))
+            .expect("direct write");
+        let s2 = state
+            .client_budget_snapshot_async("ck-cache", day_ago, month_ago)
+            .await
+            .expect("s2");
+        assert!((s2.0 - 0.75).abs() < 1e-9);
+        assert_eq!(s2.1, 300);
     }
 }
