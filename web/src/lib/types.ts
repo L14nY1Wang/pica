@@ -374,6 +374,7 @@ export interface OverviewResponse {
   providers_count: number;
   groups_count: number;
   wired_agents_count: number;
+  drifted_agents_count?: number;
   redact_enabled: boolean;
   redact_mode: RedactMode;
   usage_24h: UsageSummary;

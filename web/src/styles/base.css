@@ -57,9 +57,11 @@
   [data-theme='dark'] .pica-emblem-img { filter: invert(0.95) brightness(1.05); }
   [data-theme='light'] .pica-emblem-img { filter: none; }
 
-  /* Privacy blur */
+  /* Privacy blur transition */
   .privacy-sensitive { transition: filter 0.16s ease; }
-  html[data-privacy-blur='on'] .privacy-sensitive { filter: blur(5px); user-select: none; }
-  html[data-privacy-blur='on'] .privacy-sensitive:hover,
-  html[data-privacy-blur='on'] .privacy-sensitive:focus-within { filter: blur(0); }
 }
+
+/* Privacy blur — unlayered so (0, 2, 1) beats unlayered CSS Module rules such as .gw-key-token */
+html[data-privacy-blur='on'] .privacy-sensitive { filter: blur(5px); user-select: none; }
+html[data-privacy-blur='on'] .privacy-sensitive:hover,
+html[data-privacy-blur='on'] .privacy-sensitive:focus-within { filter: blur(0); }

@@ -103,7 +103,7 @@ export function UsageKpiStrip({ summary, currency }: UsageKpiStripProps) {
           {medianTps != null ? (
             <>
               {medianTps.toFixed(1)}
-              <span class={`${styles.kpiUnit} mono`}>tok/s</span>
+              <span class="kpi-unit mono">tok/s</span>
             </>
           ) : (
             '—'

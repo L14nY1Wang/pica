@@ -57,7 +57,6 @@ CREATE TABLE IF NOT EXISTS requests (
 );
 
 CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
-CREATE INDEX IF NOT EXISTS idx_requests_client_ts ON requests(client_key_id, ts);
 CREATE INDEX IF NOT EXISTS idx_requests_provider_ts ON requests(provider_id, ts);
 CREATE INDEX IF NOT EXISTS idx_requests_model_ts ON requests(model_id, ts);
 
@@ -141,7 +140,8 @@ fn init_schema(conn: &Connection) -> Result<()> {
     }
 
     conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_requests_agent_ts ON requests(agent_id, ts);
+        "DROP INDEX IF EXISTS idx_requests_client_ts;
+         CREATE INDEX IF NOT EXISTS idx_requests_agent_ts ON requests(agent_id, ts);
          CREATE INDEX IF NOT EXISTS idx_requests_client_ts_budget
              ON requests(client_key_id, ts, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens);",
     )
@@ -496,8 +496,9 @@ pub struct RedactionSummary {
 /// File-backed databases open in WAL mode with a dedicated writer connection plus a pool of
 /// read-only connections so management/budget reads never stall concurrent proxy writes.
 pub struct UsageDb {
-    conn: Mutex<Connection>,
+    // Rust drops fields in declaration order: close read-only connections before the writer so SQLite can cleanly checkpoint the WAL on close.
     read_conns: Vec<Mutex<Connection>>,
+    conn: Mutex<Connection>,
     read_rr: AtomicUsize,
     budget_dirty_gen: AtomicU64,
 }
@@ -555,8 +556,8 @@ impl UsageDb {
         }
 
         Ok(Self {
-            conn: Mutex::new(conn),
             read_conns,
+            conn: Mutex::new(conn),
             read_rr: AtomicUsize::new(0),
             budget_dirty_gen: AtomicU64::new(0),
         })
@@ -572,16 +573,16 @@ impl UsageDb {
         .map_err(db_err)?;
         init_schema(&conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
             read_conns: Vec::new(),
+            conn: Mutex::new(conn),
             read_rr: AtomicUsize::new(0),
             budget_dirty_gen: AtomicU64::new(0),
         })
     }
 
     /// Monotonic generation counter bumped whenever `requests` budget-relevant rows are written
-    /// directly via [`Self::record_request`], [`Self::record_requests_batch`], or pruned via
-    /// [`Self::prune_older_than`]. Used by gateway-side budget caches for immediate invalidation.
+    /// directly via [`Self::record_request`], [`Self::record_requests_batch_with_dirty`], or pruned
+    /// via [`Self::prune_older_than`]. Used by gateway-side budget caches for immediate invalidation.
     pub fn budget_dirty_generation(&self) -> u64 {
         self.budget_dirty_gen.load(Ordering::Acquire)
     }
@@ -621,11 +622,6 @@ impl UsageDb {
             self.budget_dirty_gen.fetch_add(1, Ordering::Release);
         }
         Ok(())
-    }
-
-    /// Inserts a batch of request usage records in a single SQLite transaction.
-    pub fn record_requests_batch(&self, records: &[UsageRecord]) -> Result<()> {
-        self.record_requests_batch_with_dirty(records, true)
     }
 
     /// Inserts a batch of request usage records in a single SQLite transaction, optionally
@@ -805,6 +801,7 @@ impl UsageDb {
         let since_str = format_ts(since);
         let (total_events, unique_requests, by_kind, day_rows) = {
             let conn = self.lock_read_conn()?;
+            let _tx = conn.unchecked_transaction().map_err(db_err)?;
 
             let (total, unique): (i64, i64) = conn
                 .query_row(
@@ -908,7 +905,8 @@ impl UsageDb {
     }
 
     /// Returns today/month usage metrics and last-used timestamp for a single client key
-    /// in a single conditional-aggregate SQL query.
+    /// using a bounded covering-index aggregate scan plus an O(log N) `MAX(ts)` probe
+    /// under a single WAL read snapshot.
     pub fn client_key_usage_snapshot(
         &self,
         client_key_id: &str,
@@ -916,8 +914,14 @@ impl UsageDb {
         month_since: DateTime<Utc>,
     ) -> Result<ClientKeyUsageSnapshot> {
         let conn = self.lock_read_conn()?;
+        let _tx = conn.unchecked_transaction().map_err(db_err)?;
         let day_str = format_ts(day_since);
         let month_str = format_ts(month_since);
+        let floor_str = if day_since < month_since {
+            &day_str
+        } else {
+            &month_str
+        };
 
         let mut stmt = conn
             .prepare_cached(
@@ -926,31 +930,35 @@ impl UsageDb {
                     COALESCE(SUM(CASE WHEN ts >= ?2 THEN input_tokens + output_tokens + cache_read_tokens + cache_write_tokens ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN ts >= ?2 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN ts >= ?3 THEN cost_usd ELSE 0.0 END), 0.0),
-                    COALESCE(SUM(CASE WHEN ts >= ?3 THEN input_tokens + output_tokens + cache_read_tokens + cache_write_tokens ELSE 0 END), 0),
-                    MAX(ts)
+                    COALESCE(SUM(CASE WHEN ts >= ?3 THEN input_tokens + output_tokens + cache_read_tokens + cache_write_tokens ELSE 0 END), 0)
                  FROM requests
-                 WHERE client_key_id = ?1",
+                 WHERE client_key_id = ?1 AND ts >= ?4",
             )
             .map_err(db_err)?;
 
-        let (
-            today_cost_usd,
-            today_tokens,
-            today_requests,
-            month_cost_usd,
-            month_tokens,
-            last_used_raw,
-        ): (f64, i64, i64, f64, i64, Option<String>) = stmt
-            .query_row(params![client_key_id, day_str, month_str], |r| {
+        let (today_cost_usd, today_tokens, today_requests, month_cost_usd, month_tokens): (
+            f64,
+            i64,
+            i64,
+            f64,
+            i64,
+        ) = stmt
+            .query_row(params![client_key_id, &day_str, &month_str, floor_str], |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
                     r.get(2)?,
                     r.get(3)?,
                     r.get(4)?,
-                    r.get(5)?,
                 ))
             })
+            .map_err(db_err)?;
+
+        let mut last_stmt = conn
+            .prepare_cached("SELECT MAX(ts) FROM requests WHERE client_key_id = ?1")
+            .map_err(db_err)?;
+        let last_used_raw: Option<String> = last_stmt
+            .query_row(params![client_key_id], |r| r.get(0))
             .map_err(db_err)?;
 
         let last_used_at = match last_used_raw {
@@ -1054,6 +1062,9 @@ impl UsageDb {
         let req_deleted = conn
             .execute("DELETE FROM requests WHERE ts < ?1", params![&cutoff_str])
             .map_err(db_err)?;
+        if req_deleted > 0 {
+            self.budget_dirty_gen.fetch_add(1, Ordering::Release);
+        }
         let ev_deleted = conn
             .execute(
                 "DELETE FROM redaction_events WHERE ts < ?1",
@@ -1067,9 +1078,6 @@ impl UsageDb {
             )
             .map_err(db_err)?;
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        if req_deleted > 0 {
-            self.budget_dirty_gen.fetch_add(1, Ordering::Release);
-        }
         Ok((req_deleted + ev_deleted + local_deleted) as u64)
     }
 
@@ -1130,6 +1138,7 @@ impl UsageDb {
     /// Returns `(scanned_files_count, max_scanned_at, distinct_agent_ids)` for cached local files.
     pub fn local_session_scan_meta(&self) -> Result<(u64, Option<DateTime<Utc>>, Vec<String>)> {
         let conn = self.lock_read_conn()?;
+        let _tx = conn.unchecked_transaction().map_err(db_err)?;
         local_session_scan_meta_conn(&conn)
     }
 
@@ -1170,6 +1179,7 @@ impl UsageDb {
             event_redactions,
         ) = {
             let conn = self.lock_read_conn()?;
+            let _tx = conn.unchecked_transaction().map_err(db_err)?;
 
             let raw_locals = if has_gateway_only_filter {
                 Vec::new()
@@ -1177,6 +1187,8 @@ impl UsageDb {
                 load_raw_local_calls(&conn, &since_str, filter)?
             };
 
+            // Runs unconditionally inside `_tx` on every scope/filter path, starting the
+            // deferred WAL read snapshot BEFORE `usage_combined_gateway_only_fast` samples `Utc::now()`.
             let (scanned_files, last_scan_at, agents_detected) =
                 local_session_scan_meta_conn(&conn)?;
 
@@ -1250,11 +1262,7 @@ impl UsageDb {
             rec.source = Some("gateway".to_string());
         }
 
-        let local_deduped = if raw_locals.is_empty() {
-            Vec::new()
-        } else {
-            dedup_local_against_gateway(&gw_all, raw_locals)
-        };
+        let local_deduped = dedup_local_against_gateway(&gw_all, raw_locals);
 
         let gw_filtered: Vec<UsageRecord> = gw_all
             .into_iter()
@@ -2376,17 +2384,16 @@ impl DimAccum {
     }
 
     fn add(&mut self, rec: &UsageRecord, is_err: bool) {
-        self.request_count = self.request_count.saturating_add(1);
-        if is_err {
-            self.error_count = self.error_count.saturating_add(1);
-        }
-        self.input_tokens = self.input_tokens.saturating_add(rec.input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(rec.output_tokens);
-        self.cache_read_tokens = self.cache_read_tokens.saturating_add(rec.cache_read_tokens);
-        self.cache_write_tokens = self.cache_write_tokens.saturating_add(rec.cache_write_tokens);
-        self.reasoning_tokens = self.reasoning_tokens.saturating_add(rec.reasoning_tokens);
-        self.cost_usd += rec.cost_usd;
-        self.latency_sum = self.latency_sum.saturating_add(u128::from(rec.latency_ms));
+        self.add_metrics(&RowMetrics {
+            is_err,
+            input_tokens: rec.input_tokens,
+            output_tokens: rec.output_tokens,
+            cache_read_tokens: rec.cache_read_tokens,
+            cache_write_tokens: rec.cache_write_tokens,
+            reasoning_tokens: rec.reasoning_tokens,
+            cost_usd: rec.cost_usd,
+            latency_ms: rec.latency_ms,
+        });
     }
 
     fn avg_latency_ms(&self) -> f64 {
@@ -4818,5 +4825,251 @@ mod tests {
         assert_eq!(combined.recent_requests.len(), 10);
         assert_eq!(combined.recent_requests[0].id, "batch-049");
         assert!((combined.summary.median_ttft_ms - 40.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn usage_db_drop_checkpoints_wal_cleanly() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("usage.db");
+        let wal_path = tmp.path().join("usage.db-wal");
+        let copied_path = tmp.path().join("copied.db");
+
+        {
+            let db = UsageDb::open(&db_path).expect("open wal db");
+            let now = Utc::now();
+            for i in 0..10 {
+                db.record_request(&UsageRecord {
+                    id: format!("wal-drop-{i}"),
+                    ts: now - Duration::seconds((10 - i) as i64),
+                    client_key_id: Some("ck-wal".into()),
+                    provider_id: "openai".into(),
+                    model_id: "gpt-4o".into(),
+                    group_id: None,
+                    protocol: "openai_chat".into(),
+                    status_code: 200,
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    reasoning_tokens: 0,
+                    cost_usd: 0.01,
+                    latency_ms: 120,
+                    ttft_ms: Some(30),
+                    redacted_count: 0,
+                    streamed: true,
+                    error_kind: None,
+                    agent_id: None,
+                    source: None,
+                })
+                .expect("record row");
+            }
+        }
+
+        let wal_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            wal_len, 0,
+            "dropping UsageDb must close readers before writer so SQLite checkpoints WAL cleanly"
+        );
+
+        std::fs::copy(&db_path, &copied_path).expect("copy main db file only");
+        let reopened = UsageDb::open(&copied_path).expect("open copied db");
+        let rows = reopened.recent_requests(20).expect("read copied rows");
+        assert_eq!(rows.len(), 10);
+        for i in 0..10 {
+            let expected_id = format!("wal-drop-{i}");
+            assert!(
+                rows.iter().any(|r| r.id == expected_id),
+                "missing row {expected_id} in checkpointed main DB file"
+            );
+        }
+    }
+
+    #[test]
+    fn wal_concurrent_reads_see_consistent_snapshots() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Arc::new(UsageDb::open(&tmp.path().join("usage.db")).expect("open wal db"));
+        let done = Arc::new(AtomicBool::new(false));
+        let start = Utc::now() - Duration::minutes(5);
+
+        let writer_db = Arc::clone(&db);
+        let writer_done = Arc::clone(&done);
+        let writer = std::thread::spawn(move || {
+            for batch_idx in 0..40u32 {
+                let ts = Utc::now();
+                let mut reqs = Vec::with_capacity(5);
+                let mut reds = Vec::with_capacity(5);
+                for j in 0..5u32 {
+                    let id = format!("snap-{batch_idx:03}-{j}");
+                    reqs.push(UsageRecord {
+                        id: id.clone(),
+                        ts,
+                        client_key_id: Some("ck-snap".into()),
+                        provider_id: "openai".into(),
+                        model_id: "gpt-4o".into(),
+                        group_id: Some("g1".into()),
+                        protocol: "openai_chat".into(),
+                        status_code: 200,
+                        input_tokens: 100,
+                        output_tokens: 50,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                        reasoning_tokens: 0,
+                        cost_usd: 0.01,
+                        latency_ms: 150,
+                        ttft_ms: Some(25),
+                        redacted_count: 1,
+                        streamed: true,
+                        error_kind: None,
+                        agent_id: Some("codex".into()),
+                        source: None,
+                    });
+                    reds.push(RedactionEventRecord {
+                        id: None,
+                        ts,
+                        request_id: id,
+                        kind: if j % 2 == 0 {
+                            "OPENAI_KEY".into()
+                        } else {
+                            "EMAIL".into()
+                        },
+                        action: "redact".into(),
+                        value_len: 24,
+                        prefix_hint: "sk-...".into(),
+                    });
+                }
+                writer_db
+                    .record_requests_batch_with_dirty(&reqs, true)
+                    .expect("write request batch");
+                writer_db
+                    .record_redaction_events(&reds)
+                    .expect("write redaction batch");
+            }
+            writer_done.store(true, AtomicOrdering::Release);
+        });
+
+        let mut iterations = 0usize;
+        while !done.load(AtomicOrdering::Acquire) || iterations < 20 {
+            let combined = db
+                .usage_combined(start, 1, 500, UsageScope::Gateway, &UsageFilter::default())
+                .expect("usage_combined");
+            assert!(
+                combined.recent_requests.len() as u64 <= combined.summary.total_requests,
+                "recent_requests ({}) must never exceed summary.total_requests ({})",
+                combined.recent_requests.len(),
+                combined.summary.total_requests
+            );
+            assert_eq!(
+                combined.recent_requests.len() as u64,
+                combined.summary.total_requests,
+                "snapshot mismatch between agg_sql and recent_sql"
+            );
+            assert_eq!(
+                combined.series.iter().map(|b| b.requests).sum::<u64>(),
+                combined.summary.total_requests,
+                "series buckets must match summary.total_requests in pinned snapshot"
+            );
+
+            let red = db
+                .redaction_summary(start, 7)
+                .expect("redaction_summary");
+            let by_kind_sum: u64 = red.by_kind.values().sum();
+            let daily_sum: u64 = red.daily_counts.iter().map(|d| d.count).sum();
+            assert_eq!(by_kind_sum, red.total_events, "sum(by_kind) != total_events");
+            assert_eq!(
+                daily_sum, red.total_events,
+                "sum(daily_counts) != total_events"
+            );
+
+            iterations += 1;
+        }
+
+        writer.join().expect("writer join");
+        let final_combined = db
+            .usage_combined(start, 1, 500, UsageScope::Gateway, &UsageFilter::default())
+            .expect("final combined");
+        assert_eq!(final_combined.summary.total_requests, 200);
+        let final_red = db.redaction_summary(start, 7).expect("final redaction");
+        assert_eq!(final_red.total_events, 200);
+    }
+
+    #[test]
+    fn usage_combined_local_scope_fast_path_with_empty_local_sessions() {
+        let db = UsageDb::open_in_memory().expect("mem db");
+        let now = Utc::now();
+        let since = now - Duration::hours(6);
+
+        // Seed gateway traffic while leaving `local_session_calls` completely empty.
+        db.record_request(&UsageRecord {
+            id: "gw-only-1".into(),
+            ts: now - Duration::minutes(15),
+            client_key_id: Some("ck-1".into()),
+            provider_id: "anthropic".into(),
+            model_id: "claude-sonnet-4".into(),
+            group_id: Some("coding".into()),
+            protocol: "anthropic".into(),
+            status_code: 200,
+            input_tokens: 1_000,
+            output_tokens: 250,
+            cache_read_tokens: 300,
+            cache_write_tokens: 50,
+            reasoning_tokens: 20,
+            cost_usd: 0.04,
+            latency_ms: 800,
+            ttft_ms: Some(120),
+            redacted_count: 2,
+            streamed: true,
+            error_kind: None,
+            agent_id: Some("claude-code".into()),
+            source: None,
+        })
+        .expect("seed gateway request");
+
+        let res = db
+            .usage_combined(since, 1, 10, UsageScope::Local, &UsageFilter::default())
+            .expect("local scope fast path");
+        assert_eq!(res.summary.total_requests, 0);
+        assert_eq!(res.summary.error_requests, 0);
+        assert_eq!(res.summary.total_input_tokens, 0);
+        assert_eq!(res.summary.total_output_tokens, 0);
+        assert_eq!(res.summary.total_cache_read_tokens, 0);
+        assert_eq!(res.summary.total_cache_write_tokens, 0);
+        assert_eq!(res.summary.total_reasoning_tokens, 0);
+        assert!((res.summary.total_cost_usd - 0.0).abs() < 1e-12);
+        assert_eq!(res.summary.total_redactions, 0);
+        assert!(res.recent_requests.is_empty());
+        assert!(!res.series.is_empty());
+        assert!(res.series.iter().all(|b| b.requests == 0 && b.cost_usd == 0.0));
+
+        let bd = res
+            .summary
+            .source_breakdown
+            .as_ref()
+            .expect("source breakdown present");
+        assert_eq!(bd.local, SourceTotals::default());
+        assert_eq!(bd.gateway.requests, 1);
+        assert_eq!(bd.gateway.input_tokens, 1_000);
+        assert_eq!(bd.gateway.output_tokens, 250);
+        assert_eq!(bd.gateway.cache_read_tokens, 300);
+        assert_eq!(bd.gateway.cache_write_tokens, 50);
+        assert_eq!(bd.gateway.reasoning_tokens, 20);
+        assert!((bd.gateway.cost_usd - 0.04).abs() < 1e-9);
+
+        // Also exercise all-time (UNIX_EPOCH) branch on the empty-local fast path.
+        let all_time = db
+            .usage_combined(
+                DateTime::<Utc>::UNIX_EPOCH,
+                24,
+                10,
+                UsageScope::Local,
+                &UsageFilter::default(),
+            )
+            .expect("local scope all-time fast path");
+        assert_eq!(all_time.summary.total_requests, 0);
+        assert!(all_time.recent_requests.is_empty());
+        assert!(!all_time.series.is_empty());
+        assert!(all_time.series.iter().all(|b| b.requests == 0));
     }
 }

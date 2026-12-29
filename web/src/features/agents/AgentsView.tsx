@@ -16,6 +16,7 @@ export interface AgentsViewProps {
   refreshSignal?: number;
   onRefreshingChange?: (busy: boolean) => void;
   onCountChange?: (count: number) => void;
+  onDriftedCountChange?: (count: number) => void;
   gatewayHost?: string;
   gatewayPort?: number;
 }
@@ -25,6 +26,7 @@ export function AgentsView({
   refreshSignal = 0,
   onRefreshingChange,
   onCountChange,
+  onDriftedCountChange,
   gatewayHost,
   gatewayPort,
 }: AgentsViewProps) {
@@ -55,6 +57,7 @@ export function AgentsView({
     refreshSignal,
     onRefreshingChange,
     onCountChange,
+    onDriftedCountChange,
     gatewayHost,
     gatewayPort,
   });

@@ -67,14 +67,6 @@
   color: var(--danger);
 }
 
-.kpi-unit {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-muted);
-  margin-left: 4px;
-  letter-spacing: 0;
-}
-
 .quotas-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -209,6 +201,7 @@
 }
 
 .qc-refresh-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
   border-color: var(--border-strong);
 }
 

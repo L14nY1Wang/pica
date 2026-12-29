@@ -323,18 +323,6 @@
   text-overflow: ellipsis;
 }
 
-.key-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 5px;
-  border-radius: var(--radius-xs);
-  border: 1px solid var(--border);
-  background: var(--surface-subtle);
-  font-size: 10px;
-  color: var(--text-muted);
-  flex-shrink: 0;
-}
-
 /* Center Column: Single Iconic pica Gateway Hub (Magpie-Style) */
 .pica-hub-card {
   width: 100%;

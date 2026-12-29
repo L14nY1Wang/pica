@@ -1,4 +1,4 @@
-@layer tokens, base, primitives, pages;
+@layer tokens, base, primitives;
 
 @import './tokens.css';
 @import './base.css';

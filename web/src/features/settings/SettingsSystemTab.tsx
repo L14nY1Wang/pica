@@ -68,16 +68,16 @@ export function SettingsSystemTab({
         </div>
       )}
 
-      <div class={styles.settingsPanel}>
-        <div class={styles.settingsRow}>
-          <div class={styles.settingsRowLabel}>版本</div>
-          <div class={styles.settingsRowControl}>
+      <div class="settings-panel">
+        <div class="settings-row">
+          <div class="settings-row-label">版本</div>
+          <div class="settings-row-control">
             <span class="mono">{version ? `v${version}` : '—'}</span>
           </div>
         </div>
 
-        <div class={styles.settingsRow}>
-          <div class={styles.settingsRowLabel}>
+        <div class="settings-row">
+          <div class="settings-row-label">
             <span>服务状态</span>
             {gateway?.restart_required && (
               <span class="field-hint" style={{ color: 'var(--warn)' }}>
@@ -85,7 +85,7 @@ export function SettingsSystemTab({
               </span>
             )}
           </div>
-          <div class={styles.settingsRowControl}>
+          <div class="settings-row-control">
             <div class={styles.settingsServiceControl}>
               <span class="status-inline mono">
                 <span
@@ -118,16 +118,16 @@ export function SettingsSystemTab({
           </div>
         </div>
 
-        <div class={styles.settingsRow}>
-          <div class={styles.settingsRowLabel}>密钥存储后端</div>
-          <div class={styles.settingsRowControl}>
+        <div class="settings-row">
+          <div class="settings-row-label">密钥存储后端</div>
+          <div class="settings-row-control">
             <span class="mono">{secretBackend || 'encrypted-file-vault'}</span>
           </div>
         </div>
 
-        <div class={styles.settingsRow}>
-          <div class={styles.settingsRowLabel}>用量保留</div>
-          <div class={styles.settingsRowControl}>
+        <div class="settings-row">
+          <div class="settings-row-label">用量保留</div>
+          <div class="settings-row-control">
             <div class={`seg-group ${styles.retentionSeg}`}>
               {retentionOptions.map((opt) => (
                 <button

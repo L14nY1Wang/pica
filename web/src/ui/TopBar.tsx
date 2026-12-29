@@ -48,8 +48,6 @@ export interface TopBarProps {
   gatewayPort?: number;
   counts?: NavCounts;
   onNotify: (msg: string, kind?: 'ok' | 'danger' | 'info') => void;
-  showDesignTab?: boolean;
-  showDesignLink?: boolean;
 }
 
 const CORE_NAV_TABS: Array<{ id: NavTab; label: string }> = [
@@ -63,10 +61,9 @@ const CORE_NAV_TABS: Array<{ id: NavTab; label: string }> = [
   { id: 'plugins', label: '插件' },
 ];
 
-const DESIGN_TAB: { id: NavTab; label: string } = {
-  id: 'design',
-  label: '设计系统',
-};
+const NAV_TABS: Array<{ id: NavTab; label: string }> = import.meta.env.DEV
+  ? [...CORE_NAV_TABS, { id: 'design', label: '设计系统' }]
+  : CORE_NAV_TABS;
 
 function formatNavCount(value?: number): string | null {
   if (typeof value !== 'number' || value <= 0) return null;
@@ -88,12 +85,7 @@ export function TopBar({
   gatewayPort = 3426,
   counts,
   onNotify,
-  showDesignTab,
-  showDesignLink,
 }: TopBarProps) {
-  const includeDesign = showDesignTab ?? showDesignLink ?? Boolean(import.meta.env.DEV);
-  const navTabs = includeDesign ? [...CORE_NAV_TABS, DESIGN_TAB] : CORE_NAV_TABS;
-
   const displayHost = gateway?.runtime_host || gateway?.host || gatewayHost;
   const displayPort = gateway?.runtime_port ?? gateway?.port ?? gatewayPort;
   const addr = `${displayHost}:${displayPort}`;
@@ -148,11 +140,11 @@ export function TopBar({
 
       {/* Architectural vertical navigation rail */}
       <nav class="sidebar-nav" aria-label="主导航">
-        {navTabs.map((t) => {
+        {NAV_TABS.map((t) => {
           const countText = formatNavCount(counts?.[t.id]);
           const isActive = active === t.id;
           const showLanBadge = t.id === 'gateway' && lanEnabled;
-          const devTag = t.id === 'design' && !countText ? 'DEV' : null;
+          const devTag = import.meta.env.DEV && t.id === 'design' && !countText ? 'DEV' : null;
           return (
             <button
               key={t.id}

@@ -5,7 +5,7 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use pica_core::{AuthPrincipal, GatewayConfig, TokenVerifyResult};
 
 use crate::error::GatewayError;
@@ -422,10 +422,8 @@ pub async fn enforce_client_budget(
     let needs_monthly = ck.monthly_budget_usd.is_some() || ck.monthly_token_limit.is_some();
 
     if needs_daily || needs_monthly {
-        let day_ago = now - Duration::days(1);
-        let month_ago = now - Duration::days(30);
         let (today_spend, today_tokens, month_spend, month_tokens) = state
-            .client_budget_snapshot_async(&ck.id, day_ago, month_ago)
+            .client_budget_snapshot_async(&ck.id, now)
             .await?;
 
         if let Some(daily_usd) = ck.daily_budget_usd {

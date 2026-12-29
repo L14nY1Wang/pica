@@ -17,12 +17,13 @@ import {
   setUnauthorizedHandler,
 } from './lib/api';
 import { restartGatewayAndWait } from './lib/restart';
+import { buildStatusBanners } from './lib/statusBanners.ts';
 import type { GatewayInfo, OverviewResponse } from './lib/types';
 import { parseTabFromHash } from './lib/utils/index.ts';
 import { AuthGate } from './ui/AuthGate';
 import { DesignShowcase } from './ui/DesignShowcase';
 import { MoonIcon, PicaLogo, SunIcon } from './ui/icons';
-import { StatusBannerStack, type StatusBannerItem } from './ui/StatusBanner';
+import { StatusBannerStack } from './ui/StatusBanner';
 import { ToastContainer, type ToastItem } from './ui/Toast';
 import { TopBar, type NavCounts, type NavTab } from './ui/TopBar';
 
@@ -133,20 +134,12 @@ export function App() {
       providers: ov.providers_count,
       routing: ov.groups_count,
     }));
+    const drifted = ov.drifted_agents_count ?? 0;
+    setDriftedAgentsCount(drifted);
+    if (drifted === 0) setDismissedDriftBanner(false);
   }, []);
 
   const loadAuxCounts = useCallback((signal?: AbortSignal) => {
-    api
-      .agents(signal)
-      .then((list) => {
-        if (signal?.aborted) return;
-        const drifted = list.filter((a) => a.wired && a.port_drifted).length;
-        setDriftedAgentsCount(drifted);
-        if (drifted === 0) setDismissedDriftBanner(false);
-      })
-      .catch(() => {
-        // ignore agent drift fetch failures
-      });
     api
       .plugins(signal)
       .then((list) => {
@@ -415,6 +408,11 @@ export function App() {
     setNavCounts((prev) => (prev.agent === count ? prev : { ...prev, agent: count }));
   }, []);
 
+  const handleDriftedCountChange = useCallback((count: number) => {
+    setDriftedAgentsCount(count);
+    if (count === 0) setDismissedDriftBanner(false);
+  }, []);
+
   const handleProvidersCountChange = useCallback((count: number) => {
     setNavCounts((prev) => (prev.providers === count ? prev : { ...prev, providers: count }));
   }, []);
@@ -438,44 +436,34 @@ export function App() {
   const liveGatewayHost = gateway?.runtime_host || gateway?.host;
   const liveGatewayPort = gateway?.runtime_port ?? gateway?.port;
 
-  const statusBanners = useMemo<StatusBannerItem[]>(() => {
-    const items: StatusBannerItem[] = [];
-    if (gateway?.restart_required) {
-      items.push({
-        id: 'restart-required',
-        tone: 'warn',
-        title: '网关监听配置已修改，重启后生效',
-        detail: `已保存 ${gateway.host}:${gateway.port}，当前仍运行在 ${liveGatewayHost}:${liveGatewayPort}`,
-        actionLabel: restartingGateway ? '重启中…' : '立即重启',
-        actionDisabled: restartingGateway,
-        onAction: () => {
+  const statusBanners = useMemo(
+    () =>
+      buildStatusBanners({
+        gateway,
+        liveGatewayHost,
+        liveGatewayPort,
+        restartingGateway,
+        onRestart: () => {
           void handleBannerRestart();
         },
-      });
-    }
-    if (driftedAgentsCount > 0 && !dismissedDriftBanner && tab !== 'agent') {
-      items.push({
-        id: 'agent-port-drift',
-        tone: 'warn',
-        title: `${driftedAgentsCount} 个已接入 Agent 端口漂移`,
-        detail: '本地配置文件仍指向旧网关地址，建议同步到当前监听端口。',
-        actionLabel: '前往同步',
-        onAction: () => setTab('agent'),
-        onDismiss: () => setDismissedDriftBanner(true),
-      });
-    }
-    return items;
-  }, [
-    gateway,
-    liveGatewayHost,
-    liveGatewayPort,
-    restartingGateway,
-    handleBannerRestart,
-    driftedAgentsCount,
-    dismissedDriftBanner,
-    tab,
-    setTab,
-  ]);
+        driftedAgentsCount,
+        dismissedDriftBanner,
+        activeTab: tab,
+        onNavigateToAgents: () => setTab('agent'),
+        onDismissDrift: () => setDismissedDriftBanner(true),
+      }),
+    [
+      gateway,
+      liveGatewayHost,
+      liveGatewayPort,
+      restartingGateway,
+      handleBannerRestart,
+      driftedAgentsCount,
+      dismissedDriftBanner,
+      tab,
+      setTab,
+    ]
+  );
 
   if (!healthChecked) {
     return (
@@ -563,6 +551,7 @@ export function App() {
             refreshSignal={refreshSignal}
             onRefreshingChange={refreshHandlers.agent}
             onCountChange={handleAgentCountChange}
+            onDriftedCountChange={handleDriftedCountChange}
             gatewayHost={liveGatewayHost}
             gatewayPort={liveGatewayPort}
           />

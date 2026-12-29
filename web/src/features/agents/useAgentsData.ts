@@ -14,6 +14,7 @@ export interface UseAgentsDataOptions {
   refreshSignal: number;
   onRefreshingChange?: (busy: boolean) => void;
   onCountChange?: (count: number) => void;
+  onDriftedCountChange?: (count: number) => void;
   gatewayHost?: string;
   gatewayPort?: number;
 }
@@ -23,6 +24,7 @@ export function useAgentsData({
   refreshSignal,
   onRefreshingChange,
   onCountChange,
+  onDriftedCountChange,
   gatewayHost,
   gatewayPort,
 }: UseAgentsDataOptions) {
@@ -141,6 +143,10 @@ export function useAgentsData({
   useEffect(() => {
     if (loaded) onCountChange?.(wiredCount);
   }, [loaded, wiredCount, onCountChange]);
+
+  useEffect(() => {
+    if (loaded) onDriftedCountChange?.(driftedCount);
+  }, [loaded, driftedCount, onDriftedCountChange]);
 
   function effectiveModel(agent: AgentStatus): string {
     const sel = (selectedModels[agent.id] || '').trim();

@@ -41,7 +41,6 @@ pub enum TokenVerifyResult {
 
 #[derive(Debug, Clone)]
 struct IndexedClientKey {
-    digest: [u8; 32],
     id: String,
     enabled: bool,
     expires_at: Option<DateTime<Utc>>,
@@ -50,17 +49,16 @@ struct IndexedClientKey {
 /// Pre-decoded O(1) SHA-256 lookup index over configured [`ClientKeyConfig`] entries.
 ///
 /// Built once when config loads or mutates so hot-path authentication never re-runs
-/// `hex::decode` or linearly scans all client keys on every request.
+/// `hex::decode` or linearly scans all client keys on every request. Lookup keys the
+/// map by SHA-256 digests rather than raw secret bytes.
 #[derive(Debug, Clone, Default)]
 pub struct ClientKeyIndex {
-    entries: Vec<IndexedClientKey>,
-    by_digest: HashMap<[u8; 32], Vec<usize>>,
+    by_digest: HashMap<[u8; 32], Vec<IndexedClientKey>>,
 }
 
 impl ClientKeyIndex {
     pub fn from_config(config: &AppConfig) -> Self {
-        let mut entries = Vec::with_capacity(config.client_keys.len());
-        let mut by_digest: HashMap<[u8; 32], Vec<usize>> =
+        let mut by_digest: HashMap<[u8; 32], Vec<IndexedClientKey>> =
             HashMap::with_capacity(config.client_keys.len());
         for ck in &config.client_keys {
             let Ok(decoded) = hex::decode(&ck.key_hash) else {
@@ -71,16 +69,13 @@ impl ClientKeyIndex {
             }
             let mut digest = [0u8; 32];
             digest.copy_from_slice(&decoded);
-            let idx = entries.len();
-            entries.push(IndexedClientKey {
-                digest,
+            by_digest.entry(digest).or_default().push(IndexedClientKey {
                 id: ck.id.clone(),
                 enabled: ck.enabled,
                 expires_at: ck.expires_at,
             });
-            by_digest.entry(digest).or_default().push(idx);
         }
-        Self { entries, by_digest }
+        Self { by_digest }
     }
 }
 
@@ -273,9 +268,9 @@ impl LocalAuthManager {
 
     /// O(1) indexed variant of [`Self::verify_token`] using a pre-decoded [`ClientKeyIndex`].
     ///
-    /// Computes SHA-256 once, performs an O(1) digest bucket lookup followed by constant-time
-    /// digest comparison (`subtle::ConstantTimeEq`), and distinguishes expired enabled keys
-    /// without a second hash/scan pass.
+    /// Computes SHA-256 once, compares the local admin key in constant time, and looks up
+    /// client keys by SHA-256 digest (rather than raw secret bytes) while distinguishing
+    /// expired enabled keys without a second hash/scan pass.
     pub fn verify_token_indexed(
         &self,
         token: &str,
@@ -289,18 +284,14 @@ impl LocalAuthManager {
             return TokenVerifyResult::Valid(AuthPrincipal::LocalAdmin);
         }
 
-        let Some(indices) = index.by_digest.get(&candidate_digest) else {
+        let Some(entries) = index.by_digest.get(&candidate_digest) else {
             return TokenVerifyResult::Invalid;
         };
 
         let now = Utc::now();
         let mut saw_expired = false;
-        for &idx in indices {
-            let entry = &index.entries[idx];
+        for entry in entries {
             if !entry.enabled {
-                continue;
-            }
-            if !bool::from(candidate_digest.ct_eq(&entry.digest)) {
                 continue;
             }
             if entry.expires_at.is_some_and(|exp| now >= exp) {

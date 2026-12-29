@@ -1,12 +1,14 @@
 import { defineConfig } from 'vite';
 import preact from '@preact/preset-vite';
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   plugins: [preact()],
   base: '/',
   css: {
     modules: {
       localsConvention: 'camelCase',
+      generateScopedName:
+        mode === 'production' ? '[hash:base64:6]' : '[local]_[hash:base64:5]',
     },
   },
   build: {
@@ -27,4 +29,4 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 5173,
   },
-});
+}));

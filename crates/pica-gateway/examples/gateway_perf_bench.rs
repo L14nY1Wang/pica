@@ -623,6 +623,152 @@ struct HttpSpec {
     verify_not_contains: Option<String>,
 }
 
+fn build_request(client: &reqwest::Client, spec: &HttpSpec) -> reqwest::RequestBuilder {
+    let mut rb = client.request(spec.method.clone(), &spec.url);
+    for (k, v) in &spec.headers {
+        rb = rb.header(k.as_str(), v.as_str());
+    }
+    if let Some(ref b) = spec.body {
+        rb = rb.body(b.clone());
+    }
+    rb
+}
+
+struct BenchStats {
+    latencies_ns: Vec<u64>,
+    ttft_ns: Option<Vec<u64>>,
+    errors: u64,
+    elapsed_secs: f64,
+    total_bytes: Option<u64>,
+    events_per_req: Option<u64>,
+}
+
+fn summarize_bench(
+    suite: &str,
+    case: &str,
+    concurrency: usize,
+    mut stats: BenchStats,
+    note: Option<String>,
+) -> BenchResult {
+    stats.latencies_ns.sort_unstable();
+    let count = stats.latencies_ns.len() as u64;
+    let avg_ms = if count > 0 {
+        (stats
+            .latencies_ns
+            .iter()
+            .map(|&v| v as u128)
+            .sum::<u128>() as f64
+            / count as f64)
+            / 1_000_000.0
+    } else {
+        0.0
+    };
+    let denom = stats.elapsed_secs.max(1e-9);
+    let (ttft_p50_ms, ttft_p95_ms, ttft_p99_ms) = match stats.ttft_ns {
+        Some(mut ttft) => {
+            ttft.sort_unstable();
+            (
+                Some(percentile_ns(&ttft, 50.0)),
+                Some(percentile_ns(&ttft, 95.0)),
+                Some(percentile_ns(&ttft, 99.0)),
+            )
+        }
+        None => (None, None, None),
+    };
+    let throughput_mb_s = stats.total_bytes.and_then(|bytes| {
+        if ttft_p50_ms.is_some() {
+            Some((bytes as f64 / (1024.0 * 1024.0)) / denom)
+        } else if bytes > 0 && stats.elapsed_secs > 0.0 {
+            Some((bytes as f64 / (1024.0 * 1024.0)) / stats.elapsed_secs)
+        } else {
+            None
+        }
+    });
+    let chunks_per_sec = stats.events_per_req.map(|ev| (count * ev) as f64 / denom);
+
+    BenchResult {
+        suite: suite.to_string(),
+        case: case.to_string(),
+        concurrency,
+        requests: count,
+        errors: stats.errors,
+        duration_secs: stats.elapsed_secs,
+        rps: count as f64 / denom,
+        avg_ms,
+        p50_ms: percentile_ns(&stats.latencies_ns, 50.0),
+        p90_ms: percentile_ns(&stats.latencies_ns, 90.0),
+        p95_ms: percentile_ns(&stats.latencies_ns, 95.0),
+        p99_ms: percentile_ns(&stats.latencies_ns, 99.0),
+        p999_ms: percentile_ns(&stats.latencies_ns, 99.9),
+        max_ms: percentile_ns(&stats.latencies_ns, 100.0),
+        ttft_p50_ms,
+        ttft_p95_ms,
+        ttft_p99_ms,
+        throughput_mb_s,
+        chunks_per_sec,
+        note,
+    }
+}
+
+fn spawn_http_workers<F>(
+    client: &reqwest::Client,
+    concurrency: usize,
+    stop: &Arc<AtomicBool>,
+    make_spec: Arc<F>,
+) -> Vec<tokio::task::JoinHandle<(Vec<u64>, u64, u64)>>
+where
+    F: Fn(usize, u64) -> HttpSpec + Send + Sync + 'static,
+{
+    let mut handles = Vec::with_capacity(concurrency);
+    for wid in 0..concurrency {
+        let c = client.clone();
+        let f = Arc::clone(&make_spec);
+        let st = Arc::clone(stop);
+        handles.push(tokio::spawn(async move {
+            let mut lats: Vec<u64> = Vec::with_capacity(1024);
+            let mut errs: u64 = 0;
+            let mut total_bytes: u64 = 0;
+            let mut seq: u64 = 1000;
+            while !st.load(Ordering::Relaxed) {
+                seq += 1;
+                let sp = f(wid, seq);
+                let req_bytes = sp.body.as_ref().map_or(0, |b| b.len() as u64);
+                let t0 = Instant::now();
+                match build_request(&c, &sp).send().await {
+                    Ok(resp) => {
+                        let ok_status = resp.status().as_u16() == sp.expected_status;
+                        match resp.bytes().await {
+                            Ok(bytes) if ok_status => {
+                                total_bytes += req_bytes + bytes.len() as u64;
+                                lats.push(t0.elapsed().as_nanos() as u64);
+                            }
+                            _ => errs += 1,
+                        }
+                    }
+                    Err(_) => errs += 1,
+                }
+            }
+            (lats, errs, total_bytes)
+        }));
+    }
+    handles
+}
+
+async fn collect_http_workers(
+    handles: Vec<tokio::task::JoinHandle<(Vec<u64>, u64, u64)>>,
+) -> (Vec<u64>, u64, u64) {
+    let mut all_lats = Vec::new();
+    let mut total_errs = 0u64;
+    let mut total_bytes = 0u64;
+    for h in handles {
+        let (l, e, b) = h.await.expect("worker join");
+        all_lats.extend(l);
+        total_errs += e;
+        total_bytes += b;
+    }
+    (all_lats, total_errs, total_bytes)
+}
+
 fn run_http_bench(
     rt: &Runtime,
     suite: &str,
@@ -633,162 +779,16 @@ fn run_http_bench(
     duration: Duration,
     note: Option<String>,
 ) -> BenchResult {
-    rt.block_on(async move {
-        let client = build_client(concurrency);
-
-        // 1. Single semantic sanity check
-        {
-            let mut rb = client.request(spec.method.clone(), &spec.url);
-            for (k, v) in &spec.headers {
-                rb = rb.header(k.as_str(), v.as_str());
-            }
-            if let Some(ref b) = spec.body {
-                rb = rb.body(b.clone());
-            }
-            let resp = rb
-                .send()
-                .await
-                .unwrap_or_else(|e| panic!("[{suite}/{case}] sanity request failed: {e}"));
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            assert_eq!(
-                status, spec.expected_status,
-                "[{suite}/{case}] sanity status mismatch: got {status}, body={body}"
-            );
-            if let Some(ref needle) = spec.verify_contains {
-                assert!(
-                    body.contains(needle),
-                    "[{suite}/{case}] sanity body missing '{needle}': {body}"
-                );
-            }
-            if let Some(ref forbidden) = spec.verify_not_contains {
-                assert!(
-                    !body.contains(forbidden),
-                    "[{suite}/{case}] sanity body unexpectedly contains '{forbidden}': {body}"
-                );
-            }
-        }
-
-        // 2. Warmup
-        let warm_per_worker = (warmup_reqs / concurrency.max(1)).max(1);
-        let mut warm_handles = Vec::with_capacity(concurrency);
-        for _ in 0..concurrency {
-            let c = client.clone();
-            let sp = spec.clone();
-            warm_handles.push(tokio::spawn(async move {
-                for _ in 0..warm_per_worker {
-                    let mut rb = c.request(sp.method.clone(), &sp.url);
-                    for (k, v) in &sp.headers {
-                        rb = rb.header(k.as_str(), v.as_str());
-                    }
-                    if let Some(ref b) = sp.body {
-                        rb = rb.body(b.clone());
-                    }
-                    if let Ok(r) = rb.send().await {
-                        let _ = r.bytes().await;
-                    }
-                }
-            }));
-        }
-        for h in warm_handles {
-            let _ = h.await;
-        }
-
-        // 3. Timed measurement
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_timer = Arc::clone(&stop);
-        tokio::spawn(async move {
-            tokio::time::sleep(duration).await;
-            stop_timer.store(true, Ordering::Relaxed);
-        });
-
-        let bench_start = Instant::now();
-        let mut handles = Vec::with_capacity(concurrency);
-        for _ in 0..concurrency {
-            let c = client.clone();
-            let sp = spec.clone();
-            let st = Arc::clone(&stop);
-            handles.push(tokio::spawn(async move {
-                let mut lats: Vec<u64> = Vec::with_capacity(2048);
-                let mut errs: u64 = 0;
-                let mut total_bytes: u64 = 0;
-                let req_bytes = sp.body.as_ref().map_or(0, |b| b.len() as u64);
-                while !st.load(Ordering::Relaxed) {
-                    let t0 = Instant::now();
-                    let mut rb = c.request(sp.method.clone(), &sp.url);
-                    for (k, v) in &sp.headers {
-                        rb = rb.header(k.as_str(), v.as_str());
-                    }
-                    if let Some(ref b) = sp.body {
-                        rb = rb.body(b.clone());
-                    }
-                    match rb.send().await {
-                        Ok(resp) => {
-                            let ok_status = resp.status().as_u16() == sp.expected_status;
-                            match resp.bytes().await {
-                                Ok(bytes) if ok_status => {
-                                    total_bytes += req_bytes + bytes.len() as u64;
-                                    lats.push(t0.elapsed().as_nanos() as u64);
-                                }
-                                _ => errs += 1,
-                            }
-                        }
-                        Err(_) => errs += 1,
-                    }
-                }
-                (lats, errs, total_bytes)
-            }));
-        }
-
-        let mut all_lats: Vec<u64> = Vec::new();
-        let mut total_errs: u64 = 0;
-        let mut total_bytes: u64 = 0;
-        for h in handles {
-            let (lats, errs, bytes) = h.await.expect("worker join");
-            all_lats.extend(lats);
-            total_errs += errs;
-            total_bytes += bytes;
-        }
-        let elapsed = bench_start.elapsed().as_secs_f64();
-
-        all_lats.sort_unstable();
-        let count = all_lats.len() as u64;
-        let avg_ms = if count > 0 {
-            (all_lats.iter().map(|&v| v as u128).sum::<u128>() as f64 / count as f64) / 1_000_000.0
-        } else {
-            0.0
-        };
-        let mb_s = if total_bytes > 0 && elapsed > 0.0 {
-            Some((total_bytes as f64 / (1024.0 * 1024.0)) / elapsed)
-        } else {
-            None
-        };
-
-        let res = BenchResult {
-            suite: suite.to_string(),
-            case: case.to_string(),
-            concurrency,
-            requests: count,
-            errors: total_errs,
-            duration_secs: elapsed,
-            rps: count as f64 / elapsed.max(1e-9),
-            avg_ms,
-            p50_ms: percentile_ns(&all_lats, 50.0),
-            p90_ms: percentile_ns(&all_lats, 90.0),
-            p95_ms: percentile_ns(&all_lats, 95.0),
-            p99_ms: percentile_ns(&all_lats, 99.0),
-            p999_ms: percentile_ns(&all_lats, 99.9),
-            max_ms: percentile_ns(&all_lats, 100.0),
-            ttft_p50_ms: None,
-            ttft_p95_ms: None,
-            ttft_p99_ms: None,
-            throughput_mb_s: mb_s,
-            chunks_per_sec: None,
-            note,
-        };
-        print_result(&res);
-        res
-    })
+    run_http_bench_dynamic(
+        rt,
+        suite,
+        case,
+        concurrency,
+        warmup_reqs,
+        duration,
+        note,
+        move |_, _| spec.clone(),
+    )
 }
 
 fn run_http_bench_dynamic<F>(
@@ -808,17 +808,10 @@ where
     rt.block_on(async move {
         let client = build_client(concurrency);
 
-        // Sanity
+        // 1. Single semantic sanity check
         {
             let sp = make_spec(0, 0);
-            let mut rb = client.request(sp.method.clone(), &sp.url);
-            for (k, v) in &sp.headers {
-                rb = rb.header(k.as_str(), v.as_str());
-            }
-            if let Some(ref b) = sp.body {
-                rb = rb.body(b.clone());
-            }
-            let resp = rb
+            let resp = build_request(&client, &sp)
                 .send()
                 .await
                 .unwrap_or_else(|e| panic!("[{suite}/{case}] sanity request failed: {e}"));
@@ -829,11 +822,20 @@ where
                 "[{suite}/{case}] sanity status mismatch: got {status}, body={body}"
             );
             if let Some(ref needle) = sp.verify_contains {
-                assert!(body.contains(needle), "[{suite}/{case}] missing '{needle}': {body}");
+                assert!(
+                    body.contains(needle),
+                    "[{suite}/{case}] sanity body missing '{needle}': {body}"
+                );
+            }
+            if let Some(ref forbidden) = sp.verify_not_contains {
+                assert!(
+                    !body.contains(forbidden),
+                    "[{suite}/{case}] sanity body unexpectedly contains '{forbidden}': {body}"
+                );
             }
         }
 
-        // Warmup
+        // 2. Warmup
         let warm_per_worker = (warmup_reqs / concurrency.max(1)).max(1);
         let mut wh = Vec::with_capacity(concurrency);
         for wid in 0..concurrency {
@@ -842,14 +844,7 @@ where
             wh.push(tokio::spawn(async move {
                 for i in 0..warm_per_worker {
                     let sp = f(wid, i as u64);
-                    let mut rb = c.request(sp.method.clone(), &sp.url);
-                    for (k, v) in &sp.headers {
-                        rb = rb.header(k.as_str(), v.as_str());
-                    }
-                    if let Some(ref b) = sp.body {
-                        rb = rb.body(b.clone());
-                    }
-                    if let Ok(r) = rb.send().await {
+                    if let Ok(r) = build_request(&c, &sp).send().await {
                         let _ = r.bytes().await;
                     }
                 }
@@ -859,6 +854,7 @@ where
             let _ = h.await;
         }
 
+        // 3. Timed measurement
         let stop = Arc::new(AtomicBool::new(false));
         let stop_timer = Arc::clone(&stop);
         tokio::spawn(async move {
@@ -867,78 +863,24 @@ where
         });
 
         let bench_start = Instant::now();
-        let mut handles = Vec::with_capacity(concurrency);
-        for wid in 0..concurrency {
-            let c = client.clone();
-            let f = Arc::clone(&make_spec);
-            let st = Arc::clone(&stop);
-            handles.push(tokio::spawn(async move {
-                let mut lats: Vec<u64> = Vec::with_capacity(1024);
-                let mut errs: u64 = 0;
-                let mut seq: u64 = 1000;
-                while !st.load(Ordering::Relaxed) {
-                    seq += 1;
-                    let sp = f(wid, seq);
-                    let t0 = Instant::now();
-                    let mut rb = c.request(sp.method.clone(), &sp.url);
-                    for (k, v) in &sp.headers {
-                        rb = rb.header(k.as_str(), v.as_str());
-                    }
-                    if let Some(ref b) = sp.body {
-                        rb = rb.body(b.clone());
-                    }
-                    match rb.send().await {
-                        Ok(resp) => {
-                            let ok_status = resp.status().as_u16() == sp.expected_status;
-                            match resp.bytes().await {
-                                Ok(_) if ok_status => lats.push(t0.elapsed().as_nanos() as u64),
-                                _ => errs += 1,
-                            }
-                        }
-                        Err(_) => errs += 1,
-                    }
-                }
-                (lats, errs)
-            }));
-        }
-
-        let mut all_lats = Vec::new();
-        let mut total_errs = 0;
-        for h in handles {
-            let (l, e) = h.await.expect("join");
-            all_lats.extend(l);
-            total_errs += e;
-        }
+        let handles = spawn_http_workers(&client, concurrency, &stop, make_spec);
+        let (all_lats, total_errs, total_bytes) = collect_http_workers(handles).await;
         let elapsed = bench_start.elapsed().as_secs_f64();
-        all_lats.sort_unstable();
-        let count = all_lats.len() as u64;
-        let avg_ms = if count > 0 {
-            (all_lats.iter().map(|&v| v as u128).sum::<u128>() as f64 / count as f64) / 1_000_000.0
-        } else {
-            0.0
-        };
-        let res = BenchResult {
-            suite: suite.to_string(),
-            case: case.to_string(),
+
+        let res = summarize_bench(
+            suite,
+            case,
             concurrency,
-            requests: count,
-            errors: total_errs,
-            duration_secs: elapsed,
-            rps: count as f64 / elapsed.max(1e-9),
-            avg_ms,
-            p50_ms: percentile_ns(&all_lats, 50.0),
-            p90_ms: percentile_ns(&all_lats, 90.0),
-            p95_ms: percentile_ns(&all_lats, 95.0),
-            p99_ms: percentile_ns(&all_lats, 99.0),
-            p999_ms: percentile_ns(&all_lats, 99.9),
-            max_ms: percentile_ns(&all_lats, 100.0),
-            ttft_p50_ms: None,
-            ttft_p95_ms: None,
-            ttft_p99_ms: None,
-            throughput_mb_s: None,
-            chunks_per_sec: None,
+            BenchStats {
+                latencies_ns: all_lats,
+                ttft_ns: None,
+                errors: total_errs,
+                elapsed_secs: elapsed,
+                total_bytes: Some(total_bytes),
+                events_per_req: None,
+            },
             note,
-        };
+        );
         print_result(&res);
         res
     })
@@ -960,14 +902,7 @@ fn run_sse_bench(
 
         // Sanity check full SSE stream payload
         {
-            let mut rb = client.request(spec.method.clone(), &spec.url);
-            for (k, v) in &spec.headers {
-                rb = rb.header(k.as_str(), v.as_str());
-            }
-            if let Some(ref b) = spec.body {
-                rb = rb.body(b.clone());
-            }
-            let resp = rb
+            let resp = build_request(&client, &spec)
                 .send()
                 .await
                 .unwrap_or_else(|e| panic!("[{suite}/{case}] SSE sanity failed: {e}"));
@@ -997,14 +932,7 @@ fn run_sse_bench(
             let sp = spec.clone();
             wh.push(tokio::spawn(async move {
                 for _ in 0..warm_per_worker {
-                    let mut rb = c.request(sp.method.clone(), &sp.url);
-                    for (k, v) in &sp.headers {
-                        rb = rb.header(k.as_str(), v.as_str());
-                    }
-                    if let Some(ref b) = sp.body {
-                        rb = rb.body(b.clone());
-                    }
-                    if let Ok(r) = rb.send().await {
+                    if let Ok(r) = build_request(&c, &sp).send().await {
                         let mut s = r.bytes_stream();
                         while let Some(Ok(_)) = s.next().await {}
                     }
@@ -1035,14 +963,7 @@ fn run_sse_bench(
                 let mut total_bytes: u64 = 0;
                 while !st.load(Ordering::Relaxed) {
                     let t0 = Instant::now();
-                    let mut rb = c.request(sp.method.clone(), &sp.url);
-                    for (k, v) in &sp.headers {
-                        rb = rb.header(k.as_str(), v.as_str());
-                    }
-                    if let Some(ref b) = sp.body {
-                        rb = rb.body(b.clone());
-                    }
-                    match rb.send().await {
+                    match build_request(&c, &sp).send().await {
                         Ok(resp) if resp.status().as_u16() == sp.expected_status => {
                             let mut stream = resp.bytes_stream();
                             let mut first_chunk_ns: Option<u64> = None;
@@ -1089,36 +1010,21 @@ fn run_sse_bench(
             total_bytes += b;
         }
         let elapsed = bench_start.elapsed().as_secs_f64();
-        all_lats.sort_unstable();
-        all_ttft.sort_unstable();
-        let count = all_lats.len() as u64;
-        let avg_ms = if count > 0 {
-            (all_lats.iter().map(|&v| v as u128).sum::<u128>() as f64 / count as f64) / 1_000_000.0
-        } else {
-            0.0
-        };
-        let res = BenchResult {
-            suite: suite.to_string(),
-            case: case.to_string(),
+
+        let res = summarize_bench(
+            suite,
+            case,
             concurrency,
-            requests: count,
-            errors: total_errs,
-            duration_secs: elapsed,
-            rps: count as f64 / elapsed.max(1e-9),
-            avg_ms,
-            p50_ms: percentile_ns(&all_lats, 50.0),
-            p90_ms: percentile_ns(&all_lats, 90.0),
-            p95_ms: percentile_ns(&all_lats, 95.0),
-            p99_ms: percentile_ns(&all_lats, 99.0),
-            p999_ms: percentile_ns(&all_lats, 99.9),
-            max_ms: percentile_ns(&all_lats, 100.0),
-            ttft_p50_ms: Some(percentile_ns(&all_ttft, 50.0)),
-            ttft_p95_ms: Some(percentile_ns(&all_ttft, 95.0)),
-            ttft_p99_ms: Some(percentile_ns(&all_ttft, 99.0)),
-            throughput_mb_s: Some((total_bytes as f64 / (1024.0 * 1024.0)) / elapsed.max(1e-9)),
-            chunks_per_sec: Some((count * expected_events_per_stream) as f64 / elapsed.max(1e-9)),
+            BenchStats {
+                latencies_ns: all_lats,
+                ttft_ns: Some(all_ttft),
+                errors: total_errs,
+                elapsed_secs: elapsed,
+                total_bytes: Some(total_bytes),
+                events_per_req: Some(expected_events_per_stream),
+            },
             note,
-        };
+        );
         print_result(&res);
         res
     })
@@ -1249,59 +1155,38 @@ fn seed_usage_records(db: &UsageDb, count: usize, client_key_id: Option<&str>) -
     t0.elapsed()
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let mut filter: Option<String> = None;
-    let mut json_out: Option<String> = None;
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--filter" if i + 1 < args.len() => {
-                filter = Some(args[i + 1].to_lowercase());
-                i += 2;
-            }
-            "--json-out" if i + 1 < args.len() => {
-                json_out = Some(args[i + 1].clone());
-                i += 2;
-            }
-            _ => i += 1,
+struct BenchRunner {
+    rts: Runtimes,
+    mocks: MockUpstreams,
+    results: Vec<BenchResult>,
+    memory_samples: Vec<MemorySample>,
+}
+
+impl BenchRunner {
+    fn new() -> Self {
+        let rts = Runtimes::new();
+        let mocks = start_mock_upstreams(&rts.upstream);
+        Self {
+            rts,
+            mocks,
+            results: Vec::new(),
+            memory_samples: Vec::new(),
         }
     }
 
-    let should_run = |name: &str| -> bool {
-        match &filter {
-            None => true,
-            Some(f) => name.to_lowercase().contains(f),
-        }
-    };
-
-    let cpu_cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    println!("==========================================================================");
-    println!("  PICA GATEWAY PERFORMANCE BENCHMARK SUITE (RELEASE)");
-    println!("  CPU cores: {cpu_cores} | Topology: upstream(2T) + gateway(4T) + client(4T)");
-    println!("==========================================================================");
-
-    let rts = Runtimes::new();
-    let mocks = start_mock_upstreams(&rts.upstream);
-    let mut results: Vec<BenchResult> = Vec::new();
-    let mut memory_samples: Vec<MemorySample> = Vec::new();
-    let mut record_mem = |label: &str| {
+    fn record_mem(&mut self, label: &str) {
         let rss = current_rss_mb();
         println!("  [MEM] {label}: RSS = {rss:.2} MB");
-        memory_samples.push(MemorySample {
+        self.memory_samples.push(MemorySample {
             label: label.to_string(),
             rss_mb: rss,
         });
-    };
-
-    record_mem("baseline_before_suites");
+    }
 
     // =========================================================================
     // SUITE 1: Framework, Middleware, Static Assets & Auth Token Scaling
     // =========================================================================
-    if should_run("suite1") {
+    fn run_suite1_framework(&mut self) {
         println!("\n=== Suite 1: Framework, Middleware, /v1/models & Auth Scaling ===");
         let mut cfg = AppConfig::default();
         cfg.redaction = off_redaction();
@@ -1312,15 +1197,15 @@ fn main() {
             cfg.upsert_provider(make_provider(
                 &format!("prov-{p}"),
                 WireProtocol::OpenAiChat,
-                &mocks.openai_url,
+                &self.mocks.openai_url,
                 models,
             ));
         }
-        let gw = start_gateway(&rts.gateway, cfg, &[], StorageMode::InMemory);
+        let gw = start_gateway(&self.rts.gateway, cfg, &[], StorageMode::InMemory);
 
         for c in [1, 16, 64, 128] {
-            results.push(run_http_bench(
-                &rts.client,
+            self.results.push(run_http_bench(
+                &self.rts.client,
                 "suite1_framework",
                 "GET /api/health (unauth)",
                 HttpSpec {
@@ -1340,8 +1225,8 @@ fn main() {
         }
 
         for c in [1, 16, 64] {
-            results.push(run_http_bench(
-                &rts.client,
+            self.results.push(run_http_bench(
+                &self.rts.client,
                 "suite1_framework",
                 "GET /v1/models (50 models, admin auth)",
                 HttpSpec {
@@ -1361,8 +1246,8 @@ fn main() {
         }
 
         for c in [16, 64] {
-            results.push(run_http_bench(
-                &rts.client,
+            self.results.push(run_http_bench(
+                &self.rts.client,
                 "suite1_framework",
                 "GET / (embedded Web Console HTML)",
                 HttpSpec {
@@ -1380,9 +1265,9 @@ fn main() {
                 None,
             ));
         }
-        gw.stop(&rts.gateway);
+        gw.stop(&self.rts.gateway);
 
-        // 1c. ClientKey O(N) scan scaling (1 vs 50 vs 200 keys, hitting the LAST key)
+        // 1c. ClientKey lookup scaling (1 vs 50 vs 200 keys, hitting the LAST key)
         for key_count in [1usize, 50, 200] {
             let mut cfg_k = AppConfig::default();
             cfg_k.redaction = off_redaction();
@@ -1399,12 +1284,12 @@ fn main() {
             cfg_k.upsert_provider(make_provider(
                 "openai",
                 WireProtocol::OpenAiChat,
-                &mocks.openai_url,
+                &self.mocks.openai_url,
                 vec![model_info("gpt-4o")],
             ));
-            let gw_k = start_gateway(&rts.gateway, cfg_k, &[], StorageMode::InMemory);
-            results.push(run_http_bench(
-                &rts.client,
+            let gw_k = start_gateway(&self.rts.gateway, cfg_k, &[], StorageMode::InMemory);
+            self.results.push(run_http_bench(
+                &self.rts.client,
                 "suite1_auth_scaling",
                 &format!("Auth ClientKey scan ({key_count} keys, last hit)"),
                 HttpSpec {
@@ -1421,26 +1306,26 @@ fn main() {
                 Duration::from_secs(2),
                 None,
             ));
-            gw_k.stop(&rts.gateway);
+            gw_k.stop(&self.rts.gateway);
         }
     }
 
     // =========================================================================
     // SUITE 2: Non-Streaming Proxy Overhead (Direct vs In-Memory vs On-Disk)
     // =========================================================================
-    if should_run("suite2") {
+    fn run_suite2_proxy_overhead(&mut self) {
         println!("\n=== Suite 2: Non-Streaming Proxy End-to-End & Storage Impact ===");
         let req_body = openai_body("openai/gpt-4o", "Write hello world in Rust.", false);
 
         // 2a. Direct mock baseline
         for c in [1, 16, 64, 128] {
-            results.push(run_http_bench(
-                &rts.client,
+            self.results.push(run_http_bench(
+                &self.rts.client,
                 "suite2_proxy_baseline",
                 "Direct -> Mock OpenAI (no gateway)",
                 HttpSpec {
                     method: reqwest::Method::POST,
-                    url: format!("{}/v1/chat/completions", mocks.openai_url),
+                    url: format!("{}/v1/chat/completions", self.mocks.openai_url),
                     headers: auth_bearer_headers(MOCK_OPENAI_KEY),
                     body: Some(req_body.clone()),
                     expected_status: 200,
@@ -1461,18 +1346,18 @@ fn main() {
             cfg.upsert_provider(make_provider(
                 "openai",
                 WireProtocol::OpenAiChat,
-                &mocks.openai_url,
+                &self.mocks.openai_url,
                 vec![model_info("gpt-4o")],
             ));
             let gw = start_gateway(
-                &rts.gateway,
+                &self.rts.gateway,
                 cfg,
                 &[("provider:openai:default", MOCK_OPENAI_KEY)],
                 StorageMode::InMemory,
             );
             for c in [1, 16, 64, 128] {
-                results.push(run_http_bench(
-                    &rts.client,
+                self.results.push(run_http_bench(
+                    &self.rts.client,
                     "suite2_proxy_inmem",
                     "Gateway InMem (MemDB+MemSecret, Redact=OFF)",
                     HttpSpec {
@@ -1490,7 +1375,7 @@ fn main() {
                     None,
                 ));
             }
-            gw.stop(&rts.gateway);
+            gw.stop(&self.rts.gateway);
         }
 
         // 2c. Gateway with On-Disk WAL SQLite + EncryptedFileVault (Redaction OFF)
@@ -1500,18 +1385,18 @@ fn main() {
             cfg.upsert_provider(make_provider(
                 "openai",
                 WireProtocol::OpenAiChat,
-                &mocks.openai_url,
+                &self.mocks.openai_url,
                 vec![model_info("gpt-4o")],
             ));
             let gw = start_gateway(
-                &rts.gateway,
+                &self.rts.gateway,
                 cfg,
                 &[("provider:openai:default", MOCK_OPENAI_KEY)],
                 StorageMode::OnDiskRealistic,
             );
             for c in [1, 16, 64, 128] {
-                results.push(run_http_bench(
-                    &rts.client,
+                self.results.push(run_http_bench(
+                    &self.rts.client,
                     "suite2_proxy_ondisk",
                     "Gateway OnDisk (WAL DB+EncVault, Redact=OFF)",
                     HttpSpec {
@@ -1529,7 +1414,7 @@ fn main() {
                     None,
                 ));
             }
-            gw.stop(&rts.gateway);
+            gw.stop(&self.rts.gateway);
         }
 
         // 2d. Gateway DEFAULT production config (On-Disk WAL + EncVault + Redact=ON default)
@@ -1538,18 +1423,18 @@ fn main() {
             cfg.upsert_provider(make_provider(
                 "openai",
                 WireProtocol::OpenAiChat,
-                &mocks.openai_url,
+                &self.mocks.openai_url,
                 vec![model_info("gpt-4o")],
             ));
             let gw = start_gateway(
-                &rts.gateway,
+                &self.rts.gateway,
                 cfg,
                 &[("provider:openai:default", MOCK_OPENAI_KEY)],
                 StorageMode::OnDiskRealistic,
             );
             for c in [1, 16, 64] {
-                results.push(run_http_bench(
-                    &rts.client,
+                self.results.push(run_http_bench(
+                    &self.rts.client,
                     "suite2_proxy_default",
                     "Gateway Default Prod (WAL+Vault+Redact=ON)",
                     HttpSpec {
@@ -1567,38 +1452,38 @@ fn main() {
                     None,
                 ));
             }
-            gw.stop(&rts.gateway);
+            gw.stop(&self.rts.gateway);
         }
     }
 
     // =========================================================================
     // SUITE 3: Cross-Protocol Translation Matrix
     // =========================================================================
-    if should_run("suite3") {
+    fn run_suite3_protocol_matrix(&mut self) {
         println!("\n=== Suite 3: Multi-Protocol Translation Overhead ===");
         let mut cfg = AppConfig::default();
         cfg.redaction = off_redaction();
         cfg.upsert_provider(make_provider(
             "openai",
             WireProtocol::OpenAiChat,
-            &mocks.openai_url,
+            &self.mocks.openai_url,
             vec![model_info("gpt-4o")],
         ));
         cfg.upsert_provider(make_provider(
             "openai-tool",
             WireProtocol::OpenAiChat,
-            &mocks.openai_tool_url,
+            &self.mocks.openai_tool_url,
             vec![model_info("gpt-4o")],
         ));
         cfg.upsert_provider(make_provider(
             "gemini",
             WireProtocol::Gemini,
-            &mocks.gemini_url,
+            &self.mocks.gemini_url,
             vec![model_info("gemini-2.5-flash")],
         ));
 
         let gw = start_gateway(
-            &rts.gateway,
+            &self.rts.gateway,
             cfg,
             &[
                 ("provider:openai:default", MOCK_OPENAI_KEY),
@@ -1680,8 +1565,8 @@ fn main() {
 
         for (name, spec) in proto_cases {
             for c in [1, 32] {
-                results.push(run_http_bench(
-                    &rts.client,
+                self.results.push(run_http_bench(
+                    &self.rts.client,
                     "suite3_protocol_matrix",
                     name,
                     spec.clone(),
@@ -1692,13 +1577,13 @@ fn main() {
                 ));
             }
         }
-        gw.stop(&rts.gateway);
+        gw.stop(&self.rts.gateway);
     }
 
     // =========================================================================
     // SUITE 4: Large Payload (Long Context) Scaling
     // =========================================================================
-    if should_run("suite4") {
+    fn run_suite4_payload_scaling(&mut self) {
         println!("\n=== Suite 4: Large Payload (Long Context) Scaling ===");
         let make_text = |bytes_target: usize, with_secrets: bool| -> String {
             let chunk = "fn compute_metrics(xs: &[f64]) -> f64 { xs.iter().sum::<f64>() / xs.len().max(1) as f64 }\n";
@@ -1722,11 +1607,11 @@ fn main() {
             cfg.upsert_provider(make_provider(
                 "openai",
                 WireProtocol::OpenAiChat,
-                &mocks.openai_url,
+                &self.mocks.openai_url,
                 vec![model_info("gpt-4o")],
             ));
             let gw = start_gateway(
-                &rts.gateway,
+                &self.rts.gateway,
                 cfg,
                 &[("provider:openai:default", MOCK_OPENAI_KEY)],
                 StorageMode::InMemory,
@@ -1734,8 +1619,8 @@ fn main() {
             for kb in [1usize, 32, 128, 512] {
                 let body = openai_body("openai/gpt-4o", &make_text(kb * 1024, false), false);
                 for c in [1, 16] {
-                    results.push(run_http_bench(
-                        &rts.client,
+                    self.results.push(run_http_bench(
+                        &self.rts.client,
                         "suite4_payload_scaling",
                         &format!("Payload {kb}KB (Redact=OFF)"),
                         HttpSpec {
@@ -1754,7 +1639,7 @@ fn main() {
                     ));
                 }
             }
-            gw.stop(&rts.gateway);
+            gw.stop(&self.rts.gateway);
         }
 
         // 4b. Redaction ON (clean vs with secrets, crossing 32KB spawn_blocking offload threshold)
@@ -1763,11 +1648,11 @@ fn main() {
             cfg.upsert_provider(make_provider(
                 "openai",
                 WireProtocol::OpenAiChat,
-                &mocks.openai_url,
+                &self.mocks.openai_url,
                 vec![model_info("gpt-4o")],
             ));
             let gw = start_gateway(
-                &rts.gateway,
+                &self.rts.gateway,
                 cfg,
                 &[("provider:openai:default", MOCK_OPENAI_KEY)],
                 StorageMode::InMemory,
@@ -1780,8 +1665,8 @@ fn main() {
                     format!("Payload {kb}KB (Redact=ON, clean)")
                 };
                 for c in [1, 16] {
-                    results.push(run_http_bench(
-                        &rts.client,
+                    self.results.push(run_http_bench(
+                        &self.rts.client,
                         "suite4_payload_redaction",
                         &label,
                         HttpSpec {
@@ -1800,26 +1685,26 @@ fn main() {
                     ));
                 }
             }
-            gw.stop(&rts.gateway);
+            gw.stop(&self.rts.gateway);
         }
     }
 
     // =========================================================================
     // SUITE 5: SSE Streaming Pipeline (TTFT, Throughput, Translation, Redaction, High Concurrency)
     // =========================================================================
-    if should_run("suite5") {
+    fn run_suite5_sse_streaming(&mut self) {
         println!("\n=== Suite 5: SSE Streaming Pipeline (TTFT, Throughput & Concurrency) ===");
         let stream_body = openai_body("sse-fast/gpt-4o", "Stream 50 tokens.", true);
 
         // 5a. Direct SSE Mock Baseline (50 chunks, 0ms delay)
         for c in [1, 32, 128] {
-            results.push(run_sse_bench(
-                &rts.client,
+            self.results.push(run_sse_bench(
+                &self.rts.client,
                 "suite5_sse_baseline",
                 "Direct -> Mock SSE (50 chunks, 0ms)",
                 HttpSpec {
                     method: reqwest::Method::POST,
-                    url: format!("{}/v1/chat/completions", mocks.sse_fast_url),
+                    url: format!("{}/v1/chat/completions", self.mocks.sse_fast_url),
                     headers: auth_bearer_headers(MOCK_OPENAI_KEY),
                     body: Some(stream_body.clone()),
                     expected_status: 200,
@@ -1841,13 +1726,13 @@ fn main() {
             cfg.upsert_provider(make_provider(
                 "sse-fast",
                 WireProtocol::OpenAiChat,
-                &mocks.sse_fast_url,
+                &self.mocks.sse_fast_url,
                 vec![model_info("gpt-4o")],
             ));
             let mut slow_prov = make_provider(
                 "sse-slow",
                 WireProtocol::OpenAiChat,
-                &mocks.sse_slow_url,
+                &self.mocks.sse_slow_url,
                 vec![model_info("gpt-4o")],
             );
             slow_prov
@@ -1859,7 +1744,7 @@ fn main() {
             cfg.upsert_provider(slow_prov);
 
             let gw = start_gateway(
-                &rts.gateway,
+                &self.rts.gateway,
                 cfg,
                 &[
                     ("provider:sse-fast:default", MOCK_OPENAI_KEY),
@@ -1869,8 +1754,8 @@ fn main() {
             );
 
             for c in [1, 32, 128] {
-                results.push(run_sse_bench(
-                    &rts.client,
+                self.results.push(run_sse_bench(
+                    &self.rts.client,
                     "suite5_sse_gateway",
                     "Gateway SSE OpenAI->OpenAI (50ch, Redact=OFF)",
                     HttpSpec {
@@ -1892,8 +1777,8 @@ fn main() {
 
             let anth_stream_body = anthropic_body("sse-fast/gpt-4o", "Stream 50 tokens.", true);
             for c in [1, 32, 128] {
-                results.push(run_sse_bench(
-                    &rts.client,
+                self.results.push(run_sse_bench(
+                    &self.rts.client,
                     "suite5_sse_cross_proto",
                     "Gateway SSE Anthropic->OpenAI (50ch)",
                     HttpSpec {
@@ -1919,10 +1804,10 @@ fn main() {
             // 5e. High-concurrency sustained SSE streams (200 & 500 concurrent streams, ~200ms each)
             let slow_body = openai_body("sse-slow/gpt-4o", "Long stream", true);
             for c in [200usize, 500] {
-                results.push(run_sse_bench(
-                    &rts.client,
+                self.results.push(run_sse_bench(
+                    &self.rts.client,
                     "suite5_sse_high_concurrency",
-                    &format!("Sustained SSE streams (20ch x 10ms)"),
+                    "Sustained SSE streams (20ch x 10ms)",
                     HttpSpec {
                         method: reqwest::Method::POST,
                         url: gw.url("/v1/chat/completions"),
@@ -1938,9 +1823,9 @@ fn main() {
                     20,
                     Some("200ms paced upstream stream".into()),
                 ));
-                record_mem(&format!("after_sse_concurrency_{c}"));
+                self.record_mem(&format!("after_sse_concurrency_{c}"));
             }
-            gw.stop(&rts.gateway);
+            gw.stop(&self.rts.gateway);
         }
 
         // 5d. Gateway SSE + Live Streaming Redaction & Split-Chunk Restoration
@@ -1949,11 +1834,11 @@ fn main() {
             cfg.upsert_provider(make_provider(
                 "redact-echo",
                 WireProtocol::OpenAiChat,
-                &mocks.redact_echo_url,
+                &self.mocks.redact_echo_url,
                 vec![model_info("gpt-4o")],
             ));
             let gw = start_gateway(
-                &rts.gateway,
+                &self.rts.gateway,
                 cfg,
                 &[("provider:redact-echo:default", MOCK_OPENAI_KEY)],
                 StorageMode::InMemory,
@@ -1965,8 +1850,8 @@ fn main() {
                 true,
             );
             for c in [1, 32, 128] {
-                results.push(run_sse_bench(
-                    &rts.client,
+                self.results.push(run_sse_bench(
+                    &self.rts.client,
                     "suite5_sse_redaction",
                     "Gateway SSE + Split-Chunk Redact Restore",
                     HttpSpec {
@@ -1985,27 +1870,63 @@ fn main() {
                     None,
                 ));
             }
-            gw.stop(&rts.gateway);
+            gw.stop(&self.rts.gateway);
         }
     }
 
     // =========================================================================
     // SUITE 6: Privacy Redaction Modes & SessionVault Contention
     // =========================================================================
-    if should_run("suite6") {
+    fn run_suite6_redaction_modes(&mut self) {
         println!("\n=== Suite 6: Privacy Redaction Modes (Off / Warn / Redact / Block) ===");
         let secret_val = "sk-ant-api03-benchSecretKeyValue9876543210abcdef";
         let secret_prompt = format!(
             "Deploy with key {secret_val}, contact alice@corp.example, phone 13800138000, host 192.168.10.25."
         );
-        let clean_prompt = "Summarize the advantages of Rust zero-cost abstractions in three bullets.";
+        let clean_prompt =
+            "Summarize the advantages of Rust zero-cost abstractions in three bullets.";
 
         for (mode_label, mode, prompt, expected_status, expect_text, forbid_text) in [
-            ("Redact=OFF (baseline)", RedactMode::Off, secret_prompt.as_str(), 200, Some("Echo:"), None),
-            ("Redact=ON (clean text, 0 hits)", RedactMode::Redact, clean_prompt, 200, Some("Echo:"), None),
-            ("Redact=ON (4 hits + restore + audit DB)", RedactMode::Redact, secret_prompt.as_str(), 200, Some(secret_val), Some("{{PICA_")),
-            ("Redact=WARN (4 hits + audit DB)", RedactMode::Warn, secret_prompt.as_str(), 200, Some("Echo:"), None),
-            ("Redact=BLOCK (4 hits -> 403 + audit DB)", RedactMode::Block, secret_prompt.as_str(), 403, Some("blocked by redaction policy"), None),
+            (
+                "Redact=OFF (baseline)",
+                RedactMode::Off,
+                secret_prompt.as_str(),
+                200,
+                Some("Echo:"),
+                None,
+            ),
+            (
+                "Redact=ON (clean text, 0 hits)",
+                RedactMode::Redact,
+                clean_prompt,
+                200,
+                Some("Echo:"),
+                None,
+            ),
+            (
+                "Redact=ON (4 hits + restore + audit DB)",
+                RedactMode::Redact,
+                secret_prompt.as_str(),
+                200,
+                Some(secret_val),
+                Some("{{PICA_"),
+            ),
+            (
+                "Redact=WARN (4 hits + audit DB)",
+                RedactMode::Warn,
+                secret_prompt.as_str(),
+                200,
+                Some("Echo:"),
+                None,
+            ),
+            (
+                "Redact=BLOCK (4 hits -> 403 + audit DB)",
+                RedactMode::Block,
+                secret_prompt.as_str(),
+                403,
+                Some("blocked by redaction policy"),
+                None,
+            ),
         ] {
             let mut cfg = AppConfig::default();
             cfg.redaction.enabled = mode != RedactMode::Off;
@@ -2013,19 +1934,19 @@ fn main() {
             cfg.upsert_provider(make_provider(
                 "redact-echo",
                 WireProtocol::OpenAiChat,
-                &mocks.redact_echo_url,
+                &self.mocks.redact_echo_url,
                 vec![model_info("gpt-4o")],
             ));
             let gw = start_gateway(
-                &rts.gateway,
+                &self.rts.gateway,
                 cfg,
                 &[("provider:redact-echo:default", MOCK_OPENAI_KEY)],
                 StorageMode::OnDiskRealistic,
             );
             let body = openai_body("redact-echo/gpt-4o", prompt, false);
             for c in [1, 32] {
-                results.push(run_http_bench(
-                    &rts.client,
+                self.results.push(run_http_bench(
+                    &self.rts.client,
                     "suite6_redaction_modes",
                     mode_label,
                     HttpSpec {
@@ -2043,14 +1964,14 @@ fn main() {
                     Some("OnDisk WAL DB".into()),
                 ));
             }
-            gw.stop(&rts.gateway);
+            gw.stop(&self.rts.gateway);
         }
     }
 
     // =========================================================================
     // SUITE 7: Routing Strategies, Failover & Scoped ClientKey Budget Queries
     // =========================================================================
-    if should_run("suite7") {
+    fn run_suite7_routing_and_budgets(&mut self) {
         println!("\n=== Suite 7: Routing Strategies, Failover & ClientKey Budgets ===");
         let mut cfg = AppConfig::default();
         cfg.redaction = off_redaction();
@@ -2061,7 +1982,7 @@ fn main() {
             cfg.upsert_provider(make_provider(
                 &pid,
                 WireProtocol::OpenAiChat,
-                &mocks.openai_url,
+                &self.mocks.openai_url,
                 vec![model_info("gpt-4o")],
             ));
             seeds.push((format!("provider:{pid}:default"), MOCK_OPENAI_KEY.to_string()));
@@ -2099,7 +2020,7 @@ fn main() {
         cfg.upsert_provider(make_provider(
             "bad429",
             WireProtocol::OpenAiChat,
-            &mocks.failover_429_url,
+            &self.mocks.failover_429_url,
             vec![model_info("gpt-4o")],
         ));
         seeds.push(("provider:bad429:default".into(), MOCK_OPENAI_KEY.into()));
@@ -2137,7 +2058,7 @@ fn main() {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let gw = start_gateway(&rts.gateway, cfg, &seed_refs, StorageMode::InMemory);
+        let gw = start_gateway(&self.rts.gateway, cfg, &seed_refs, StorageMode::InMemory);
 
         // Ingest quota signals for Smart strategy
         let now = Utc::now();
@@ -2162,8 +2083,8 @@ fn main() {
         ] {
             let mut hdrs = auth_bearer_headers(LOCAL_KEY);
             hdrs.push(("x-session-affinity".into(), "bench-sticky-session-1".into()));
-            results.push(run_http_bench(
-                &rts.client,
+            self.results.push(run_http_bench(
+                &self.rts.client,
                 "suite7_routing_strategies",
                 label,
                 HttpSpec {
@@ -2186,8 +2107,8 @@ fn main() {
         {
             let url = gw.url("/v1/chat/completions");
             let body = openai_body("group/g-smart-sticky", "hello", false);
-            results.push(run_http_bench_dynamic(
-                &rts.client,
+            self.results.push(run_http_bench_dynamic(
+                &self.rts.client,
                 "suite7_routing_strategies",
                 "Group(8m) Smart+Sticky (unique sessions)",
                 32,
@@ -2211,15 +2132,20 @@ fn main() {
         }
 
         // 7b. Failover 429 first-hit + post-cooldown steady state
-        mocks.failover_429_hits.store(0, Ordering::Relaxed);
-        let first_failover_ms = rts.client.block_on(async {
+        self.mocks.failover_429_hits.store(0, Ordering::Relaxed);
+        let failover_spec = HttpSpec {
+            method: reqwest::Method::POST,
+            url: gw.url("/v1/chat/completions"),
+            headers: auth_bearer_headers(LOCAL_KEY),
+            body: Some(openai_body("group/g-failover", "trigger failover", false)),
+            expected_status: 200,
+            verify_contains: None,
+            verify_not_contains: None,
+        };
+        let first_failover_ms = self.rts.client.block_on(async {
             let client = build_client(1);
             let t0 = Instant::now();
-            let resp = client
-                .post(gw.url("/v1/chat/completions"))
-                .header("authorization", format!("Bearer {LOCAL_KEY}"))
-                .header("content-type", "application/json")
-                .body(openai_body("group/g-failover", "trigger failover", false))
+            let resp = build_request(&client, &failover_spec)
                 .send()
                 .await
                 .expect("failover req");
@@ -2227,12 +2153,12 @@ fn main() {
             let _ = resp.bytes().await;
             t0.elapsed().as_secs_f64() * 1000.0
         });
-        let hits_after_first = mocks.failover_429_hits.load(Ordering::Relaxed);
+        let hits_after_first = self.mocks.failover_429_hits.load(Ordering::Relaxed);
         println!(
             "  [Failover cold 429 -> secondary] latency={first_failover_ms:.2}ms (primary 429 hits={hits_after_first})"
         );
-        results.push(run_http_bench(
-            &rts.client,
+        self.results.push(run_http_bench(
+            &self.rts.client,
             "suite7_failover",
             "Group Failover (post-cooldown steady)",
             HttpSpec {
@@ -2249,10 +2175,10 @@ fn main() {
             Duration::from_secs(2),
             Some(format!(
                 "cold_failover={first_failover_ms:.2}ms, total_primary_429_hits={}",
-                mocks.failover_429_hits.load(Ordering::Relaxed)
+                self.mocks.failover_429_hits.load(Ordering::Relaxed)
             )),
         ));
-        gw.stop(&rts.gateway);
+        gw.stop(&self.rts.gateway);
 
         // 7c. Scoped ClientKey Budget Enforcement on 10,000-row On-Disk WAL SQLite
         {
@@ -2279,11 +2205,11 @@ fn main() {
             cfg_b.upsert_provider(make_provider(
                 "openai",
                 WireProtocol::OpenAiChat,
-                &mocks.openai_url,
+                &self.mocks.openai_url,
                 vec![model_info("gpt-4o")],
             ));
             let gw_b = start_gateway(
-                &rts.gateway,
+                &self.rts.gateway,
                 cfg_b,
                 &[("provider:openai:default", MOCK_OPENAI_KEY)],
                 StorageMode::OnDiskRealistic,
@@ -2297,8 +2223,8 @@ fn main() {
 
             let body = openai_body("openai/gpt-4o", "budget check", false);
             for c in [1, 32] {
-                results.push(run_http_bench(
-                    &rts.client,
+                self.results.push(run_http_bench(
+                    &self.rts.client,
                     "suite7_client_budget",
                     "ClientKey NO budget (10k WAL DB)",
                     HttpSpec {
@@ -2317,8 +2243,8 @@ fn main() {
                 ));
             }
             for c in [1, 32] {
-                results.push(run_http_bench(
-                    &rts.client,
+                self.results.push(run_http_bench(
+                    &self.rts.client,
                     "suite7_client_budget",
                     "ClientKey Daily+Monthly+RPM (10k WAL DB)",
                     HttpSpec {
@@ -2333,28 +2259,28 @@ fn main() {
                     c,
                     80,
                     Duration::from_secs(2),
-                    Some("2 SQLite SUM queries per req".into()),
+                    Some("WAL read pool + 30s incremental budget cache + batch writer".into()),
                 ));
             }
-            gw_b.stop(&rts.gateway);
+            gw_b.stop(&self.rts.gateway);
         }
     }
 
     // =========================================================================
     // SUITE 8: Mixed Workload — Management API Reads Under Proxy Write Load
     // =========================================================================
-    if should_run("suite8") {
+    fn run_suite8_mixed_contention(&mut self) {
         println!("\n=== Suite 8: SQLite Read/Write Contention (Proxy Writes vs Management API) ===");
         let mut cfg = AppConfig::default();
         cfg.redaction = off_redaction();
         cfg.upsert_provider(make_provider(
             "openai",
             WireProtocol::OpenAiChat,
-            &mocks.openai_url,
+            &self.mocks.openai_url,
             vec![model_info("gpt-4o")],
         ));
         let gw = start_gateway(
-            &rts.gateway,
+            &self.rts.gateway,
             cfg,
             &[("provider:openai:default", MOCK_OPENAI_KEY)],
             StorageMode::OnDiskRealistic,
@@ -2368,12 +2294,20 @@ fn main() {
         let admin_hdr = vec![("authorization".into(), format!("Bearer {LOCAL_KEY}"))];
         // 8a. Idle management API latencies (no concurrent proxy writes)
         for (label, path, needle) in [
-            ("GET /api/usage?hours=168&source=gateway (idle)", "/api/usage?hours=168&source=gateway", "\"summary\""),
+            (
+                "GET /api/usage?hours=168&source=gateway (idle)",
+                "/api/usage?hours=168&source=gateway",
+                "\"summary\"",
+            ),
             ("GET /api/overview (idle)", "/api/overview", "\"usage_24h\""),
-            ("GET /api/routing/live (idle)", "/api/routing/live", "\"usage_recent\""),
+            (
+                "GET /api/routing/live (idle)",
+                "/api/routing/live",
+                "\"usage_recent\"",
+            ),
         ] {
-            results.push(run_http_bench(
-                &rts.client,
+            self.results.push(run_http_bench(
+                &self.rts.client,
                 "suite8_mgmt_idle",
                 label,
                 HttpSpec {
@@ -2394,27 +2328,38 @@ fn main() {
 
         // 8b. Start 32 concurrent proxy writers, measure proxy throughput WITHOUT & WITH concurrent /api/usage polling
         let proxy_body = openai_body("openai/gpt-4o", "background write traffic", false);
-        results.push(run_http_bench(
-            &rts.client,
+        let proxy_spec = HttpSpec {
+            method: reqwest::Method::POST,
+            url: gw.url("/v1/chat/completions"),
+            headers: auth_bearer_headers(LOCAL_KEY),
+            body: Some(proxy_body),
+            expected_status: 200,
+            verify_contains: Some("Benchmark response ok.".into()),
+            verify_not_contains: None,
+        };
+        self.results.push(run_http_bench(
+            &self.rts.client,
             "suite8_mixed_contention",
             "Proxy C=32 solo (10k WAL DB, no UI poll)",
-            HttpSpec {
-                method: reqwest::Method::POST,
-                url: gw.url("/v1/chat/completions"),
-                headers: auth_bearer_headers(LOCAL_KEY),
-                body: Some(proxy_body.clone()),
-                expected_status: 200,
-                verify_contains: Some("Benchmark response ok.".into()),
-                verify_not_contains: None,
-            },
+            proxy_spec.clone(),
             32,
             100,
             Duration::from_secs(2),
             None,
         ));
 
-        // Now run background 32 proxy writers + foreground 4 /api/usage readers simultaneously for 3s
-        let (proxy_res, usage_res) = rts.client.block_on(async {
+        let usage_spec = HttpSpec {
+            method: reqwest::Method::GET,
+            url: gw.url("/api/usage?hours=168&source=gateway"),
+            headers: admin_hdr,
+            body: None,
+            expected_status: 200,
+            verify_contains: None,
+            verify_not_contains: None,
+        };
+
+        // Run 32 proxy writers + 4 /api/usage readers simultaneously for 3s using shared worker helpers.
+        let (proxy_res, usage_res) = self.rts.client.block_on(async {
             let stop = Arc::new(AtomicBool::new(false));
             let stop_t = Arc::clone(&stop);
             tokio::spawn(async move {
@@ -2424,152 +2369,129 @@ fn main() {
 
             let proxy_client = build_client(32);
             let usage_client = build_client(4);
-            let proxy_url = gw.url("/v1/chat/completions");
-            let usage_url = gw.url("/api/usage?hours=168&source=gateway");
-            let p_body = proxy_body.clone();
             let t_start = Instant::now();
 
-            let mut p_handles = Vec::with_capacity(32);
-            for _ in 0..32 {
-                let c = proxy_client.clone();
-                let u = proxy_url.clone();
-                let b = p_body.clone();
-                let st = Arc::clone(&stop);
-                p_handles.push(tokio::spawn(async move {
-                    let mut lats = Vec::with_capacity(1024);
-                    let mut errs = 0u64;
-                    while !st.load(Ordering::Relaxed) {
-                        let t0 = Instant::now();
-                        match c
-                            .post(&u)
-                            .header("authorization", format!("Bearer {LOCAL_KEY}"))
-                            .header("content-type", "application/json")
-                            .body(b.clone())
-                            .send()
-                            .await
-                        {
-                            Ok(r) if r.status() == 200 => {
-                                if r.bytes().await.is_ok() {
-                                    lats.push(t0.elapsed().as_nanos() as u64);
-                                } else {
-                                    errs += 1;
-                                }
-                            }
-                            _ => errs += 1,
-                        }
-                    }
-                    (lats, errs)
-                }));
-            }
+            let p_handles =
+                spawn_http_workers(&proxy_client, 32, &stop, Arc::new(move |_, _| proxy_spec.clone()));
+            let u_handles =
+                spawn_http_workers(&usage_client, 4, &stop, Arc::new(move |_, _| usage_spec.clone()));
 
-            let mut u_handles = Vec::with_capacity(4);
-            for _ in 0..4 {
-                let c = usage_client.clone();
-                let u = usage_url.clone();
-                let st = Arc::clone(&stop);
-                u_handles.push(tokio::spawn(async move {
-                    let mut lats = Vec::with_capacity(256);
-                    let mut errs = 0u64;
-                    while !st.load(Ordering::Relaxed) {
-                        let t0 = Instant::now();
-                        match c
-                            .get(&u)
-                            .header("authorization", format!("Bearer {LOCAL_KEY}"))
-                            .send()
-                            .await
-                        {
-                            Ok(r) if r.status() == 200 => {
-                                if r.bytes().await.is_ok() {
-                                    lats.push(t0.elapsed().as_nanos() as u64);
-                                } else {
-                                    errs += 1;
-                                }
-                            }
-                            _ => errs += 1,
-                        }
-                    }
-                    (lats, errs)
-                }));
-            }
-
-            let mut p_lats = Vec::new();
-            let mut p_errs = 0u64;
-            for h in p_handles {
-                let (l, e) = h.await.unwrap();
-                p_lats.extend(l);
-                p_errs += e;
-            }
-            let mut u_lats = Vec::new();
-            let mut u_errs = 0u64;
-            for h in u_handles {
-                let (l, e) = h.await.unwrap();
-                u_lats.extend(l);
-                u_errs += e;
-            }
+            let (p_lats, p_errs, _) = collect_http_workers(p_handles).await;
+            let (u_lats, u_errs, _) = collect_http_workers(u_handles).await;
             let elapsed = t_start.elapsed().as_secs_f64();
 
-            p_lats.sort_unstable();
-            u_lats.sort_unstable();
-            let mk = |case: &str, c: usize, lats: &[u64], errs: u64, note: &str| -> BenchResult {
-                let cnt = lats.len() as u64;
-                let avg = if cnt > 0 {
-                    (lats.iter().map(|&v| v as u128).sum::<u128>() as f64 / cnt as f64) / 1_000_000.0
-                } else {
-                    0.0
-                };
-                BenchResult {
-                    suite: "suite8_mixed_contention".into(),
-                    case: case.into(),
-                    concurrency: c,
-                    requests: cnt,
-                    errors: errs,
-                    duration_secs: elapsed,
-                    rps: cnt as f64 / elapsed.max(1e-9),
-                    avg_ms: avg,
-                    p50_ms: percentile_ns(lats, 50.0),
-                    p90_ms: percentile_ns(lats, 90.0),
-                    p95_ms: percentile_ns(lats, 95.0),
-                    p99_ms: percentile_ns(lats, 99.0),
-                    p999_ms: percentile_ns(lats, 99.9),
-                    max_ms: percentile_ns(lats, 100.0),
-                    ttft_p50_ms: None,
-                    ttft_p95_ms: None,
-                    ttft_p99_ms: None,
-                    throughput_mb_s: None,
-                    chunks_per_sec: None,
-                    note: Some(note.into()),
-                }
-            };
             (
-                mk(
+                summarize_bench(
+                    "suite8_mixed_contention",
                     "Proxy C=32 DURING /api/usage C=4 load",
                     32,
-                    &p_lats,
-                    p_errs,
-                    "contending on UsageDb Mutex<Connection>",
+                    BenchStats {
+                        latencies_ns: p_lats,
+                        ttft_ns: None,
+                        errors: p_errs,
+                        elapsed_secs: elapsed,
+                        total_bytes: None,
+                        events_per_req: None,
+                    },
+                    Some("WAL read pool + group-commit batch writer".into()),
                 ),
-                mk(
+                summarize_bench(
+                    "suite8_mixed_contention",
                     "GET /api/usage C=4 DURING Proxy C=32 load",
                     4,
-                    &u_lats,
-                    u_errs,
-                    "contending on UsageDb Mutex<Connection>",
+                    BenchStats {
+                        latencies_ns: u_lats,
+                        ttft_ns: None,
+                        errors: u_errs,
+                        elapsed_secs: elapsed,
+                        total_bytes: None,
+                        events_per_req: None,
+                    },
+                    Some("WAL read pool + group-commit batch writer".into()),
                 ),
             )
         });
         print_result(&proxy_res);
         print_result(&usage_res);
-        results.push(proxy_res);
-        results.push(usage_res);
-        gw.stop(&rts.gateway);
+        self.results.push(proxy_res);
+        self.results.push(usage_res);
+        gw.stop(&self.rts.gateway);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut filter: Option<String> = None;
+    let mut json_out: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--filter" if i + 1 < args.len() => {
+                filter = Some(args[i + 1].to_lowercase());
+                i += 2;
+            }
+            "--json-out" if i + 1 < args.len() => {
+                json_out = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ => i += 1,
+        }
     }
 
-    record_mem("final_after_all_suites");
+    let should_run = |name: &str| -> bool {
+        match &filter {
+            None => true,
+            Some(f) => name.to_lowercase().contains(f),
+        }
+    };
 
-    let total_errors: u64 = results.iter().map(|r| r.errors).sum();
-    let total_requests: u64 = results.iter().map(|r| r.requests).sum();
+    let cpu_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    println!("==========================================================================");
+    println!("  PICA GATEWAY PERFORMANCE BENCHMARK SUITE (RELEASE)");
+    println!("  CPU cores: {cpu_cores} | Topology: upstream(2T) + gateway(4T) + client(4T)");
+    println!("==========================================================================");
+
+    let mut runner = BenchRunner::new();
+    runner.record_mem("baseline_before_suites");
+
+    if should_run("suite1") {
+        runner.run_suite1_framework();
+    }
+    if should_run("suite2") {
+        runner.run_suite2_proxy_overhead();
+    }
+    if should_run("suite3") {
+        runner.run_suite3_protocol_matrix();
+    }
+    if should_run("suite4") {
+        runner.run_suite4_payload_scaling();
+    }
+    if should_run("suite5") {
+        runner.run_suite5_sse_streaming();
+    }
+    if should_run("suite6") {
+        runner.run_suite6_redaction_modes();
+    }
+    if should_run("suite7") {
+        runner.run_suite7_routing_and_budgets();
+    }
+    if should_run("suite8") {
+        runner.run_suite8_mixed_contention();
+    }
+
+    runner.record_mem("final_after_all_suites");
+
+    let total_errors: u64 = runner.results.iter().map(|r| r.errors).sum();
+    let total_requests: u64 = runner.results.iter().map(|r| r.requests).sum();
     println!("\n==========================================================================");
-    println!("  DONE: {} benchmark cases | {} total requests | {} errors", results.len(), total_requests, total_errors);
+    println!(
+        "  DONE: {} benchmark cases | {} total requests | {} errors",
+        runner.results.len(),
+        total_requests,
+        total_errors
+    );
     println!("==========================================================================");
 
     if let Some(out_path) = json_out {
@@ -2577,8 +2499,8 @@ fn main() {
             cpu_cores,
             runtime_topology: "upstream(2T) + gateway(4T) + client(4T)".to_string(),
             timestamp_utc: Utc::now().to_rfc3339(),
-            memory_samples,
-            results,
+            memory_samples: runner.memory_samples,
+            results: runner.results,
         };
         if let Some(parent) = std::path::Path::new(&out_path).parent() {
             let _ = std::fs::create_dir_all(parent);

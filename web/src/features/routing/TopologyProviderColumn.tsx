@@ -183,7 +183,7 @@ export function ProviderColumn({
                               </div>
                               <div class={styles.topoCandBadges}>
                                 {cand.keyLabel && (
-                                  <span class={`${styles.keyBadge} mono privacy-sensitive`}>
+                                  <span class="key-badge mono privacy-sensitive">
                                     {cand.keyLabel}
                                   </span>
                                 )}

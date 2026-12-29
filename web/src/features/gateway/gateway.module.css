@@ -58,50 +58,6 @@
 
 /* ---------- Service Configuration Form Rows ---------- */
 
-.settings-panel {
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface-subtle);
-  overflow: hidden;
-  padding: 0 14px;
-}
-
-.settings-row {
-  display: grid;
-  grid-template-columns: 128px minmax(0, 1fr);
-  gap: 12px;
-  align-items: center;
-  padding: 12px 0;
-  border-bottom: 1px solid var(--border);
-}
-
-.settings-row:last-child {
-  border-bottom: none;
-}
-
-.settings-row-label {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--text);
-  min-width: 0;
-}
-
-.settings-row-label label {
-  cursor: pointer;
-}
-
-.settings-row-control {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-
 .settings-toggle-end {
   display: flex;
   align-items: center;
@@ -110,7 +66,7 @@
   flex-wrap: wrap;
 }
 
-.gw-card .settings-panel {
+.gw-card :global(.settings-panel) {
   border: none;
   border-radius: 0;
   background: transparent;
@@ -118,32 +74,32 @@
   overflow: visible;
 }
 
-.gw-card .settings-row {
+.gw-card :global(.settings-row) {
   display: flex;
   align-items: center;
   gap: 12px;
 }
 
-.gw-card .settings-row:first-child {
+.gw-card :global(.settings-row:first-child) {
   padding-top: 0;
 }
 
-.gw-card .settings-row:last-child {
+.gw-card :global(.settings-row:last-child) {
   padding-bottom: 0;
 }
 
-.gw-card .settings-row-label {
+.gw-card :global(.settings-row-label) {
   width: 88px;
   flex-shrink: 0;
 }
 
-.gw-card .settings-row-control {
+.gw-card :global(.settings-row-control) {
   flex: 1;
   min-width: 0;
   width: 100%;
 }
 
-.gw-card .settings-row-control > :global(.stack),
+.gw-card :global(.settings-row-control) > :global(.stack),
 .gw-card :global(.input-inline) {
   min-width: 0;
   width: 100%;
@@ -162,18 +118,18 @@
   align-items: flex-start;
 }
 
-.gw-card .gw-settings-row-top .settings-row-label {
+.gw-card .gw-settings-row-top :global(.settings-row-label) {
   padding-top: 2px;
 }
 
-.gw-card .gw-settings-row-toggle .settings-row-label {
+.gw-card .gw-settings-row-toggle :global(.settings-row-label) {
   width: auto;
   flex: 1;
   flex-shrink: 1;
   min-width: 0;
 }
 
-.gw-card .gw-settings-row-toggle .settings-row-control {
+.gw-card .gw-settings-row-toggle :global(.settings-row-control) {
   flex: 0 0 auto;
   width: auto;
 }
@@ -500,10 +456,6 @@
   height: 26px;
 }
 
-.gw-key-copy-btn {
-  background: var(--surface);
-}
-
 .gw-key-copy-btn.is-copied {
   color: var(--ok);
   border-color: var(--ok-border);
@@ -622,11 +574,6 @@
 }
 
 @media (max-width: 620px) {
-  .settings-row {
-    grid-template-columns: 1fr;
-    gap: 6px;
-  }
-
   .settings-toggle-end {
     justify-content: flex-start;
   }
@@ -640,17 +587,17 @@
     width: 100%;
   }
 
-  .gw-card .settings-row {
+  .gw-card :global(.settings-row) {
     flex-direction: column;
     align-items: stretch;
     gap: 6px;
   }
 
-  .gw-card .settings-row-label {
+  .gw-card :global(.settings-row-label) {
     width: auto;
   }
 
-  .gw-card .gw-settings-row-top .settings-row-label {
+  .gw-card .gw-settings-row-top :global(.settings-row-label) {
     padding-top: 0;
   }
 

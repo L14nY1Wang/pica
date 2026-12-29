@@ -62,10 +62,10 @@ export function RedactRulesPanel({
       </div>
 
       <div class="panel-body stack">
-        <div class={styles.settingsPanel}>
-          <div class={styles.settingsRow}>
-            <div class={styles.settingsRowLabel}>密钥与令牌</div>
-            <div class={styles.settingsRowControl} style={{ alignItems: 'flex-end' }}>
+        <div class="settings-panel">
+          <div class="settings-row">
+            <div class="settings-row-label">密钥与令牌</div>
+            <div class="settings-row-control" style={{ alignItems: 'flex-end' }}>
               <label class="switch">
                 <input
                   type="checkbox"
@@ -81,9 +81,9 @@ export function RedactRulesPanel({
             </div>
           </div>
 
-          <div class={styles.settingsRow}>
-            <div class={styles.settingsRowLabel}>敏感 PII</div>
-            <div class={styles.settingsRowControl} style={{ alignItems: 'flex-end' }}>
+          <div class="settings-row">
+            <div class="settings-row-label">敏感 PII</div>
+            <div class="settings-row-control" style={{ alignItems: 'flex-end' }}>
               <label class="switch">
                 <input
                   type="checkbox"
@@ -99,9 +99,9 @@ export function RedactRulesPanel({
             </div>
           </div>
 
-          <div class={styles.settingsRow}>
-            <div class={styles.settingsRowLabel}>内网 IP · RFC1918</div>
-            <div class={styles.settingsRowControl} style={{ alignItems: 'flex-end' }}>
+          <div class="settings-row">
+            <div class="settings-row-label">内网 IP · RFC1918</div>
+            <div class="settings-row-control" style={{ alignItems: 'flex-end' }}>
               <label class="switch">
                 <input
                   type="checkbox"
@@ -117,9 +117,9 @@ export function RedactRulesPanel({
             </div>
           </div>
 
-          <div class={styles.settingsRow}>
-            <div class={styles.settingsRowLabel}>本机用户路径</div>
-            <div class={styles.settingsRowControl} style={{ alignItems: 'flex-end' }}>
+          <div class="settings-row">
+            <div class="settings-row-label">本机用户路径</div>
+            <div class="settings-row-control" style={{ alignItems: 'flex-end' }}>
               <label class="switch">
                 <input
                   type="checkbox"
@@ -135,11 +135,11 @@ export function RedactRulesPanel({
             </div>
           </div>
 
-          <div class={styles.settingsRow}>
-            <div class={styles.settingsRowLabel}>
+          <div class="settings-row">
+            <div class="settings-row-label">
               <label for="redact-ttl">会话 TTL</label>
             </div>
-            <div class={styles.settingsRowControl}>
+            <div class="settings-row-control">
               <div class="input-inline">
                 <input
                   id="redact-ttl"

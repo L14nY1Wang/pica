@@ -70,11 +70,11 @@ export function ProviderIconField({
   }
 
   return (
-    <div class={styles.settingsRow}>
-      <div class={styles.settingsRowLabel}>
+    <div class="settings-row">
+      <div class="settings-row-label">
         <label for="edit-prov-icon-url">图标</label>
       </div>
-      <div class={styles.settingsRowControl}>
+      <div class="settings-row-control">
         <div class={styles.iconRowControl}>
           <ProviderBrandIcon
             id={current.id}

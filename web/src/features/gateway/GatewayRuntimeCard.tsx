@@ -124,10 +124,10 @@ export function GatewayRuntimeCard({
         )}
       </div>
 
-      <div class={styles.settingsPanel}>
-        <div class={styles.settingsRow}>
-          <div class={styles.settingsRowLabel}>访问模式</div>
-          <div class={styles.settingsRowControl}>
+      <div class="settings-panel">
+        <div class="settings-row">
+          <div class="settings-row-label">访问模式</div>
+          <div class="settings-row-control">
             <div class="seg-group full">
               <button
                 type="button"
@@ -147,11 +147,11 @@ export function GatewayRuntimeCard({
           </div>
         </div>
 
-        <div class={styles.settingsRow}>
-          <div class={styles.settingsRowLabel}>
+        <div class="settings-row">
+          <div class="settings-row-label">
             <label for="gw-host">监听</label>
           </div>
-          <div class={styles.settingsRowControl}>
+          <div class="settings-row-control">
             <div class={styles.gwListenGrid}>
               <input
                 id="gw-host"
@@ -181,11 +181,11 @@ export function GatewayRuntimeCard({
           </div>
         </div>
 
-        <div class={styles.settingsRow}>
-          <div class={styles.settingsRowLabel}>
+        <div class="settings-row">
+          <div class="settings-row-label">
             <span>本地鉴权</span>
           </div>
-          <div class={styles.settingsRowControl}>
+          <div class="settings-row-control">
             <div class={styles.settingsToggleEnd}>
               {isNonLoopback && <span class="badge badge-warn">局域网强制开启</span>}
               <label class="switch">
@@ -204,14 +204,14 @@ export function GatewayRuntimeCard({
         </div>
 
         {isNonLoopback && (
-          <div class={`${styles.settingsRow} ${styles.gwSettingsRowToggle}`}>
-            <div class={styles.settingsRowLabel}>
+          <div class={`settings-row ${styles.gwSettingsRowToggle}`}>
+            <div class="settings-row-label">
               <span>允许局域网访问管理台</span>
               <span class="field-hint">
                 关闭时局域网仅允许客户端 Key 调用 /v1/* 接口
               </span>
             </div>
-            <div class={styles.settingsRowControl}>
+            <div class="settings-row-control">
               <label class="switch">
                 <input
                   type="checkbox"
@@ -226,11 +226,11 @@ export function GatewayRuntimeCard({
           </div>
         )}
 
-        <div class={styles.settingsRow}>
-          <div class={styles.settingsRowLabel}>
+        <div class="settings-row">
+          <div class="settings-row-label">
             <label for="gw-timeout">超时 (秒)</label>
           </div>
-          <div class={styles.settingsRowControl}>
+          <div class="settings-row-control">
             <input
               id="gw-timeout"
               type="number"
@@ -243,11 +243,11 @@ export function GatewayRuntimeCard({
           </div>
         </div>
 
-        <div class={styles.settingsRow}>
-          <div class={styles.settingsRowLabel}>
+        <div class="settings-row">
+          <div class="settings-row-label">
             <label for="gw-default-proxy">全局代理</label>
           </div>
-          <div class={styles.settingsRowControl}>
+          <div class="settings-row-control">
             <input
               id="gw-default-proxy"
               class="input mono privacy-sensitive"
@@ -258,9 +258,9 @@ export function GatewayRuntimeCard({
           </div>
         </div>
 
-        <div class={`${styles.settingsRow} ${styles.gwSettingsRowTop}`}>
-          <div class={styles.settingsRowLabel}>允许来源</div>
-          <div class={styles.settingsRowControl}>
+        <div class={`settings-row ${styles.gwSettingsRowTop}`}>
+          <div class="settings-row-label">允许来源</div>
+          <div class="settings-row-control">
             <TagEditor
               values={allowedOrigins}
               onChange={setAllowedOrigins}

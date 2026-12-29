@@ -88,7 +88,7 @@ export function QuotaKpiStrip({ cards, nowMs }: QuotaKpiStripProps) {
         <div class="kpi-value">
           {kpiMetrics.healthyCount}
           {kpiMetrics.errorCount > 0 && (
-            <span class={`${styles.kpiUnit} mono`}>
+            <span class="kpi-unit mono">
               / {kpiMetrics.totalCount}
             </span>
           )}
@@ -166,7 +166,7 @@ export function QuotaKpiStrip({ cards, nowMs }: QuotaKpiStripProps) {
             ? kpiMetrics.balanceCards[0].balance
             : kpiMetrics.balanceCards.length}
           {kpiMetrics.balanceCards.length > 1 && (
-            <span class={styles.kpiUnit}>项</span>
+            <span class="kpi-unit">项</span>
           )}
         </div>
         <div class="kpi-sub mono" title={balancePreview || undefined}>

@@ -14,7 +14,6 @@ import {
 import { ProxyModeField } from '../../ui/FormFields';
 import { PluginAuthPanel } from '../plugins/PluginAuthPanel';
 import { ProviderIconField } from './ProviderIconField';
-import styles from './providers.module.css';
 
 const KEY_STRATEGY_OPTIONS = STRATEGY_OPTIONS.map((id) => ({
   id,
@@ -65,12 +64,12 @@ export function ProviderGeneralTab({
   onNotify,
 }: ProviderGeneralTabProps) {
   return (
-    <div class={styles.settingsPanel}>
-      <div class={styles.settingsRow}>
-        <div class={styles.settingsRowLabel}>
+    <div class="settings-panel">
+      <div class="settings-row">
+        <div class="settings-row-label">
           <label for="edit-prov-name">名称</label>
         </div>
-        <div class={styles.settingsRowControl}>
+        <div class="settings-row-control">
           <input
             id="edit-prov-name"
             class="input"
@@ -80,11 +79,11 @@ export function ProviderGeneralTab({
         </div>
       </div>
 
-      <div class={styles.settingsRow}>
-        <div class={styles.settingsRowLabel}>
+      <div class="settings-row">
+        <div class="settings-row-label">
           <span>协议</span>
         </div>
-        <div class={styles.settingsRowControl}>
+        <div class="settings-row-control">
           <div class="seg-group full">
             {PROTOCOL_OPTIONS.map((pr) => (
               <button
@@ -101,11 +100,11 @@ export function ProviderGeneralTab({
         </div>
       </div>
 
-      <div class={styles.settingsRow}>
-        <div class={styles.settingsRowLabel}>
+      <div class="settings-row">
+        <div class="settings-row-label">
           <label for="edit-prov-url">Base URL</label>
         </div>
-        <div class={styles.settingsRowControl}>
+        <div class="settings-row-control">
           <input
             id="edit-prov-url"
             class="input mono privacy-sensitive"
@@ -127,21 +126,21 @@ export function ProviderGeneralTab({
         onNotify={onNotify}
       />
 
-      <div class={styles.settingsRow}>
-        <div class={styles.settingsRowLabel}>
+      <div class="settings-row">
+        <div class="settings-row-label">
           <span>代理</span>
         </div>
-        <div class={`${styles.settingsRowControl} stack-sm`}>
+        <div class="settings-row-control stack-sm">
           <ProxyModeField value={proxyMode} onChange={onProxyModeChange} />
         </div>
       </div>
 
       {current.kind.type === 'plugin' && (
-        <div class={styles.settingsRow}>
-          <div class={styles.settingsRowLabel}>
+        <div class="settings-row">
+          <div class="settings-row-label">
             <span>插件鉴权</span>
           </div>
-          <div class={styles.settingsRowControl}>
+          <div class="settings-row-control">
             <PluginAuthPanel
               pluginId={current.kind.plugin_id}
               defaultSite={current.id}
@@ -152,11 +151,11 @@ export function ProviderGeneralTab({
       )}
 
       {current.kind.type === 'api_key' && (
-        <div class={styles.settingsRow}>
-          <div class={styles.settingsRowLabel}>
+        <div class="settings-row">
+          <div class="settings-row-label">
             <label for="edit-prov-key-strategy">密钥策略</label>
           </div>
-          <div class={styles.settingsRowControl}>
+          <div class="settings-row-control">
             <select
               id="edit-prov-key-strategy"
               class="select"
@@ -177,11 +176,11 @@ export function ProviderGeneralTab({
         </div>
       )}
 
-      <div class={styles.settingsRow}>
-        <div class={styles.settingsRowLabel}>
+      <div class="settings-row">
+        <div class="settings-row-label">
           <label for="edit-prov-timeout">超时 (秒)</label>
         </div>
-        <div class={styles.settingsRowControl}>
+        <div class="settings-row-control">
           <input
             id="edit-prov-timeout"
             type="number"

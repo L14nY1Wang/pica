@@ -146,23 +146,12 @@
   min-width: 112px;
 }
 
-.plugin-site-select.compact {
-  height: 24px;
-  font-size: 11px;
-  min-width: 98px;
-}
-
 .plugin-accounts-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
   padding-top: 8px;
   border-top: 1px dashed var(--border);
-}
-
-.plugin-accounts-list.compact {
-  padding-top: 6px;
-  gap: 4px;
 }
 
 .plugin-account-row {
@@ -174,11 +163,6 @@
   padding: 6px 8px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
-  background: var(--surface);
-}
-
-.plugin-accounts-list.compact .plugin-account-row {
-  padding: 4px 7px;
   background: var(--surface);
 }
 

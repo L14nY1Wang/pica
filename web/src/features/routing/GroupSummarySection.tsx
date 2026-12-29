@@ -158,7 +158,7 @@ export function DecisionLedger({
                           {chosen.displayModel}
                         </span>
                         {chosen.keyLabel && (
-                          <span class={`${styles.keyBadge} mono privacy-sensitive`}>
+                          <span class="key-badge mono privacy-sensitive">
                             {chosen.keyLabel}
                           </span>
                         )}

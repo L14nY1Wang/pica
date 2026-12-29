@@ -203,6 +203,10 @@
   color: var(--text);
 }
 
+.usage-filter-select:focus {
+  border-color: var(--border-strong);
+}
+
 .usage-filter-select.is-active {
   background-color: var(--surface);
   border-color: var(--text);
@@ -226,14 +230,6 @@
 
 :global(.kpi-strip).cols-5 :global(.kpi-value) {
   font-size: 28px;
-}
-
-.kpi-unit {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-muted);
-  margin-left: 4px;
-  letter-spacing: 0;
 }
 
 /* ---------- Usage Chart ---------- */
@@ -398,18 +394,6 @@
 :global(.ledger-table tbody) tr.ledger-row-clickable:focus-visible {
   background: var(--row-hover);
   outline: none;
-}
-
-.key-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 5px;
-  border-radius: var(--radius-xs);
-  border: 1px solid var(--border);
-  background: var(--surface-subtle);
-  font-size: 10px;
-  color: var(--text-muted);
-  flex-shrink: 0;
 }
 
 .recent-empty {

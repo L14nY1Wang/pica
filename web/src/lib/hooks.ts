@@ -1,4 +1,106 @@
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
+
+export interface PollingScheduler {
+  now: () => number;
+  setInterval: (cb: () => void, ms: number) => unknown;
+  clearInterval: (id: unknown) => void;
+}
+
+const DEFAULT_SCHEDULER: PollingScheduler = {
+  now: () => Date.now(),
+  setInterval: (cb, ms) => globalThis.setInterval(cb, ms),
+  clearInterval: (id) =>
+    globalThis.clearInterval(id as ReturnType<typeof setInterval>),
+};
+
+export function shouldCatchUpOnVisible(
+  lastSuccessAt: number | null,
+  nowMs: number,
+  intervalMs: number
+): boolean {
+  if (intervalMs <= 0) return false;
+  if (lastSuccessAt === null) return true;
+  return nowMs - lastSuccessAt >= intervalMs;
+}
+
+export interface PollingController {
+  sync: (enabled: boolean, intervalMs: number, visible: boolean) => void;
+  dispose: () => void;
+  getLastSuccessAt: () => number | null;
+}
+
+export function createPollingController(
+  getFn: () => (signal: AbortSignal) => void | Promise<void>,
+  initialVisible = true,
+  scheduler: PollingScheduler = DEFAULT_SCHEDULER
+): PollingController {
+  let lastSuccessAt: number | null = scheduler.now();
+  let wasHidden = !initialVisible;
+  let stopSession: (() => void) | null = null;
+
+  const stop = () => {
+    if (stopSession) {
+      stopSession();
+      stopSession = null;
+    }
+  };
+
+  const sync = (enabled: boolean, intervalMs: number, visible: boolean) => {
+    stop();
+    if (!enabled || intervalMs <= 0) return;
+    if (!visible) {
+      wasHidden = true;
+      return;
+    }
+
+    let disposed = false;
+    let inFlight = false;
+    let controller: AbortController | null = null;
+
+    const run = async () => {
+      if (disposed || inFlight) return;
+      inFlight = true;
+      const ac = new AbortController();
+      controller = ac;
+      try {
+        await getFn()(ac.signal);
+        if (!ac.signal.aborted) {
+          lastSuccessAt = scheduler.now();
+        }
+      } catch {
+        // Callers handle errors; prevent unhandled rejections on abort
+      } finally {
+        if (controller === ac) controller = null;
+        inFlight = false;
+      }
+    };
+
+    const returningFromHidden = wasHidden;
+    wasHidden = false;
+
+    if (
+      returningFromHidden &&
+      shouldCatchUpOnVisible(lastSuccessAt, scheduler.now(), intervalMs)
+    ) {
+      void run();
+    }
+
+    const timerId = scheduler.setInterval(() => void run(), intervalMs);
+
+    stopSession = () => {
+      disposed = true;
+      scheduler.clearInterval(timerId);
+      controller?.abort();
+      controller = null;
+    };
+  };
+
+  return {
+    sync,
+    dispose: stop,
+    getLastSuccessAt: () => lastSuccessAt,
+  };
+}
 
 function readDocumentVisible(): boolean {
   return typeof document === 'undefined' || document.visibilityState !== 'hidden';
@@ -15,14 +117,16 @@ export function useMountedRef(): { readonly current: boolean } {
   return mountedRef;
 }
 
-export function useDocumentVisible(): boolean {
+function useDocumentVisible(): boolean {
   const [visible, setVisible] = useState<boolean>(readDocumentVisible);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
-    const onVisibilityChange = () => setVisible(document.visibilityState !== 'hidden');
+    const onVisibilityChange = () =>
+      setVisible(document.visibilityState !== 'hidden');
     document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+    return () =>
+      document.removeEventListener('visibilitychange', onVisibilityChange);
   }, []);
 
   return visible;
@@ -36,78 +140,14 @@ export function usePolling(
   const visible = useDocumentVisible();
   const fnRef = useRef(fn);
   fnRef.current = fn;
-  const lastRunAtRef = useRef<number>(Date.now());
-  const wasHiddenRef = useRef<boolean>(!visible);
+  const controllerRef = useRef<PollingController | null>(null);
+  if (!controllerRef.current) {
+    controllerRef.current = createPollingController(() => fnRef.current, visible);
+  }
 
   useEffect(() => {
-    if (!enabled || intervalMs <= 0) return;
-    if (!visible) {
-      wasHiddenRef.current = true;
-      return;
-    }
-
-    let disposed = false;
-    let inFlight = false;
-    let controller: AbortController | null = null;
-
-    const run = async () => {
-      if (disposed || inFlight) return;
-      inFlight = true;
-      lastRunAtRef.current = Date.now();
-      const ac = new AbortController();
-      controller = ac;
-      try {
-        await fnRef.current(ac.signal);
-      } catch {
-        // Callers handle errors; prevent unhandled rejections on abort
-      } finally {
-        if (controller === ac) controller = null;
-        inFlight = false;
-      }
-    };
-
-    const returningFromHidden = wasHiddenRef.current;
-    wasHiddenRef.current = false;
-
-    if (returningFromHidden && Date.now() - lastRunAtRef.current >= intervalMs) {
-      void run();
-    }
-
-    const timerId = window.setInterval(() => void run(), intervalMs);
-
-    return () => {
-      disposed = true;
-      window.clearInterval(timerId);
-      controller?.abort();
-      controller = null;
-    };
+    const ctrl = controllerRef.current!;
+    ctrl.sync(enabled, intervalMs, visible);
+    return () => ctrl.dispose();
   }, [enabled, intervalMs, visible]);
-}
-
-export function useAsyncAction<T extends (...args: any[]) => Promise<any>>(fn: T): {
-  run: (...args: Parameters<T>) => Promise<Awaited<ReturnType<T>> | undefined>;
-  pending: boolean;
-} {
-  const [pending, setPending] = useState(false);
-  const mountedRef = useMountedRef();
-  const inFlightRef = useRef(false);
-  const fnRef = useRef(fn);
-  fnRef.current = fn;
-
-  const run = useCallback(
-    async (...args: Parameters<T>): Promise<Awaited<ReturnType<T>> | undefined> => {
-      if (inFlightRef.current) return undefined;
-      inFlightRef.current = true;
-      setPending(true);
-      try {
-        return (await fnRef.current(...args)) as Awaited<ReturnType<T>>;
-      } finally {
-        inFlightRef.current = false;
-        if (mountedRef.current) setPending(false);
-      }
-    },
-    [mountedRef]
-  );
-
-  return { run, pending };
 }

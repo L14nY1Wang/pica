@@ -102,14 +102,14 @@ export function RecentRequestsTable({
                           {req.model_id}
                         </span>
                         {req.group_id && (
-                          <span class={`${styles.keyBadge} mono`}>{req.group_id}</span>
+                          <span class="key-badge mono">{req.group_id}</span>
                         )}
                         {req.agent_id && (
-                          <span class={`${styles.keyBadge} mono`}>{req.agent_id}</span>
+                          <span class="key-badge mono">{req.agent_id}</span>
                         )}
                         {req.redacted_count > 0 && (
                           <span
-                            class={`${styles.keyBadge} mono`}
+                            class="key-badge mono"
                             title={`脱敏 ${req.redacted_count} 处`}
                           >
                             ×{req.redacted_count}

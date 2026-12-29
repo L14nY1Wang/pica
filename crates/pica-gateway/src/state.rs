@@ -7,10 +7,10 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::{DateTime, Utc};
 use pica_agents::{CatalogEntry, GatewayEndpoint};
 use pica_core::{
-    open_secret_store, AppConfig, AppPaths, AuthPrincipal, ClientKeyConfig, ClientKeyIndex,
-    ClientKeySpec, CoreError, LocalAuthManager, LocalSessionSyncReport, ModelInfo, QuotaSignal,
-    RedactConfig, RedactMode, RedactionEventRecord, ResolvedProxy, Result, RoutingGroup,
-    SecretStore, TokenVerifyResult, UsageDb, UsageRecord,
+    open_secret_store, AppConfig, AppPaths, ClientKeyConfig, ClientKeyIndex, ClientKeySpec,
+    CoreError, LocalAuthManager, LocalSessionSyncReport, ModelInfo, QuotaSignal, RedactConfig,
+    RedactMode, RedactionEventRecord, ResolvedProxy, Result, RoutingGroup, SecretStore,
+    TokenVerifyResult, UsageDb, UsageRecord,
 };
 use pica_plugin::PluginHost;
 use pica_proto::CatalogModel;
@@ -46,6 +46,15 @@ struct ClientBudgetCacheInner {
     commit_seq: u64,
 }
 
+/// In-memory client-key budget cache (trailing 1-day and 30-day windows) bounded by a 30s TTL.
+///
+/// Maintained incrementally by [`UsageWriteBatcher`] and invalidated immediately on in-process
+/// direct DB mutations via `UsageDb::budget_dirty_generation`; out-of-process CLI changes refresh
+/// within the 30s TTL.
+///
+/// Uses even/odd seqlock parity on `commit_seq` so a cold SQLite read that overlaps an in-flight
+/// client-key write batch never populates the cache and cannot double-count or resurrect pruned
+/// spend.
 #[derive(Debug, Default)]
 struct ClientBudgetCache {
     inner: RwLock<ClientBudgetCacheInner>,
@@ -78,12 +87,44 @@ impl ClientBudgetCache {
             .commit_seq
     }
 
+    /// Marks the start of a client-key write batch by transitioning `commit_seq` from even to odd.
+    /// Must be paired with either [`Self::apply_committed_batch`] or [`Self::abort_batch`].
+    fn begin_batch(&self) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner());
+        debug_assert_eq!(
+            guard.commit_seq & 1,
+            0,
+            "ClientBudgetCache::commit_seq must be even before begin_batch"
+        );
+        guard.commit_seq = guard.commit_seq.wrapping_add(1);
+    }
+
+    /// Closes a failed client-key write batch by transitioning `commit_seq` back from odd to even.
+    fn abort_batch(&self) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner());
+        debug_assert_eq!(
+            guard.commit_seq & 1,
+            1,
+            "ClientBudgetCache::commit_seq must be odd before abort_batch"
+        );
+        guard.commit_seq = guard.commit_seq.wrapping_add(1);
+    }
+
     fn store_if_unchanged(
         &self,
         client_key_id: String,
         pre_commit_seq: u64,
         entry: CachedClientBudget,
     ) {
+        if (pre_commit_seq & 1) != 0 {
+            return;
+        }
         let mut guard = self
             .inner
             .write()
@@ -105,9 +146,6 @@ impl ClientBudgetCache {
     }
 
     fn apply_committed_batch(&self, records: &[UsageRecord], current_dirty_gen: u64) {
-        if !records.iter().any(|r| r.client_key_id.is_some()) {
-            return;
-        }
         let now = Utc::now();
         let day_ago = now - chrono::Duration::days(1);
         let month_ago = now - chrono::Duration::days(30);
@@ -115,6 +153,11 @@ impl ClientBudgetCache {
             .inner
             .write()
             .unwrap_or_else(|e: PoisonError<_>| e.into_inner());
+        debug_assert_eq!(
+            guard.commit_seq & 1,
+            1,
+            "ClientBudgetCache::commit_seq must be odd before apply_committed_batch"
+        );
         guard.commit_seq = guard.commit_seq.wrapping_add(1);
         for rec in records {
             let Some(ref ck_id) = rec.client_key_id else {
@@ -143,6 +186,11 @@ impl ClientBudgetCache {
             }
         }
     }
+}
+
+enum BatchSendOutcome<T> {
+    Done(Result<()>),
+    Unavailable(T),
 }
 
 enum DbWriteOp {
@@ -213,18 +261,28 @@ impl UsageWriteBatcher {
                                 }
                             }
 
+                            let has_client_keys =
+                                req_records.iter().any(|r| r.client_key_id.is_some());
+                            if has_client_keys {
+                                budgets.begin_batch();
+                            }
                             let res = db.record_requests_batch_with_dirty(&req_records, false);
                             match res {
                                 Ok(()) => {
-                                    budgets.apply_committed_batch(
-                                        &req_records,
-                                        db.budget_dirty_generation(),
-                                    );
+                                    if has_client_keys {
+                                        budgets.apply_committed_batch(
+                                            &req_records,
+                                            db.budget_dirty_generation(),
+                                        );
+                                    }
                                     for reply in req_replies.drain(..) {
                                         let _ = reply.send(Ok(()));
                                     }
                                 }
                                 Err(err) => {
+                                    if has_client_keys {
+                                        budgets.abort_batch();
+                                    }
                                     let msg = err.to_string();
                                     for reply in req_replies.drain(..) {
                                         let _ = reply.send(Err(CoreError::Database(msg.clone())));
@@ -280,52 +338,82 @@ impl UsageWriteBatcher {
         Self { tx: tx_opt, worker }
     }
 
-    async fn send_request(&self, rec: UsageRecord) -> Option<Result<()>> {
-        let tx = self.tx.as_ref()?;
+    async fn send_request(&self, rec: UsageRecord) -> BatchSendOutcome<UsageRecord> {
+        let Some(tx) = self.tx.as_ref() else {
+            return BatchSendOutcome::Unavailable(rec);
+        };
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        if tx
+        if let Err(tokio::sync::mpsc::error::SendError(op)) = tx
             .send(DbWriteOp::Request {
                 record: Box::new(rec),
                 reply: reply_tx,
             })
             .await
-            .is_err()
         {
-            return None;
+            let DbWriteOp::Request { record, .. } = op else {
+                unreachable!();
+            };
+            return BatchSendOutcome::Unavailable(*record);
         }
-        reply_rx.await.ok()
+        BatchSendOutcome::Done(match reply_rx.await {
+            Ok(res) => res,
+            Err(_) => Err(CoreError::Database(
+                "usage write worker exited before acknowledging request".to_string(),
+            )),
+        })
     }
 
-    async fn send_redaction_events(&self, records: Vec<RedactionEventRecord>) -> Option<Result<()>> {
-        let tx = self.tx.as_ref()?;
+    async fn send_redaction_events(
+        &self,
+        records: Vec<RedactionEventRecord>,
+    ) -> BatchSendOutcome<Vec<RedactionEventRecord>> {
+        let Some(tx) = self.tx.as_ref() else {
+            return BatchSendOutcome::Unavailable(records);
+        };
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        if tx
+        if let Err(tokio::sync::mpsc::error::SendError(op)) = tx
             .send(DbWriteOp::RedactionEvents {
                 records,
                 reply: reply_tx,
             })
             .await
-            .is_err()
         {
-            return None;
+            let DbWriteOp::RedactionEvents { records, .. } = op else {
+                unreachable!();
+            };
+            return BatchSendOutcome::Unavailable(records);
         }
-        reply_rx.await.ok()
+        BatchSendOutcome::Done(match reply_rx.await {
+            Ok(res) => res,
+            Err(_) => Err(CoreError::Database(
+                "usage write worker exited before acknowledging redaction events".to_string(),
+            )),
+        })
     }
 
-    async fn send_quota(&self, signal: QuotaSignal) -> Option<Result<()>> {
-        let tx = self.tx.as_ref()?;
+    async fn send_quota(&self, signal: QuotaSignal) -> BatchSendOutcome<QuotaSignal> {
+        let Some(tx) = self.tx.as_ref() else {
+            return BatchSendOutcome::Unavailable(signal);
+        };
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        if tx
+        if let Err(tokio::sync::mpsc::error::SendError(op)) = tx
             .send(DbWriteOp::Quota {
                 signal,
                 reply: reply_tx,
             })
             .await
-            .is_err()
         {
-            return None;
+            let DbWriteOp::Quota { signal, .. } = op else {
+                unreachable!();
+            };
+            return BatchSendOutcome::Unavailable(signal);
         }
-        reply_rx.await.ok()
+        BatchSendOutcome::Done(match reply_rx.await {
+            Ok(res) => res,
+            Err(_) => Err(CoreError::Database(
+                "usage write worker exited before acknowledging quota update".to_string(),
+            )),
+        })
     }
 }
 
@@ -407,13 +495,29 @@ impl RedactorSlot {
     }
 }
 
+/// Immutable snapshot pair swapped atomically behind `GatewayState::config`.
+struct ConfigState {
+    config: Arc<AppConfig>,
+    client_key_index: Arc<ClientKeyIndex>,
+}
+
+impl ConfigState {
+    fn new(config: Arc<AppConfig>) -> Self {
+        let client_key_index = Arc::new(ClientKeyIndex::from_config(&config));
+        Self {
+            config,
+            client_key_index,
+        }
+    }
+}
+
 /// Shared application state for the local `pica` HTTP gateway and management API.
 pub struct GatewayState {
     pub paths: AppPaths,
     pub home_dir: PathBuf,
     pub local_home_dir: Option<PathBuf>,
     local_sync_lock: Arc<tokio::sync::Mutex<Option<Instant>>>,
-    config: RwLock<Arc<AppConfig>>,
+    config: RwLock<ConfigState>,
     config_write_lock: tokio::sync::Mutex<()>,
     config_io_lock: Arc<Mutex<()>>,
     in_flight_key_refs: Arc<Mutex<HashSet<String>>>,
@@ -425,7 +529,6 @@ pub struct GatewayState {
     restart_notify: Arc<tokio::sync::Notify>,
     pub secrets: Arc<dyn SecretStore>,
     pub auth: RwLock<LocalAuthManager>,
-    client_key_index: RwLock<Arc<ClientKeyIndex>>,
     client_budgets: Arc<ClientBudgetCache>,
     pub db: Arc<UsageDb>,
     usage_writer: UsageWriteBatcher,
@@ -524,12 +627,11 @@ impl GatewayState {
         }
 
         let redactor = build_redactor_slot(&config.redaction);
-        let client_key_index = Arc::new(ClientKeyIndex::from_config(&config));
-        let client_budgets = Arc::new(ClientBudgetCache::default());
-        let usage_writer = UsageWriteBatcher::spawn(Arc::clone(&db), Arc::clone(&client_budgets));
-
         let runtime_host = RwLock::new(config.gateway.host.clone());
         let runtime_port = RwLock::new(config.gateway.port);
+        let config_state = ConfigState::new(Arc::new(config));
+        let client_budgets = Arc::new(ClientBudgetCache::default());
+        let usage_writer = UsageWriteBatcher::spawn(Arc::clone(&db), Arc::clone(&client_budgets));
         let initial_sigs = DiskFileSignatures {
             config: read_file_signature(&paths.config_file()),
             local_key: read_file_signature(&paths.local_key_file()),
@@ -543,7 +645,7 @@ impl GatewayState {
             home_dir,
             local_home_dir,
             local_sync_lock: Arc::new(tokio::sync::Mutex::new(None)),
-            config: RwLock::new(Arc::new(config)),
+            config: RwLock::new(config_state),
             config_write_lock: tokio::sync::Mutex::new(()),
             config_io_lock: Arc::new(Mutex::new(())),
             in_flight_key_refs: Arc::new(Mutex::new(HashSet::new())),
@@ -555,7 +657,6 @@ impl GatewayState {
             restart_notify: Arc::new(tokio::sync::Notify::new()),
             secrets,
             auth: RwLock::new(auth),
-            client_key_index: RwLock::new(client_key_index),
             client_budgets,
             db,
             usage_writer,
@@ -600,7 +701,8 @@ impl GatewayState {
             &self
                 .config
                 .read()
-                .unwrap_or_else(|e: PoisonError<_>| e.into_inner()),
+                .unwrap_or_else(|e: PoisonError<_>| e.into_inner())
+                .config,
         )
     }
 
@@ -609,7 +711,7 @@ impl GatewayState {
         self.config_snapshot()
     }
 
-    fn config_write(&self) -> RwLockWriteGuard<'_, Arc<AppConfig>> {
+    fn config_write(&self) -> RwLockWriteGuard<'_, ConfigState> {
         self.config
             .write()
             .unwrap_or_else(|e: PoisonError<_>| e.into_inner())
@@ -691,28 +793,16 @@ impl GatewayState {
         )
     }
 
-    /// Verifies a raw bearer token against the active local admin key and client keys.
-    pub fn verify_token(&self, token: &str, cfg: &AppConfig) -> Option<AuthPrincipal> {
-        self.auth_read().verify_token(token, cfg)
-    }
-
     /// O(1) indexed token verification distinguishing valid, expired, and invalid keys in one pass.
     pub fn verify_token_fast(&self, token: &str) -> TokenVerifyResult {
         let index = Arc::clone(
             &self
-                .client_key_index
+                .config
                 .read()
-                .unwrap_or_else(|e: PoisonError<_>| e.into_inner()),
+                .unwrap_or_else(|e: PoisonError<_>| e.into_inner())
+                .client_key_index,
         );
         self.auth_read().verify_token_indexed(token, &index)
-    }
-
-    fn refresh_client_key_index(&self, cfg: &AppConfig) {
-        let next = Arc::new(ClientKeyIndex::from_config(cfg));
-        *self
-            .client_key_index
-            .write()
-            .unwrap_or_else(|e: PoisonError<_>| e.into_inner()) = next;
     }
 
     /// Returns a zeroizing copy of the active local admin bearer key.
@@ -835,7 +925,8 @@ impl GatewayState {
                     } else {
                         None
                     };
-                    Some((disk_cfg, redaction_slot))
+                    let next_state = ConfigState::new(Arc::new(disk_cfg));
+                    Some((next_state, redaction_slot))
                 } else {
                     None
                 }
@@ -867,21 +958,21 @@ impl GatewayState {
         let mut changed = false;
         let mut cfg_changed = false;
 
-        if let Some((disk_cfg, prebuilt_redactor)) = next_cfg_opt {
+        if let Some((next_state, prebuilt_redactor)) = next_cfg_opt {
+            let disk_cfg = Arc::clone(&next_state.config);
             let (actually_changed, redaction_changed, proxy_changed) = {
                 let mut guard = self.config_write();
-                if **guard != disk_cfg {
-                    let redaction_changed = guard.redaction != disk_cfg.redaction;
+                if *guard.config != *disk_cfg {
+                    let redaction_changed = guard.config.redaction != disk_cfg.redaction;
                     let proxy_changed =
-                        guard.gateway.default_proxy != disk_cfg.gateway.default_proxy;
-                    *guard = Arc::new(disk_cfg.clone());
+                        guard.config.gateway.default_proxy != disk_cfg.gateway.default_proxy;
+                    *guard = next_state;
                     (true, redaction_changed, proxy_changed)
                 } else {
                     (false, false, false)
                 }
             };
             if actually_changed {
-                self.refresh_client_key_index(&disk_cfg);
                 if redaction_changed {
                     let slot = match prebuilt_redactor {
                         Some(s) if *s.config() == disk_cfg.redaction => s,
@@ -934,30 +1025,32 @@ impl GatewayState {
 
         let config_path = self.paths.config_file();
         if config_path.is_file() {
-            let disk_cfg = AppConfig::load(&self.paths)?;
-            let (cfg_changed, redaction_changed, proxy_changed) = {
-                let mut guard = self.config_write();
-                if **guard != disk_cfg {
-                    let redaction_changed = guard.redaction != disk_cfg.redaction;
-                    let proxy_changed =
-                        guard.gateway.default_proxy != disk_cfg.gateway.default_proxy;
-                    *guard = Arc::new(disk_cfg.clone());
-                    (true, redaction_changed, proxy_changed)
-                } else {
-                    (false, false, false)
+            let disk_cfg = Arc::new(AppConfig::load(&self.paths)?);
+            if *self.config_snapshot() != *disk_cfg {
+                let next_state = ConfigState::new(Arc::clone(&disk_cfg));
+                let (cfg_changed, redaction_changed, proxy_changed) = {
+                    let mut guard = self.config_write();
+                    if *guard.config != *disk_cfg {
+                        let redaction_changed = guard.config.redaction != disk_cfg.redaction;
+                        let proxy_changed =
+                            guard.config.gateway.default_proxy != disk_cfg.gateway.default_proxy;
+                        *guard = next_state;
+                        (true, redaction_changed, proxy_changed)
+                    } else {
+                        (false, false, false)
+                    }
+                };
+                if cfg_changed {
+                    if redaction_changed {
+                        *self.redactor_write() = build_redactor_slot(&disk_cfg.redaction);
+                    }
+                    self.router.prune_stale_state(&disk_cfg);
+                    if proxy_changed {
+                        self.invalidate_http_clients();
+                    }
+                    changed = true;
+                    cfg_changed_out = true;
                 }
-            };
-            if cfg_changed {
-                self.refresh_client_key_index(&disk_cfg);
-                if redaction_changed {
-                    *self.redactor_write() = build_redactor_slot(&disk_cfg.redaction);
-                }
-                self.router.prune_stale_state(&disk_cfg);
-                if proxy_changed {
-                    self.invalidate_http_clients();
-                }
-                changed = true;
-                cfg_changed_out = true;
             }
         }
 
@@ -1070,9 +1163,10 @@ impl GatewayState {
     /// Persists a usage record via the group-commit writer (falling back to `spawn_blocking`
     /// if the writer thread is unavailable) and updates the in-memory client budget cache.
     pub async fn record_request_async(&self, rec: UsageRecord) -> Result<()> {
-        if let Some(res) = self.usage_writer.send_request(rec.clone()).await {
-            return res;
-        }
+        let rec = match self.usage_writer.send_request(rec).await {
+            BatchSendOutcome::Done(res) => return res,
+            BatchSendOutcome::Unavailable(rec) => rec,
+        };
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || db.record_request(&rec))
             .await
@@ -1083,20 +1177,24 @@ impl GatewayState {
             })?
     }
 
-    /// Returns `(today_spend_usd, today_tokens, month_spend_usd, month_tokens)` for
-    /// `client_key_id`, backed by a TTL-bounded incremental in-memory cache that invalidates
-    /// immediately on any external DB mutation (`budget_dirty_generation`).
+    /// Returns `(today_spend_usd, today_tokens, month_spend_usd, month_tokens)` over the
+    /// trailing 1-day and 30-day windows ending at `now` for `client_key_id`.
+    ///
+    /// Backed by a 30s TTL-bounded incremental in-memory cache that invalidates immediately on
+    /// in-process direct DB mutations (`budget_dirty_generation`); out-of-process CLI changes
+    /// refresh within the 30s TTL.
     pub async fn client_budget_snapshot_async(
         &self,
         client_key_id: &str,
-        day_since: DateTime<Utc>,
-        month_since: DateTime<Utc>,
+        now: DateTime<Utc>,
     ) -> Result<(f64, u64, f64, u64)> {
         let dirty_gen = self.db.budget_dirty_generation();
         if let Some(cached) = self.client_budgets.get_fresh(client_key_id, dirty_gen) {
             return Ok(cached);
         }
 
+        let day_since = now - chrono::Duration::days(1);
+        let month_since = now - chrono::Duration::days(30);
         let pre_seq = self.client_budgets.current_commit_seq();
         let db = Arc::clone(&self.db);
         let ck_id = client_key_id.to_string();
@@ -1134,27 +1232,12 @@ impl GatewayState {
         ))
     }
 
-    /// Offloads a blocking client budget/token query onto Tokio's blocking thread pool.
-    pub async fn client_spend_and_tokens_since_async(
-        &self,
-        client_key_id: String,
-        since: DateTime<Utc>,
-    ) -> Result<(f64, u64)> {
-        let db = Arc::clone(&self.db);
-        tokio::task::spawn_blocking(move || db.client_spend_and_tokens_since(&client_key_id, since))
-            .await
-            .map_err(|e| {
-                CoreError::Io(std::io::Error::other(format!(
-                    "budget query task failed: {e}"
-                )))
-            })?
-    }
-
     /// Persists a quota signal via the dedicated writer thread.
     pub async fn upsert_quota_async(&self, signal: QuotaSignal) -> Result<()> {
-        if let Some(res) = self.usage_writer.send_quota(signal.clone()).await {
-            return res;
-        }
+        let signal = match self.usage_writer.send_quota(signal).await {
+            BatchSendOutcome::Done(res) => return res,
+            BatchSendOutcome::Unavailable(signal) => signal,
+        };
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || db.upsert_quota(&signal))
             .await
@@ -1185,9 +1268,10 @@ impl GatewayState {
         if records.is_empty() {
             return Ok(());
         }
-        if let Some(res) = self.usage_writer.send_redaction_events(records.clone()).await {
-            return res;
-        }
+        let records = match self.usage_writer.send_redaction_events(records).await {
+            BatchSendOutcome::Done(res) => return res,
+            BatchSendOutcome::Unavailable(records) => records,
+        };
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || db.record_redaction_events(&records))
             .await
@@ -1278,7 +1362,7 @@ impl GatewayState {
         let fallback_cfg = self.config_snapshot();
         let io_lock = Arc::clone(&self.config_io_lock);
 
-        let (result, updated, next_sig) = tokio::task::spawn_blocking(move || {
+        let (result, next_state, next_sig) = tokio::task::spawn_blocking(move || {
             let _io = io_lock
                 .lock()
                 .unwrap_or_else(|e: PoisonError<_>| e.into_inner());
@@ -1290,7 +1374,8 @@ impl GatewayState {
                 Ok((r, disk_cfg.clone()))
             })?;
             let sig = read_file_signature(&paths.config_file());
-            Ok::<_, CoreError>((res, updated, sig))
+            let next_state = ConfigState::new(Arc::new(updated));
+            Ok::<_, CoreError>((res, next_state, sig))
         })
         .await
         .map_err(|e| {
@@ -1299,17 +1384,17 @@ impl GatewayState {
             )))
         })??;
 
+        let updated = Arc::clone(&next_state.config);
         let (redaction_changed, proxy_changed, plugins_changed) = {
             let mut guard = self.config_write();
-            let redaction_changed = guard.redaction != updated.redaction;
-            let proxy_changed = guard.gateway.default_proxy != updated.gateway.default_proxy;
-            let plugins_changed = guard.plugins != updated.plugins;
-            *guard = Arc::new(updated.clone());
+            let redaction_changed = guard.config.redaction != updated.redaction;
+            let proxy_changed = guard.config.gateway.default_proxy != updated.gateway.default_proxy;
+            let plugins_changed = guard.config.plugins != updated.plugins;
+            *guard = next_state;
             (redaction_changed, proxy_changed, plugins_changed)
         };
 
         self.set_config_signature(next_sig);
-        self.refresh_client_key_index(&updated);
         if redaction_changed {
             let slot = match prebuilt_redactor {
                 Some(pre) if *pre.config() == updated.redaction => pre,
@@ -1360,17 +1445,18 @@ impl GatewayState {
             (res, updated, sig)
         };
 
+        let next_state = ConfigState::new(Arc::new(updated));
+        let updated = Arc::clone(&next_state.config);
         let (redaction_changed, proxy_changed, plugins_changed) = {
             let mut guard = self.config_write();
-            let redaction_changed = guard.redaction != updated.redaction;
-            let proxy_changed = guard.gateway.default_proxy != updated.gateway.default_proxy;
-            let plugins_changed = guard.plugins != updated.plugins;
-            *guard = Arc::new(updated.clone());
+            let redaction_changed = guard.config.redaction != updated.redaction;
+            let proxy_changed = guard.config.gateway.default_proxy != updated.gateway.default_proxy;
+            let plugins_changed = guard.config.plugins != updated.plugins;
+            *guard = next_state;
             (redaction_changed, proxy_changed, plugins_changed)
         };
 
         self.set_config_signature(next_sig);
-        self.refresh_client_key_index(&updated);
         if redaction_changed {
             *self.redactor_write() = build_redactor_slot(&updated.redaction);
         }
@@ -1778,58 +1864,19 @@ pub fn build_gateway_endpoint_with_listener(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pica_core::{rotate_client_key, AuthPrincipal};
 
-    #[test]
-    fn normalize_local_host_brackets_bare_ipv6_addresses() {
-        assert_eq!(normalize_local_host("0.0.0.0"), "127.0.0.1");
-        assert_eq!(normalize_local_host("::"), "[::1]");
-        assert_eq!(normalize_local_host("::1"), "[::1]");
-        assert_eq!(normalize_local_host("[::1]"), "[::1]");
-        assert_eq!(normalize_local_host("fd00::10"), "[fd00::10]");
-        assert_eq!(normalize_local_host("[fd00::10]"), "[fd00::10]");
-        assert_eq!(
-            gateway_base_url("fd00::10", 3426),
-            "http://[fd00::10]:3426"
-        );
-    }
-
-    #[tokio::test]
-    async fn client_budget_cache_tracks_batched_writes_and_invalidates_on_direct_db_writes() {
-        let tmp = tempfile::TempDir::new().expect("tmp");
-        let paths = AppPaths::from_root(tmp.path().join("pica-home"));
-        paths.ensure_dirs().expect("dirs");
-        let home = tmp.path().join("home");
-        std::fs::create_dir_all(&home).expect("home");
-
-        let db = Arc::new(UsageDb::open(&paths.usage_db()).expect("wal db"));
-        let state = GatewayState::new_custom(
-            paths,
-            home,
-            AppConfig::default(),
-            Arc::new(pica_core::MemorySecretStore::new()),
-            Arc::new(
-                LocalAuthManager::from_key("pica-local-cachetest0123456789abcdef").expect("auth"),
-            ),
-            Arc::clone(&db),
-        )
-        .expect("state");
-
-        let now = Utc::now();
-        let day_ago = now - chrono::Duration::days(1);
-        let month_ago = now - chrono::Duration::days(30);
-
-        // Prime cache at zero.
-        let s0 = state
-            .client_budget_snapshot_async("ck-cache", day_ago, month_ago)
-            .await
-            .expect("s0");
-        assert_eq!(s0, (0.0, 0, 0.0, 0));
-
-        // Write via gateway batcher -> cache increments immediately without dirty invalidation.
-        let mk_rec = |id: &str, cost: f64, tokens: u64| UsageRecord {
+    fn make_test_usage_record(
+        id: &str,
+        client_key_id: Option<&str>,
+        cost: f64,
+        tokens: u64,
+        ts: DateTime<Utc>,
+    ) -> UsageRecord {
+        UsageRecord {
             id: id.to_string(),
-            ts: Utc::now(),
-            client_key_id: Some("ck-cache".to_string()),
+            ts,
+            client_key_id: client_key_id.map(str::to_string),
             provider_id: "openai".to_string(),
             model_id: "gpt-4o".to_string(),
             group_id: None,
@@ -1848,27 +1895,396 @@ mod tests {
             error_kind: None,
             agent_id: None,
             source: Some("gateway".to_string()),
-        };
+        }
+    }
 
+    fn make_test_state() -> (tempfile::TempDir, Arc<UsageDb>, Arc<GatewayState>) {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let paths = AppPaths::from_root(tmp.path().join("pica-home"));
+        paths.ensure_dirs().expect("dirs");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+
+        let db = Arc::new(UsageDb::open(&paths.usage_db()).expect("wal db"));
+        let state = GatewayState::new_custom(
+            paths,
+            home,
+            AppConfig::default(),
+            Arc::new(pica_core::MemorySecretStore::new()),
+            Arc::new(
+                LocalAuthManager::from_key("pica-local-cachetest0123456789abcdef").expect("auth"),
+            ),
+            Arc::clone(&db),
+        )
+        .expect("state");
+        (tmp, db, state)
+    }
+
+    #[test]
+    fn normalize_local_host_brackets_bare_ipv6_addresses() {
+        assert_eq!(normalize_local_host("0.0.0.0"), "127.0.0.1");
+        assert_eq!(normalize_local_host("::"), "[::1]");
+        assert_eq!(normalize_local_host("::1"), "[::1]");
+        assert_eq!(normalize_local_host("[::1]"), "[::1]");
+        assert_eq!(normalize_local_host("fd00::10"), "[fd00::10]");
+        assert_eq!(normalize_local_host("[fd00::10]"), "[fd00::10]");
+        assert_eq!(
+            gateway_base_url("fd00::10", 3426),
+            "http://[fd00::10]:3426"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_budget_cache_tracks_batched_writes_and_invalidates_on_direct_db_writes() {
+        let (_tmp, db, state) = make_test_state();
+
+        // Prime cache at zero.
+        let s0 = state
+            .client_budget_snapshot_async("ck-cache", Utc::now())
+            .await
+            .expect("s0");
+        assert_eq!(s0, (0.0, 0, 0.0, 0));
+
+        // Write via gateway batcher -> cache increments immediately without dirty invalidation.
         state
-            .record_request_async(mk_rec("gw-1", 0.25, 100))
+            .record_request_async(make_test_usage_record(
+                "gw-1",
+                Some("ck-cache"),
+                0.25,
+                100,
+                Utc::now(),
+            ))
             .await
             .expect("gw write");
         let s1 = state
-            .client_budget_snapshot_async("ck-cache", day_ago, month_ago)
+            .client_budget_snapshot_async("ck-cache", Utc::now())
             .await
             .expect("s1");
         assert!((s1.0 - 0.25).abs() < 1e-9);
         assert_eq!(s1.1, 100);
 
         // Direct DB write bypassing GatewayState must invalidate cache immediately.
-        db.record_request(&mk_rec("direct-2", 0.50, 200))
-            .expect("direct write");
+        db.record_request(&make_test_usage_record(
+            "direct-2",
+            Some("ck-cache"),
+            0.50,
+            200,
+            Utc::now(),
+        ))
+        .expect("direct write");
         let s2 = state
-            .client_budget_snapshot_async("ck-cache", day_ago, month_ago)
+            .client_budget_snapshot_async("ck-cache", Utc::now())
             .await
             .expect("s2");
         assert!((s2.0 - 0.75).abs() < 1e-9);
         assert_eq!(s2.1, 300);
+    }
+
+    #[tokio::test]
+    async fn usage_write_batcher_interleaved_ops_and_drop_flush() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let db = Arc::new(UsageDb::open(&tmp.path().join("batcher.db")).expect("db"));
+        let budgets = Arc::new(ClientBudgetCache::default());
+        let batcher = Arc::new(UsageWriteBatcher::spawn(
+            Arc::clone(&db),
+            Arc::clone(&budgets),
+        ));
+
+        let now = Utc::now();
+        let mut handles = Vec::new();
+        for i in 0..10usize {
+            let b = Arc::clone(&batcher);
+            handles.push(tokio::spawn(async move {
+                match b
+                    .send_request(make_test_usage_record(
+                        &format!("conc-req-{i}"),
+                        Some("ck-batch"),
+                        0.10,
+                        50,
+                        now,
+                    ))
+                    .await
+                {
+                    BatchSendOutcome::Done(res) => res.expect("req ok"),
+                    BatchSendOutcome::Unavailable(_) => panic!("batcher unavailable"),
+                }
+            }));
+
+            let b = Arc::clone(&batcher);
+            handles.push(tokio::spawn(async move {
+                let ev = RedactionEventRecord {
+                    id: None,
+                    ts: now,
+                    request_id: format!("conc-req-{i}"),
+                    kind: "OPENAI_KEY".to_string(),
+                    action: "redact".to_string(),
+                    value_len: 40,
+                    prefix_hint: "sk-...".to_string(),
+                };
+                match b.send_redaction_events(vec![ev]).await {
+                    BatchSendOutcome::Done(res) => res.expect("redaction ok"),
+                    BatchSendOutcome::Unavailable(_) => panic!("batcher unavailable"),
+                }
+            }));
+
+            let b = Arc::clone(&batcher);
+            handles.push(tokio::spawn(async move {
+                let sig = QuotaSignal {
+                    member_key: format!("openai:gpt-4o:k{i}"),
+                    window_name: "5h".to_string(),
+                    remaining_pct: 50.0 + i as f64,
+                    resets_at: None,
+                    remaining_usd: None,
+                    updated_at: now,
+                };
+                match b.send_quota(sig).await {
+                    BatchSendOutcome::Done(res) => res.expect("quota ok"),
+                    BatchSendOutcome::Unavailable(_) => panic!("batcher unavailable"),
+                }
+            }));
+        }
+
+        for h in handles {
+            h.await.expect("join");
+        }
+
+        assert_eq!(db.recent_requests(50).expect("reqs").len(), 10);
+        assert_eq!(db.recent_redactions(50).expect("reds").len(), 10);
+        assert_eq!(db.list_quotas().expect("quotas").len(), 10);
+
+        // Now test drop flush with a burst of interleaved ops queued directly on a fresh batcher
+        // so the worker exercises both the `deferred` FIFO path and drain-on-drop semantics.
+        drop(batcher);
+        let drop_db = Arc::new(UsageDb::open(&tmp.path().join("drop_flush.db")).expect("drop db"));
+        let drop_batcher = UsageWriteBatcher::spawn(
+            Arc::clone(&drop_db),
+            Arc::new(ClientBudgetCache::default()),
+        );
+        {
+            let tx = drop_batcher.tx.as_ref().expect("tx");
+            for i in 0..4usize {
+                let (r1, _rx1) = tokio::sync::oneshot::channel();
+                tx.try_send(DbWriteOp::Request {
+                    record: Box::new(make_test_usage_record(
+                        &format!("drop-req-{i}"),
+                        None,
+                        0.05,
+                        10,
+                        now,
+                    )),
+                    reply: r1,
+                })
+                .expect("queue req");
+
+                let (r2, _rx2) = tokio::sync::oneshot::channel();
+                tx.try_send(DbWriteOp::RedactionEvents {
+                    records: vec![RedactionEventRecord {
+                        id: None,
+                        ts: now,
+                        request_id: format!("drop-req-{i}"),
+                        kind: "EMAIL".to_string(),
+                        action: "warn".to_string(),
+                        value_len: 16,
+                        prefix_hint: "a@...".to_string(),
+                    }],
+                    reply: r2,
+                })
+                .expect("queue redaction");
+
+                let (r3, _rx3) = tokio::sync::oneshot::channel();
+                tx.try_send(DbWriteOp::Quota {
+                    signal: QuotaSignal {
+                        member_key: format!("drop-quota-{i}"),
+                        window_name: "1h".to_string(),
+                        remaining_pct: 80.0,
+                        resets_at: None,
+                        remaining_usd: None,
+                        updated_at: now,
+                    },
+                    reply: r3,
+                })
+                .expect("queue quota");
+            }
+        }
+        // Drop must close channel and join worker until all queued ops are committed.
+        drop(drop_batcher);
+
+        assert_eq!(drop_db.recent_requests(20).expect("drop reqs").len(), 4);
+        assert_eq!(drop_db.recent_redactions(20).expect("drop reds").len(), 4);
+        assert_eq!(drop_db.list_quotas().expect("drop quotas").len(), 4);
+    }
+
+    #[tokio::test]
+    async fn client_budget_cache_seqlock_blocks_stale_store_and_prune_invalidates() {
+        let cache = ClientBudgetCache::default();
+        let entry = CachedClientBudget {
+            today_cost_usd: 1.0,
+            today_tokens: 100,
+            month_cost_usd: 1.0,
+            month_tokens: 100,
+            db_dirty_gen: 0,
+            loaded_at: Instant::now(),
+        };
+
+        // 1. Odd pre_commit_seq (in-flight batch) must refuse to populate cache.
+        cache.begin_batch();
+        let odd_seq = cache.current_commit_seq();
+        assert_eq!(odd_seq & 1, 1);
+        cache.store_if_unchanged("ck-seq".to_string(), odd_seq, entry);
+        assert!(cache.get_fresh("ck-seq", 0).is_none());
+
+        let rec = make_test_usage_record("seq-1", Some("ck-seq"), 0.5, 50, Utc::now());
+        cache.apply_committed_batch(&[rec], 0);
+        assert_eq!(cache.current_commit_seq() & 1, 0);
+        // Late store with the earlier odd_seq is still rejected (no double count).
+        cache.store_if_unchanged("ck-seq".to_string(), odd_seq, entry);
+        assert!(cache.get_fresh("ck-seq", 0).is_none());
+
+        // 2. Even pre_commit_seq invalidated by a batch that aborts must refuse stale store,
+        //    while commit_seq returns to even so subsequent reads can populate cache.
+        let pre_abort = cache.current_commit_seq();
+        assert_eq!(pre_abort & 1, 0);
+        cache.begin_batch();
+        cache.abort_batch();
+        let post_abort = cache.current_commit_seq();
+        assert_eq!(post_abort & 1, 0);
+        assert_ne!(post_abort, pre_abort);
+
+        cache.store_if_unchanged("ck-seq".to_string(), pre_abort, entry);
+        assert!(cache.get_fresh("ck-seq", 0).is_none());
+
+        cache.store_if_unchanged("ck-seq".to_string(), post_abort, entry);
+        assert_eq!(cache.get_fresh("ck-seq", 0), Some((1.0, 100, 1.0, 100)));
+
+        // 3. `db.prune_older_than(0)` must immediately invalidate cached budget totals.
+        let (_tmp, db, state) = make_test_state();
+        let past_ts = Utc::now() - chrono::Duration::seconds(5);
+        state
+            .record_request_async(make_test_usage_record(
+                "prune-1",
+                Some("ck-prune"),
+                0.75,
+                250,
+                past_ts,
+            ))
+            .await
+            .expect("record");
+
+        let before_prune = state
+            .client_budget_snapshot_async("ck-prune", Utc::now())
+            .await
+            .expect("before prune");
+        assert!((before_prune.0 - 0.75).abs() < 1e-9);
+        assert_eq!(before_prune.1, 250);
+
+        let pruned = db.prune_older_than(0).expect("prune");
+        assert!(pruned >= 1);
+
+        let after_prune = state
+            .client_budget_snapshot_async("ck-prune", Utc::now())
+            .await
+            .expect("after prune");
+        assert_eq!(after_prune, (0.0, 0, 0.0, 0));
+    }
+
+    #[tokio::test]
+    async fn config_and_client_key_index_stay_atomic_across_mutations() {
+        let (_tmp, _db, state) = make_test_state();
+
+        // 1. Create a client key via async mutation -> immediately visible in config_read and verify_token_fast.
+        let (raw_v1, ck) = state.issue_scoped_client_key(ClientKeySpec {
+            name: "atomic-test".to_string(),
+            ..ClientKeySpec::default()
+        });
+        let ck_id = ck.id.clone();
+        state
+            .mutate_config_async(move |cfg| {
+                cfg.upsert_client_key(ck);
+                Ok(())
+            })
+            .await
+            .expect("create key");
+
+        assert!(state.config_read().find_client_key(&ck_id).is_some());
+        assert_eq!(
+            state.verify_token_fast(raw_v1.as_str()),
+            TokenVerifyResult::Valid(AuthPrincipal::ClientKey { id: ck_id.clone() })
+        );
+
+        // 2. Rotate client key -> old token immediately rejected, new token immediately accepted.
+        let id_for_rotate = ck_id.clone();
+        let raw_v2 = state
+            .mutate_config_async(move |cfg| {
+                let key = cfg
+                    .client_keys
+                    .iter_mut()
+                    .find(|k| k.id == id_for_rotate)
+                    .expect("key exists");
+                Ok(rotate_client_key(key))
+            })
+            .await
+            .expect("rotate key");
+
+        assert_ne!(raw_v1.as_str(), raw_v2.as_str());
+        assert_eq!(
+            state.verify_token_fast(raw_v1.as_str()),
+            TokenVerifyResult::Invalid
+        );
+        assert_eq!(
+            state.verify_token_fast(raw_v2.as_str()),
+            TokenVerifyResult::Valid(AuthPrincipal::ClientKey { id: ck_id.clone() })
+        );
+
+        // 3. Disable client key via sync mutate_config -> immediately rejected alongside config_read().
+        let id_for_disable = ck_id.clone();
+        state
+            .mutate_config(move |cfg| {
+                let key = cfg
+                    .client_keys
+                    .iter_mut()
+                    .find(|k| k.id == id_for_disable)
+                    .expect("key exists");
+                key.enabled = false;
+                Ok(())
+            })
+            .expect("disable key");
+
+        assert!(
+            !state
+                .config_read()
+                .find_client_key(&ck_id)
+                .expect("key present")
+                .enabled
+        );
+        assert_eq!(
+            state.verify_token_fast(raw_v2.as_str()),
+            TokenVerifyResult::Invalid
+        );
+
+        // 4. Re-enable directly on disk and reload -> config_read() and verify_token_fast stay in sync.
+        let id_for_disk = ck_id.clone();
+        AppConfig::update(&state.paths, move |cfg| {
+            let key = cfg
+                .client_keys
+                .iter_mut()
+                .find(|k| k.id == id_for_disk)
+                .expect("key exists");
+            key.enabled = true;
+            Ok(())
+        })
+        .expect("disk update");
+        let changed = state.reload_from_disk_async().await.expect("reload");
+        assert!(changed);
+        assert!(
+            state
+                .config_read()
+                .find_client_key(&ck_id)
+                .expect("key present")
+                .enabled
+        );
+        assert_eq!(
+            state.verify_token_fast(raw_v2.as_str()),
+            TokenVerifyResult::Valid(AuthPrincipal::ClientKey { id: ck_id })
+        );
     }
 }

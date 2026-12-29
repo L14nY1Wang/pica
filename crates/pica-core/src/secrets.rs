@@ -419,7 +419,7 @@ impl SecretStore for EncryptedFileVault {
         let Ok(disk_stamp) = stat_file_stamp(&self.vault_path) else {
             return None;
         };
-        let Ok(cache) = self.read_cache() else {
+        let Ok(cache) = self.cache.try_read() else {
             return None;
         };
         if cache.stamp == disk_stamp {
@@ -674,7 +674,7 @@ impl SecretStore for KeychainSecretStore {
         let Ok(pre_stamp) = stat_file_stamp(&self.index_path) else {
             return None;
         };
-        let Ok(guard) = self.cache.read() else {
+        let Ok(guard) = self.cache.try_read() else {
             return None;
         };
         guard.get_if_fresh(key, pre_stamp).map(|v| Ok(Some(v)))
@@ -1364,5 +1364,82 @@ mod tests {
             let mode = fs::metadata(f).expect("meta").permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "expected 0600 on {}", f.display());
         }
+    }
+
+    #[test]
+    fn secret_store_get_fast_hits_invalidates_and_never_blocks_on_write_lock() {
+        let tmp = TempDir::new().expect("tempdir");
+        let vault_path = tmp.path().join("vault.enc");
+        let key_path = tmp.path().join("vault.key");
+
+        let vault =
+            EncryptedFileVault::open_with_keyfile(vault_path.clone(), key_path.clone()).expect("open");
+        vault.set("provider:openai:primary", "sk-v1").expect("set v1");
+
+        // Cache hit after set().
+        let hit = vault
+            .get_fast("provider:openai:primary")
+            .expect("expected cache hit")
+            .expect("ok");
+        assert_eq!(hit.as_deref().map(String::as_str), Some("sk-v1"));
+
+        // Invalid key returns Some(Err(_)) without touching disk or cache.
+        assert!(matches!(vault.get_fast(""), Some(Err(_))));
+        assert!(matches!(vault.get_fast("bad\0key"), Some(Err(_))));
+
+        // External rewrite via a second vault instance changes FileStamp -> get_fast returns None.
+        let external =
+            EncryptedFileVault::open_with_keyfile(vault_path, key_path).expect("open external");
+        external
+            .set("provider:openai:primary", "sk-v2")
+            .expect("external overwrite");
+        assert!(
+            vault.get_fast("provider:openai:primary").is_none(),
+            "stale file stamp must cause get_fast to fall back to None"
+        );
+
+        // Subsequent get() refreshes the cache so get_fast hits with the updated value.
+        assert_eq!(
+            vault
+                .get("provider:openai:primary")
+                .expect("refresh get")
+                .as_deref()
+                .map(String::as_str),
+            Some("sk-v2")
+        );
+        let refreshed = vault
+            .get_fast("provider:openai:primary")
+            .expect("cache hit after refresh")
+            .expect("ok");
+        assert_eq!(refreshed.as_deref().map(String::as_str), Some("sk-v2"));
+
+        // While vault.cache.write() is held, get_fast must return None immediately without blocking.
+        {
+            let _write_guard = vault.cache.write().expect("acquire write lock");
+            std::thread::scope(|s| {
+                let res = s
+                    .spawn(|| vault.get_fast("provider:openai:primary"))
+                    .join()
+                    .expect("join reader");
+                assert!(
+                    res.is_none(),
+                    "get_fast must return None without blocking while write lock is held"
+                );
+            });
+        }
+
+        // MemorySecretStore::get_fast hit / miss / invalid key check.
+        let mem = MemorySecretStore::new();
+        mem.set("mem:key", "mem-val").expect("mem set");
+        assert_eq!(
+            mem.get_fast("mem:key")
+                .expect("mem hit")
+                .expect("ok")
+                .as_deref()
+                .map(String::as_str),
+            Some("mem-val")
+        );
+        assert_eq!(mem.get_fast("mem:missing").expect("mem miss").expect("ok"), None);
+        assert!(matches!(mem.get_fast(""), Some(Err(_))));
     }
 }

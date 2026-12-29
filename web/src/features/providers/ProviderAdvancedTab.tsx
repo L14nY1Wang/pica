@@ -25,12 +25,12 @@ export function ProviderAdvancedTab({
 }: ProviderAdvancedTabProps) {
   return (
     <div class="stack">
-      <div class={styles.settingsPanel}>
-        <div class={styles.settingsRow}>
-          <div class={styles.settingsRowLabel}>
+      <div class="settings-panel">
+        <div class="settings-row">
+          <div class="settings-row-label">
             <span>隐私脱敏策略</span>
           </div>
-          <div class={styles.settingsRowControl}>
+          <div class="settings-row-control">
             <div class="seg-group full">
               {(
                 [
