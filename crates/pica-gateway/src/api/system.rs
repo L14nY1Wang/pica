@@ -8,17 +8,19 @@ use std::sync::Arc;
 
 use axum::extract::{Query, State};
 use axum::Json;
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use pica_agents::{AgentRegistry, AgentStatus};
 use pica_core::{
     builtin_presets_ref, detect_lan_ipv4_addresses, infer_model_defaults, is_loopback_host,
-    run_core_doctor_checks_with_verifiers, validate_proxy_url, AppPaths, CoreError, GatewayConfig,
-    ModelInfo, PluginEntry, ProviderPreset, QuotaSignal, RedactConfig, RedactMode,
-    RedactionEventRecord, RedactionSummary, UsageFilter, UsageRecord, UsageScope, UsageSummary,
+    run_core_doctor_checks_with_verifiers, scan_json_for_secrets, validate_proxy_url, AppConfig,
+    AppPaths, CoreError, GatewayConfig, ModelInfo, PluginEntry, ProviderKind, ProviderPreset,
+    QuotaSignal, RedactConfig, RedactMode, RedactionEventRecord, RedactionSummary, UsageFilter,
+    UsageRecord, UsageScope, UsageSummary,
 };
 use pica_redact::{validate_custom_regex, RedactMatchMeta, RedactionEngine};
 use pica_router::{MemberHealthSnapshot, RoutingDecisionRecord};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::api::sync_wired_agents_for_state;
 use crate::error::GatewayError;
@@ -175,6 +177,21 @@ pub struct MatchCatalogRequest {
 #[derive(Debug, Serialize)]
 pub struct MatchCatalogResponse {
     pub models: BTreeMap<String, ModelInfo>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ConfigExportResponse {
+    pub version: u32,
+    pub exported_at: DateTime<Utc>,
+    pub config: AppConfig,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ConfigImportResponse {
+    pub imported: bool,
+    pub providers_count: usize,
+    pub groups_count: usize,
+    pub plugins_count: usize,
 }
 
 // ---------- Handlers ----------
@@ -606,6 +623,302 @@ pub async fn update_gateway(
         runtime_port,
         lan_addresses,
     )))
+}
+
+/// `GET /api/config/export` (LocalAdmin-only via `guard_middleware`)
+pub async fn export_config(
+    State(state): State<Arc<GatewayState>>,
+) -> Result<Json<ConfigExportResponse>, GatewayError> {
+    let config = (*state.config_snapshot()).clone();
+    let local_key = state.local_key_copy();
+    let val = serde_json::to_value(&config).map_err(|e| {
+        GatewayError::ServiceUnavailable(format!("failed to serialize config for export: {e}"))
+    })?;
+    let mut findings = Vec::new();
+    scan_json_for_secrets(&val, "$", Some(local_key.as_str()), &mut findings);
+    if !findings.is_empty() {
+        return Err(GatewayError::ServiceUnavailable(format!(
+            "config export aborted: potential raw secret(s) detected: {}",
+            findings.join("; ")
+        )));
+    }
+    Ok(Json(ConfigExportResponse {
+        version: 1,
+        exported_at: Utc::now(),
+        config,
+    }))
+}
+
+/// `POST /api/config/import` (LocalAdmin-only via `guard_middleware`)
+pub async fn import_config(
+    State(state): State<Arc<GatewayState>>,
+    Json(raw): Json<Value>,
+) -> Result<Json<ConfigImportResponse>, GatewayError> {
+    let Some(obj) = raw.as_object() else {
+        return Err(GatewayError::BadRequest(
+            "config import payload must be a JSON object".to_string(),
+        ));
+    };
+    let cfg_val = if let Some(inner) = obj.get("config") {
+        if let Some(version_val) = obj.get("version") {
+            if version_val.as_u64() != Some(1) {
+                return Err(GatewayError::BadRequest(format!(
+                    "unsupported config export version: {version_val}"
+                )));
+            }
+        }
+        inner.clone()
+    } else {
+        raw
+    };
+
+    let local_key = state.local_key_copy();
+    let mut findings = Vec::new();
+    scan_json_for_secrets(&cfg_val, "$", Some(local_key.as_str()), &mut findings);
+    if !findings.is_empty() {
+        return Err(GatewayError::BadRequest(format!(
+            "config import rejected: potential raw secret(s) detected: {}",
+            findings.join("; ")
+        )));
+    }
+
+    let mut imported: AppConfig = serde_json::from_value(cfg_val)
+        .map_err(|e| GatewayError::BadRequest(format!("invalid config JSON: {e}")))?;
+
+    validate_imported_config(&mut imported)?;
+
+    let compile_cfg = imported.redaction.clone();
+    let engine = tokio::task::spawn_blocking(move || RedactionEngine::new(compile_cfg))
+        .await
+        .map_err(|e| {
+            GatewayError::ServiceUnavailable(format!("redaction compile task failed: {e}"))
+        })?
+        .map_err(|e| GatewayError::BadRequest(format!("invalid redaction config: {e}")))?;
+
+    let prebuilt_slot = RedactorSlot::Ready {
+        engine: Arc::new(engine),
+        config: imported.redaction.clone(),
+    };
+
+    let providers_count = imported.providers.len();
+    let groups_count = imported.groups.len();
+    let plugins_count = imported.plugins.len();
+
+    state
+        .mutate_config_with_redactor_async(
+            move |cfg| {
+                *cfg = imported;
+                Ok(())
+            },
+            Some(prebuilt_slot),
+        )
+        .await?;
+
+    sync_wired_agents_for_state(&state).await;
+
+    Ok(Json(ConfigImportResponse {
+        imported: true,
+        providers_count,
+        groups_count,
+        plugins_count,
+    }))
+}
+
+fn looks_like_raw_secret_ref(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with("sk-") || t.starts_with("pica-local-") || t.starts_with("pica-ck-")
+}
+
+fn validate_imported_config(config: &mut AppConfig) -> Result<(), GatewayError> {
+    use std::collections::HashSet;
+
+    config.gateway.host = config.gateway.host.trim().to_string();
+    if config.gateway.host.is_empty() {
+        return Err(GatewayError::BadRequest(
+            "gateway.host must not be empty".to_string(),
+        ));
+    }
+    if config.gateway.port == 0 {
+        return Err(GatewayError::BadRequest(
+            "gateway.port must be between 1 and 65535".to_string(),
+        ));
+    }
+    if config.gateway.request_timeout_secs == 0 {
+        return Err(GatewayError::BadRequest(
+            "gateway.request_timeout_secs must be at least 1".to_string(),
+        ));
+    }
+    if !is_loopback_host(&config.gateway.host) && !config.gateway.require_local_auth {
+        return Err(GatewayError::BadRequest(
+            "gateway.require_local_auth cannot be disabled when binding to a non-loopback host"
+                .to_string(),
+        ));
+    }
+    if let Some(dp) = config
+        .gateway
+        .default_proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_proxy_url(dp)
+            .map_err(|e| GatewayError::BadRequest(format!("invalid gateway.default_proxy: {e}")))?;
+    }
+
+    let mut provider_ids = HashSet::new();
+    for p in &mut config.providers {
+        p.id = p.id.trim().to_string();
+        if p.id.is_empty() {
+            return Err(GatewayError::BadRequest(
+                "providers[].id must not be empty".to_string(),
+            ));
+        }
+        if !provider_ids.insert(p.id.clone()) {
+            return Err(GatewayError::BadRequest(format!(
+                "duplicate provider id '{}'",
+                p.id
+            )));
+        }
+        if p.name.trim().is_empty() {
+            p.name = p.id.clone();
+        }
+        if !matches!(p.kind, ProviderKind::Plugin { .. }) && p.base_url.trim().is_empty() {
+            return Err(GatewayError::BadRequest(format!(
+                "provider '{}' base_url must not be empty",
+                p.id
+            )));
+        }
+        if p.timeout_secs == Some(0) {
+            return Err(GatewayError::BadRequest(format!(
+                "provider '{}' timeout_secs must be at least 1",
+                p.id
+            )));
+        }
+        if let Some(legacy_proxy) = p
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_proxy_url(legacy_proxy).map_err(|e| {
+                GatewayError::BadRequest(format!("invalid proxy for provider '{}': {e}", p.id))
+            })?;
+        }
+        p.proxy_mode.validate().map_err(|e| {
+            GatewayError::BadRequest(format!("invalid proxy_mode for provider '{}': {e}", p.id))
+        })?;
+        for k in &p.keys {
+            if looks_like_raw_secret_ref(&k.key_ref) {
+                return Err(GatewayError::BadRequest(format!(
+                    "provider '{}' keys[].key_ref must contain logical secret names, never raw API keys",
+                    p.id
+                )));
+            }
+            k.proxy_mode.validate().map_err(|e| {
+                GatewayError::BadRequest(format!(
+                    "invalid proxy_mode for key '{}' on provider '{}': {e}",
+                    k.key_ref, p.id
+                ))
+            })?;
+        }
+        if p.key_refs.iter().any(|r| looks_like_raw_secret_ref(r)) {
+            return Err(GatewayError::BadRequest(format!(
+                "provider '{}' key_refs must contain logical secret names, never raw API keys",
+                p.id
+            )));
+        }
+        p.sync_key_refs();
+    }
+
+    let mut group_ids = HashSet::new();
+    for g in &mut config.groups {
+        g.id = g.id.trim().to_string();
+        if g.id.is_empty() {
+            return Err(GatewayError::BadRequest(
+                "groups[].id must not be empty".to_string(),
+            ));
+        }
+        if !group_ids.insert(g.id.clone()) {
+            return Err(GatewayError::BadRequest(format!(
+                "duplicate group id '{}'",
+                g.id
+            )));
+        }
+    }
+    config
+        .validate_group_cycles()
+        .map_err(|e| GatewayError::BadRequest(format!("invalid routing groups: {e}")))?;
+
+    for rule in &config.redaction.custom_regexes {
+        if !rule.enabled {
+            continue;
+        }
+        let has_pattern = !rule.pattern.trim().is_empty();
+        let has_prefix = rule
+            .prefix
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_pattern && !has_prefix {
+            return Err(GatewayError::BadRequest(format!(
+                "redaction rule '{}' has neither pattern nor prefix",
+                rule.name
+            )));
+        }
+        if has_pattern {
+            validate_custom_regex(&rule.pattern).map_err(|e| {
+                GatewayError::BadRequest(format!(
+                    "invalid custom regex in redaction rule '{}': {e}",
+                    rule.name
+                ))
+            })?;
+        }
+    }
+
+    let mut plugin_ids = HashSet::new();
+    for plugin in &mut config.plugins {
+        plugin.id = plugin.id.trim().to_string();
+        plugin.sha256 = plugin.sha256.trim().to_ascii_lowercase();
+        if plugin.id.is_empty() {
+            return Err(GatewayError::BadRequest(
+                "plugins[].id must not be empty".to_string(),
+            ));
+        }
+        if !plugin_ids.insert(plugin.id.clone()) {
+            return Err(GatewayError::BadRequest(format!(
+                "duplicate plugin id '{}'",
+                plugin.id
+            )));
+        }
+        if plugin.sha256.len() != 64 || !plugin.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(GatewayError::BadRequest(format!(
+                "plugin '{}' sha256 must be a 64-character hex digest",
+                plugin.id
+            )));
+        }
+    }
+
+    let mut client_key_ids = HashSet::new();
+    for ck in &config.client_keys {
+        let id = ck.id.trim();
+        if id.is_empty() {
+            return Err(GatewayError::BadRequest(
+                "client_keys[].id must not be empty".to_string(),
+            ));
+        }
+        if !client_key_ids.insert(id.to_string()) {
+            return Err(GatewayError::BadRequest(format!(
+                "duplicate client_key id '{id}'"
+            )));
+        }
+        if ck.key_hash.trim().is_empty() {
+            return Err(GatewayError::BadRequest(format!(
+                "client_key '{id}' key_hash must not be empty"
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 // ---------- Helpers ----------

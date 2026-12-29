@@ -9,10 +9,11 @@ use axum::body::{Body, Bytes};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use pica_core::{ModelInfo, RoutingGroup, WireProtocol};
-use pica_plugin::PluginStreamEvent;
+use pica_plugin::{PluginHttpStreamEvent, PluginStreamEvent};
 use pica_proto::{
     CanonicalResponse, CanonicalUsage, ContentPart, StopReason, StreamDecoder, StreamEncoder,
     StreamEvent,
@@ -44,6 +45,10 @@ pub(crate) enum SseSource {
     Plugin {
         rx: mpsc::Receiver<pica_plugin::Result<PluginStreamEvent>>,
         next_tool_idx: usize,
+    },
+    PluginHttp {
+        rx: mpsc::Receiver<pica_plugin::Result<PluginHttpStreamEvent>>,
+        decoder: Box<StreamDecoder>,
     },
 }
 
@@ -173,6 +178,47 @@ async fn next_source_step(source: &mut SseSource) -> SourceStep {
                 error_kind: "plugin_error",
             },
         },
+        SseSource::PluginHttp { rx, decoder } => match rx.recv().await {
+            None | Some(Ok(PluginHttpStreamEvent::End)) => SourceStep::Eof,
+            Some(Ok(PluginHttpStreamEvent::BodyChunk { data_base64 })) => {
+                match base64::engine::general_purpose::STANDARD.decode(data_base64.as_bytes()) {
+                    Ok(bytes) => match decoder.feed_bytes(&bytes) {
+                        Ok(events) => SourceStep::Events {
+                            events,
+                            flush_tool_idx: None,
+                        },
+                        Err(err) => SourceStep::Error {
+                            status_code: Some(502),
+                            message: format!("plugin http stream decode error: {err}"),
+                            error_kind: "plugin_error",
+                        },
+                    },
+                    Err(err) => SourceStep::Error {
+                        status_code: Some(502),
+                        message: format!("plugin http stream invalid base64: {err}"),
+                        error_kind: "plugin_error",
+                    },
+                }
+            }
+            Some(Ok(PluginHttpStreamEvent::Error {
+                message,
+                status_code,
+            })) => SourceStep::Error {
+                status_code,
+                message: format!("plugin http stream error: {message}"),
+                error_kind: "plugin_error",
+            },
+            Some(Ok(PluginHttpStreamEvent::Head { .. })) => SourceStep::Error {
+                status_code: Some(502),
+                message: "plugin http stream error: unexpected head frame".to_string(),
+                error_kind: "plugin_error",
+            },
+            Some(Err(err)) => SourceStep::Error {
+                status_code: None,
+                message: format!("plugin http stream error: {err}"),
+                error_kind: "plugin_error",
+            },
+        },
     }
 }
 
@@ -198,7 +244,10 @@ async fn run_sse_pump(
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive.tick().await; // consume immediate initial tick
 
-    let is_plugin = matches!(params.source, SseSource::Plugin { .. });
+    let is_plugin = matches!(
+        params.source,
+        SseSource::Plugin { .. } | SseSource::PluginHttp { .. }
+    );
     let mut ttft_ms: Option<u64> = None;
     let mut pump_err: Option<PumpError> = None;
     let mut client_closed = false;
@@ -291,9 +340,14 @@ async fn run_sse_pump(
         }
     }
 
-    // Drain any buffered events left in the HTTP decoder on clean EOF.
+    // Drain any buffered events left in the HTTP / PluginHttp decoder on clean EOF.
     if !client_closed && pump_err.is_none() {
-        if let SseSource::Http { ref mut decoder, .. } = params.source {
+        let decoder_opt = match &mut params.source {
+            SseSource::Http { ref mut decoder, .. } => Some(decoder),
+            SseSource::PluginHttp { ref mut decoder, .. } => Some(decoder),
+            SseSource::Plugin { .. } => None,
+        };
+        if let Some(decoder) = decoder_opt {
             match decoder.finish() {
                 Ok(events) => {
                     let _ = emit_events_batch(
@@ -301,7 +355,7 @@ async fn run_sse_pump(
                         &mut transform,
                         events,
                         params.request_started,
-                        false,
+                        is_plugin,
                         &mut ttft_ms,
                         &mut saw_stop,
                         &mut client_closed,
@@ -313,7 +367,11 @@ async fn run_sse_pump(
                     pump_err = Some(PumpError::StreamFailure {
                         status_code: Some(502),
                         message: format!("upstream stream error: {err}"),
-                        error_kind: "stream_error",
+                        error_kind: if is_plugin {
+                            "plugin_error"
+                        } else {
+                            "stream_error"
+                        },
                     });
                 }
             }

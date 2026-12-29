@@ -228,7 +228,14 @@ pub async fn cmd_plugin_models(env: &CliEnv, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn cmd_plugin_login(env: &CliEnv, id: &str) -> Result<()> {
+pub async fn cmd_plugin_login(
+    env: &CliEnv,
+    id: &str,
+    api_key: Option<&str>,
+    code: Option<&str>,
+    method_index: Option<usize>,
+    site: Option<&str>,
+) -> Result<()> {
     let id = id.trim();
     let cfg = env.load_config()?;
     let entry = cfg
@@ -236,10 +243,32 @@ pub async fn cmd_plugin_login(env: &CliEnv, id: &str) -> Result<()> {
         .cloned()
         .ok_or_else(|| anyhow!("plugin not found: {id}"))?;
 
+    let mut map = serde_json::Map::new();
+    if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("api_key".to_string(), serde_json::Value::String(k.to_string()));
+    }
+    if let Some(c) = code.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("code".to_string(), serde_json::Value::String(c.to_string()));
+    }
+    if let Some(idx) = method_index {
+        map.insert(
+            "method_index".to_string(),
+            serde_json::Value::Number(serde_json::Number::from(idx as u64)),
+        );
+    }
+    if let Some(s) = site.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("site".to_string(), serde_json::Value::String(s.to_string()));
+    }
+    let params = if map.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(map))
+    };
+
     let started = Instant::now();
     let host = PluginHost::default();
     let status = host
-        .auth_login(&entry)
+        .auth_login_with_params(&entry, params)
         .await
         .with_context(|| format!("plugin '{id}' login failed"))?;
     let elapsed = started.elapsed().as_millis() as u64;

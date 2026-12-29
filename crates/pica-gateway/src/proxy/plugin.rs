@@ -8,15 +8,22 @@ use axum::body::Body;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
-use pica_core::{AppConfig, ModelInfo, ProviderConfig, RoutingGroup, WireProtocol};
-use pica_plugin::{PluginChatMessage, PluginChatRequest, PluginStreamEvent};
+use pica_core::{AppConfig, ModelInfo, PluginEntry, ProviderConfig, RoutingGroup, WireProtocol};
+use pica_plugin::{
+    PluginChatMessage, PluginChatRequest, PluginHttpFetchRequest, PluginHttpStreamEvent,
+    PluginStreamEvent,
+};
 use pica_proto::{
-    encode_response, CanonicalMessage, CanonicalRequest, CanonicalUsage, ContentPart, Role,
-    StopReason, StreamEvent,
+    decode_response, encode_request, encode_response, extract_upstream_error_details,
+    upstream_path, CanonicalMessage, CanonicalRequest, CanonicalUsage, ContentPart, Role,
+    StopReason, StreamDecoder, StreamEvent,
 };
 use pica_redact::RedactionEngine;
-use pica_router::{should_failover, RouteCandidate, RoutePlan};
+use pica_router::{
+    parse_ratelimit_headers, parse_retry_after_secs, should_failover, RouteCandidate, RoutePlan,
+};
 use serde_json::{json, Value};
 
 use crate::error::GatewayError;
@@ -25,7 +32,13 @@ use crate::proxy::{
     attach_telemetry_headers, estimate_usage_cost, record_candidate_failure, record_route_success,
     record_usage, CandidateOutcome, UsageContext,
 };
+use crate::transport::{
+    apply_extra_query_params, build_outbound_headers, MAX_NON_STREAM_RESPONSE_BYTES,
+};
 use crate::GatewayState;
+
+const MAX_UPSTREAM_ERROR_SNIPPET_BYTES: usize = 4096;
+const PLUGIN_LOCAL_SENTINEL_BASE_URL: &str = "https://plugin.local";
 
 pub(crate) type PluginTranslatedEvents = (Vec<StreamEvent>, Option<usize>);
 pub(crate) type PluginEventError = (String, Option<u16>);
@@ -267,6 +280,53 @@ pub(crate) async fn try_plugin_candidate(
         .and_then(|kr| provider.find_key_entry(kr))
         .and_then(|e| e.max_rpm);
 
+    let manifest = match state.plugins.manifest(&entry).await {
+        Ok(m) => m,
+        Err(err) => {
+            record_candidate_failure(
+                &state.router,
+                candidate,
+                Some(502),
+                None,
+                plan,
+                Utc::now(),
+            );
+            return CandidateOutcome::Retry(GatewayError::BadGateway(format!(
+                "plugin '{plugin_id}' manifest probe failed: {err}"
+            )));
+        }
+    };
+
+    if manifest.supports_http_fetch {
+        return try_plugin_http_fetch_candidate(
+            state,
+            provider,
+            plugin_id,
+            &entry,
+            candidate,
+            group_cfg,
+            plan,
+            member_max_rpm,
+            key_max_rpm,
+            force_bypass_rpm,
+            gateway_timeout_secs,
+            model_info,
+            canonical_req,
+            in_proto,
+            req_id,
+            session_fp,
+            redaction_fp,
+            client_key_id,
+            agent_id,
+            redactor_engine,
+            redaction_active,
+            redacted_count,
+            request_started,
+            request_ts,
+        )
+        .await;
+    }
+
     let upstream_model_id = model_info
         .as_ref()
         .map(|m| m.effective_upstream_id().to_string())
@@ -490,6 +550,580 @@ pub(crate) async fn try_plugin_candidate(
         source: SseSource::Plugin {
             rx: plugin_rx,
             next_tool_idx: 0,
+        },
+        timeout_secs,
+        in_proto,
+        candidate: candidate.clone(),
+        group_cfg: group_cfg.clone(),
+        model_info: model_info.clone(),
+        requested_model: canonical_req.model.clone(),
+        client_key_id: client_key_id.clone(),
+        agent_id: agent_id.clone(),
+        session_fp: session_fp.to_string(),
+        redaction_fp: redaction_fp.to_string(),
+        req_id: req_id.to_string(),
+        redactor_engine,
+        redaction_active,
+        redacted_count,
+        request_started,
+        request_ts,
+    });
+
+    CandidateOutcome::Done(response)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_plugin_http_fetch_candidate(
+    state: &Arc<GatewayState>,
+    provider: &ProviderConfig,
+    plugin_id: &str,
+    entry: &PluginEntry,
+    candidate: &RouteCandidate,
+    group_cfg: &Option<RoutingGroup>,
+    plan: &RoutePlan,
+    member_max_rpm: Option<u32>,
+    key_max_rpm: Option<u32>,
+    force_bypass_rpm: bool,
+    gateway_timeout_secs: u64,
+    model_info: &Option<ModelInfo>,
+    canonical_req: &CanonicalRequest,
+    in_proto: WireProtocol,
+    req_id: &str,
+    session_fp: &str,
+    redaction_fp: &str,
+    client_key_id: &Option<String>,
+    agent_id: &Option<String>,
+    redactor_engine: Option<Arc<RedactionEngine>>,
+    redaction_active: bool,
+    redacted_count: u32,
+    request_started: Instant,
+    request_ts: DateTime<Utc>,
+) -> CandidateOutcome {
+    let upstream_model_id = model_info
+        .as_ref()
+        .map(|m| m.effective_upstream_id().to_string())
+        .unwrap_or_else(|| candidate.model_id.clone());
+
+    let mut upstream_req = canonical_req.clone();
+    upstream_req.model = upstream_model_id.clone();
+
+    let upstream_body = match encode_request(provider.protocol, &upstream_req) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return CandidateOutcome::Fatal(GatewayError::BadRequest(format!(
+                "failed to encode upstream request: {err}"
+            )));
+        }
+    };
+
+    let effective_base_url = if provider.base_url.trim().is_empty() {
+        PLUGIN_LOCAL_SENTINEL_BASE_URL
+    } else {
+        provider.base_url.trim()
+    };
+    let raw_url = match upstream_path(
+        provider.protocol,
+        effective_base_url,
+        &upstream_model_id,
+        upstream_req.stream,
+    ) {
+        Ok(u) => u,
+        Err(err) => {
+            return CandidateOutcome::Fatal(GatewayError::BadRequest(format!(
+                "invalid upstream model path: {err}"
+            )));
+        }
+    };
+    let url = apply_extra_query_params(&raw_url, &provider.extra_query_params);
+
+    // Unconditionally pass `api_key = None` so `pica` Vault secrets never enter
+    // `PluginHttpFetchRequest.headers`.
+    let req_headers_map = build_outbound_headers(
+        provider,
+        None,
+        &[
+            (header::CONTENT_TYPE, "application/json"),
+            (
+                header::ACCEPT,
+                if upstream_req.stream {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            ),
+        ],
+    );
+    let mut headers = BTreeMap::new();
+    for (name, val) in &req_headers_map {
+        if let Ok(v) = val.to_str() {
+            headers.insert(name.as_str().to_string(), v.to_string());
+        }
+    }
+
+    let timeout_secs = provider.timeout_secs.unwrap_or(gateway_timeout_secs).max(1);
+    let idle_timeout = Duration::from_secs(timeout_secs);
+    let fetch_req = PluginHttpFetchRequest {
+        provider_id: provider.id.clone(),
+        model: upstream_model_id,
+        method: "POST".to_string(),
+        url,
+        headers,
+        body_base64: base64::engine::general_purpose::STANDARD.encode(&upstream_body),
+        stream: upstream_req.stream,
+        timeout_ms: Some(timeout_secs.saturating_mul(1000)),
+    };
+
+    if !force_bypass_rpm {
+        if !state
+            .router
+            .try_acquire_rpm(candidate, member_max_rpm, key_max_rpm, Utc::now())
+        {
+            return CandidateOutcome::RpmThrottled;
+        }
+    } else {
+        state.router.record_request(candidate, Utc::now());
+    }
+
+    let mut plugin_rx = match state
+        .plugins
+        .http_fetch_stream_with_timeout(entry, &fetch_req, idle_timeout)
+        .await
+    {
+        Ok(rx) => rx,
+        Err(err) => {
+            record_candidate_failure(
+                &state.router,
+                candidate,
+                Some(502),
+                None,
+                plan,
+                Utc::now(),
+            );
+            return CandidateOutcome::Retry(GatewayError::BadGateway(format!(
+                "plugin '{plugin_id}' http.fetch failed to start: {err}"
+            )));
+        }
+    };
+
+    // Await initial `Head { status, headers }` BEFORE spawning SSE.
+    let (status_u16, head_headers) = match plugin_rx.recv().await {
+        Some(Ok(PluginHttpStreamEvent::Head { status, headers })) => (status, headers),
+        Some(Ok(PluginHttpStreamEvent::Error {
+            message,
+            status_code,
+        })) => {
+            let code = status_code.unwrap_or(502);
+            if status_code.is_some() && !should_failover(Some(code), &plan.failover_on_statuses) {
+                let mapped = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
+                record_usage(
+                    state,
+                    UsageContext {
+                        req_id,
+                        ts: request_ts,
+                        client_key_id: client_key_id.clone(),
+                        provider_id: &candidate.provider_id,
+                        model_id: &candidate.model_id,
+                        group_id: candidate.group_id.clone(),
+                        agent_id: agent_id.clone(),
+                        in_proto,
+                        redacted_count,
+                        streamed: canonical_req.stream,
+                        request_started,
+                    },
+                    code,
+                    CanonicalUsage::default(),
+                    0.0,
+                    None,
+                    Some("plugin_error"),
+                )
+                .await;
+                return CandidateOutcome::Fatal(GatewayError::upstream(
+                    mapped, message, None, None,
+                ));
+            }
+            record_candidate_failure(
+                &state.router,
+                candidate,
+                Some(code),
+                None,
+                plan,
+                Utc::now(),
+            );
+            let err = if code == 429 {
+                GatewayError::upstream(StatusCode::TOO_MANY_REQUESTS, message, None, None)
+            } else {
+                GatewayError::upstream(StatusCode::BAD_GATEWAY, message, None, None)
+            };
+            return CandidateOutcome::Retry(err);
+        }
+        Some(Ok(_)) => {
+            record_candidate_failure(
+                &state.router,
+                candidate,
+                Some(502),
+                None,
+                plan,
+                Utc::now(),
+            );
+            return CandidateOutcome::Retry(GatewayError::BadGateway(format!(
+                "plugin '{plugin_id}' http.fetch protocol error: expected initial head frame"
+            )));
+        }
+        Some(Err(err)) => {
+            record_candidate_failure(
+                &state.router,
+                candidate,
+                Some(502),
+                None,
+                plan,
+                Utc::now(),
+            );
+            return CandidateOutcome::Retry(GatewayError::BadGateway(format!(
+                "plugin '{plugin_id}' http.fetch failed: {err}"
+            )));
+        }
+        None => {
+            record_candidate_failure(
+                &state.router,
+                candidate,
+                Some(502),
+                None,
+                plan,
+                Utc::now(),
+            );
+            return CandidateOutcome::Retry(GatewayError::BadGateway(format!(
+                "plugin '{plugin_id}' http.fetch ended without head frame"
+            )));
+        }
+    };
+
+    let now = Utc::now();
+    let header_pairs: Vec<(String, String)> = head_headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let signals = parse_ratelimit_headers(&candidate.member_key, &header_pairs, now);
+    for signal in signals {
+        state.router.ingest_quota(signal.clone());
+        if let Err(err) = state.upsert_quota_async(signal).await {
+            tracing::warn!(error = %err, "failed to persist quota signal");
+        }
+    }
+
+    let status_ok = StatusCode::from_u16(status_u16).is_ok_and(|s| s.is_success());
+    if !status_ok {
+        let retry_after_secs = head_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+            .and_then(|(_, raw)| parse_retry_after_secs(raw, now));
+
+        let mut err_bytes = Vec::new();
+        let mut stream_err_msg: Option<String> = None;
+        while err_bytes.len() < MAX_UPSTREAM_ERROR_SNIPPET_BYTES {
+            match plugin_rx.recv().await {
+                Some(Ok(PluginHttpStreamEvent::BodyChunk { data_base64 })) => {
+                    if let Ok(bytes) =
+                        base64::engine::general_purpose::STANDARD.decode(data_base64.as_bytes())
+                    {
+                        let remaining =
+                            MAX_UPSTREAM_ERROR_SNIPPET_BYTES.saturating_sub(err_bytes.len());
+                        err_bytes.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+                    }
+                }
+                Some(Ok(PluginHttpStreamEvent::End)) | None => break,
+                Some(Ok(PluginHttpStreamEvent::Error { message, .. })) => {
+                    stream_err_msg = Some(message);
+                    break;
+                }
+                Some(Ok(PluginHttpStreamEvent::Head { .. })) => break,
+                Some(Err(err)) => {
+                    stream_err_msg = Some(err.to_string());
+                    break;
+                }
+            }
+        }
+
+        let (upstream_msg, upstream_type, upstream_code) =
+            match extract_upstream_error_details(&err_bytes) {
+                Some((msg, et, ec)) => {
+                    let final_msg = if redaction_active {
+                        redactor_engine
+                            .as_ref()
+                            .map(|e| e.restore_text(redaction_fp, &msg))
+                            .unwrap_or(msg)
+                    } else {
+                        msg
+                    };
+                    (Some(final_msg), et, ec)
+                }
+                None => {
+                    let fallback = stream_err_msg.map(|m| {
+                        if redaction_active {
+                            redactor_engine
+                                .as_ref()
+                                .map(|e| e.restore_text(redaction_fp, &m))
+                                .unwrap_or(m)
+                        } else {
+                            m
+                        }
+                    });
+                    (fallback, None, None)
+                }
+            };
+
+        if should_failover(Some(status_u16), &plan.failover_on_statuses) {
+            record_candidate_failure(
+                &state.router,
+                candidate,
+                Some(status_u16),
+                retry_after_secs,
+                plan,
+                Utc::now(),
+            );
+            let err = if status_u16 == 429 {
+                GatewayError::upstream(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    upstream_msg.unwrap_or_else(|| "upstream rate limited (HTTP 429)".to_string()),
+                    upstream_type,
+                    upstream_code,
+                )
+            } else {
+                GatewayError::upstream(
+                    StatusCode::BAD_GATEWAY,
+                    upstream_msg.unwrap_or_else(|| format!("upstream error (HTTP {status_u16})")),
+                    upstream_type,
+                    upstream_code,
+                )
+            };
+            return CandidateOutcome::Retry(err);
+        }
+
+        let mapped_status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
+        let err = GatewayError::upstream(
+            mapped_status,
+            upstream_msg.unwrap_or_else(|| format!("upstream returned HTTP {status_u16}")),
+            upstream_type,
+            upstream_code,
+        );
+        record_usage(
+            state,
+            UsageContext {
+                req_id,
+                ts: request_ts,
+                client_key_id: client_key_id.clone(),
+                provider_id: &candidate.provider_id,
+                model_id: &candidate.model_id,
+                group_id: candidate.group_id.clone(),
+                agent_id: agent_id.clone(),
+                in_proto,
+                redacted_count,
+                streamed: canonical_req.stream,
+                request_started,
+            },
+            status_u16,
+            CanonicalUsage::default(),
+            0.0,
+            None,
+            Some("upstream_error"),
+        )
+        .await;
+        return CandidateOutcome::Fatal(err);
+    }
+
+    if !canonical_req.stream {
+        let mut body_bytes = Vec::new();
+        while let Some(item) = plugin_rx.recv().await {
+            match item {
+                Ok(PluginHttpStreamEvent::BodyChunk { data_base64 }) => {
+                    let bytes = match base64::engine::general_purpose::STANDARD
+                        .decode(data_base64.as_bytes())
+                    {
+                        Ok(b) => b,
+                        Err(err) => {
+                            record_candidate_failure(
+                                &state.router,
+                                candidate,
+                                Some(502),
+                                None,
+                                plan,
+                                Utc::now(),
+                            );
+                            return CandidateOutcome::Retry(GatewayError::BadGateway(format!(
+                                "plugin '{plugin_id}' http.fetch invalid base64 body chunk: {err}"
+                            )));
+                        }
+                    };
+                    if body_bytes.len().saturating_add(bytes.len()) > MAX_NON_STREAM_RESPONSE_BYTES
+                    {
+                        record_candidate_failure(
+                            &state.router,
+                            candidate,
+                            Some(502),
+                            None,
+                            plan,
+                            Utc::now(),
+                        );
+                        return CandidateOutcome::Retry(GatewayError::BadGateway(format!(
+                            "plugin '{plugin_id}' http.fetch response exceeded {MAX_NON_STREAM_RESPONSE_BYTES} bytes limit"
+                        )));
+                    }
+                    body_bytes.extend_from_slice(&bytes);
+                }
+                Ok(PluginHttpStreamEvent::End) => break,
+                Ok(PluginHttpStreamEvent::Error {
+                    message,
+                    status_code,
+                }) => {
+                    let code = status_code.unwrap_or(502);
+                    record_candidate_failure(
+                        &state.router,
+                        candidate,
+                        Some(code),
+                        None,
+                        plan,
+                        Utc::now(),
+                    );
+                    return CandidateOutcome::Retry(GatewayError::BadGateway(format!(
+                        "plugin '{plugin_id}' http.fetch stream failed: {message}"
+                    )));
+                }
+                Ok(PluginHttpStreamEvent::Head { .. }) => {
+                    record_candidate_failure(
+                        &state.router,
+                        candidate,
+                        Some(502),
+                        None,
+                        plan,
+                        Utc::now(),
+                    );
+                    return CandidateOutcome::Retry(GatewayError::BadGateway(format!(
+                        "plugin '{plugin_id}' http.fetch protocol error: duplicate head frame"
+                    )));
+                }
+                Err(err) => {
+                    record_candidate_failure(
+                        &state.router,
+                        candidate,
+                        Some(502),
+                        None,
+                        plan,
+                        Utc::now(),
+                    );
+                    return CandidateOutcome::Retry(GatewayError::BadGateway(format!(
+                        "plugin '{plugin_id}' http.fetch failed: {err}"
+                    )));
+                }
+            }
+        }
+
+        let mut canonical_resp = match decode_response(
+            provider.protocol,
+            &body_bytes,
+            &candidate.model_id,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                record_candidate_failure(
+                    &state.router,
+                    candidate,
+                    Some(502),
+                    None,
+                    plan,
+                    Utc::now(),
+                );
+                return CandidateOutcome::Retry(GatewayError::BadGateway(format!(
+                    "failed to decode plugin http.fetch response: {err}"
+                )));
+            }
+        };
+
+        if redaction_active {
+            if let Some(engine) = redactor_engine.as_ref() {
+                canonical_resp.walk_text_mut(|s| {
+                    *s = engine.restore_text(redaction_fp, s);
+                });
+            }
+        }
+
+        let encoded = match encode_response(in_proto, &canonical_resp) {
+            Ok(b) => b,
+            Err(err) => {
+                record_candidate_failure(
+                    &state.router,
+                    candidate,
+                    Some(502),
+                    None,
+                    plan,
+                    Utc::now(),
+                );
+                return CandidateOutcome::Retry(GatewayError::BadGateway(format!(
+                    "failed to encode downstream response: {err}"
+                )));
+            }
+        };
+
+        let cost_usd = estimate_usage_cost(model_info.as_ref(), &canonical_resp.usage);
+        record_route_success(
+            &state.router,
+            candidate,
+            group_cfg.as_ref(),
+            session_fp,
+            &canonical_resp.usage,
+            Utc::now(),
+        );
+        record_usage(
+            state,
+            UsageContext {
+                req_id,
+                ts: request_ts,
+                client_key_id: client_key_id.clone(),
+                provider_id: &candidate.provider_id,
+                model_id: &candidate.model_id,
+                group_id: candidate.group_id.clone(),
+                agent_id: agent_id.clone(),
+                in_proto,
+                redacted_count,
+                streamed: false,
+                request_started,
+            },
+            200,
+            canonical_resp.usage,
+            cost_usd,
+            None,
+            None,
+        )
+        .await;
+
+        let mut response = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(encoded))
+            .unwrap_or_else(|_| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": "failed to build response" })),
+                )
+                    .into_response()
+            });
+        attach_telemetry_headers(
+            &mut response,
+            &candidate.provider_id,
+            &candidate.model_id,
+            req_id,
+            candidate.group_id.as_deref(),
+        );
+        return CandidateOutcome::Done(response);
+    }
+
+    // Streaming plugin http.fetch path.
+    let response = spawn_sse_response(SseStreamParams {
+        state: Arc::clone(state),
+        source: SseSource::PluginHttp {
+            rx: plugin_rx,
+            decoder: Box::new(StreamDecoder::new(
+                provider.protocol,
+                candidate.model_id.clone(),
+            )),
         },
         timeout_secs,
         in_proto,

@@ -7,15 +7,16 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::{DateTime, Utc};
 use pica_agents::{CatalogEntry, GatewayEndpoint};
 use pica_core::{
-    open_secret_store, AppConfig, AppPaths, ClientKeyConfig, ClientKeyIndex, ClientKeySpec,
-    CoreError, LocalAuthManager, LocalSessionSyncReport, ModelInfo, QuotaSignal, RedactConfig,
-    RedactMode, RedactionEventRecord, ResolvedProxy, Result, RoutingGroup, SecretStore,
-    TokenVerifyResult, UsageDb, UsageRecord,
+    open_secret_store, write_atomic_secure, AppConfig, AppPaths, ClientKeyConfig, ClientKeyIndex,
+    ClientKeySpec, CoreError, LocalAuthManager, LocalSessionSyncReport, ModelInfo, QuotaSignal,
+    RedactConfig, RedactMode, RedactionEventRecord, ResolvedProxy, Result, RoutingGroup,
+    SecretStore, TokenVerifyResult, UsageDb, UsageRecord,
 };
 use pica_plugin::PluginHost;
 use pica_proto::CatalogModel;
 use pica_redact::RedactionEngine;
-use pica_router::RouterEngine;
+use pica_router::{RouterEngine, StickySnapshotEntry};
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 use zeroize::Zeroizing;
 
@@ -517,6 +518,7 @@ pub struct GatewayState {
     pub home_dir: PathBuf,
     pub local_home_dir: Option<PathBuf>,
     local_sync_lock: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    affinity_flush_lock: tokio::sync::Mutex<()>,
     config: RwLock<ConfigState>,
     config_write_lock: tokio::sync::Mutex<()>,
     config_io_lock: Arc<Mutex<()>>,
@@ -626,6 +628,22 @@ impl GatewayState {
             Err(err) => warn!(error = %err, "failed to load saved quota snapshots from usage db"),
         }
 
+        // Load saved sticky session affinity snapshot if present.
+        let affinity_path = paths.affinity_file();
+        if affinity_path.is_file() {
+            match load_sticky_snapshot_file(&affinity_path) {
+                Ok(entries) if !entries.is_empty() => {
+                    router.import_sticky_snapshot(entries, Utc::now());
+                }
+                Ok(_) => {}
+                Err(err) => warn!(
+                    error = %err,
+                    path = %affinity_path.display(),
+                    "failed to load sticky affinity snapshot; starting with empty sticky cache"
+                ),
+            }
+        }
+
         let redactor = build_redactor_slot(&config.redaction);
         let runtime_host = RwLock::new(config.gateway.host.clone());
         let runtime_port = RwLock::new(config.gateway.port);
@@ -645,6 +663,7 @@ impl GatewayState {
             home_dir,
             local_home_dir,
             local_sync_lock: Arc::new(tokio::sync::Mutex::new(None)),
+            affinity_flush_lock: tokio::sync::Mutex::new(()),
             config: RwLock::new(config_state),
             config_write_lock: tokio::sync::Mutex::new(()),
             config_io_lock: Arc::new(Mutex::new(())),
@@ -1576,6 +1595,67 @@ impl GatewayState {
         };
         (host, port)
     }
+
+    /// Atomically flushes sticky session affinity entries to `affinity.json` (`0600`) when dirty.
+    pub async fn flush_sticky_affinity_async(&self) -> Result<()> {
+        if !self.router.is_sticky_dirty() {
+            return Ok(());
+        }
+        let _guard = self.affinity_flush_lock.lock().await;
+        if !self.router.is_sticky_dirty() {
+            return Ok(());
+        }
+
+        self.router.mark_sticky_clean();
+        let entries = self.router.export_sticky_snapshot(Utc::now());
+        let path = self.paths.affinity_file();
+        tokio::task::spawn_blocking(move || {
+            let payload = StickySnapshotFile {
+                version: 1,
+                entries,
+            };
+            let bytes = serde_json::to_vec(&payload)?;
+            write_atomic_secure(&path, &bytes)
+        })
+        .await
+        .map_err(|e| {
+            CoreError::Io(std::io::Error::other(format!(
+                "sticky affinity flush task failed: {e}"
+            )))
+        })??;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StickySnapshotFile {
+    #[serde(default = "default_affinity_version")]
+    version: u32,
+    #[serde(default)]
+    entries: Vec<StickySnapshotEntry>,
+}
+
+fn default_affinity_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StickySnapshotDiskFormat {
+    Wrapped(StickySnapshotFile),
+    Bare(Vec<StickySnapshotEntry>),
+}
+
+fn load_sticky_snapshot_file(path: &Path) -> Result<Vec<StickySnapshotEntry>> {
+    let raw = std::fs::read_to_string(path)?;
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let parsed: StickySnapshotDiskFormat = serde_json::from_str(&raw)?;
+    Ok(match parsed {
+        StickySnapshotDiskFormat::Wrapped(file) => file.entries,
+        StickySnapshotDiskFormat::Bare(entries) => entries,
+    })
 }
 
 fn next_free_k_ref(

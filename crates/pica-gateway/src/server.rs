@@ -12,6 +12,7 @@ use crate::{api, proxy, ui, GatewayState};
 
 const MAX_PROXY_BODY_BYTES: usize = 32 * 1024 * 1024;
 const HOT_RELOAD_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const STICKY_AFFINITY_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 const PLUGIN_MAINTENANCE_INITIAL_DELAY: Duration = Duration::from_secs(20);
 const PLUGIN_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(3600);
 const RESTART_GRACEFUL_DRAIN_CAP: Duration = Duration::from_secs(4);
@@ -44,6 +45,8 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/api/overview", get(api::overview))
         .route("/api/routing/live", get(api::routing_live))
         .route("/api/doctor", get(api::doctor))
+        .route("/api/config/export", get(api::system::export_config))
+        .route("/api/config/import", post(api::system::import_config))
         .route("/api/gateway", put(api::update_gateway))
         .route("/api/presets", get(api::presets))
         .route("/api/catalog/match", post(api::match_catalog_models))
@@ -223,6 +226,19 @@ pub async fn serve(state: Arc<GatewayState>, host: &str, port: u16) -> CoreResul
         }
     });
 
+    let affinity_state = Arc::clone(&state);
+    let affinity_handle = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(STICKY_AFFINITY_FLUSH_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if let Err(err) = affinity_state.flush_sticky_affinity_async().await {
+                tracing::warn!(error = %err, "periodic sticky affinity flush failed");
+            }
+        }
+    });
+
     let maintenance_state = Arc::clone(&state);
     let maintenance_handle = tokio::spawn(async move {
         tokio::time::sleep(PLUGIN_MAINTENANCE_INITIAL_DELAY).await;
@@ -290,7 +306,11 @@ pub async fn serve(state: Arc<GatewayState>, host: &str, port: u16) -> CoreResul
     watch_handle.abort();
     local_sync_handle.abort();
     startup_plugin_handle.abort();
+    affinity_handle.abort();
     maintenance_handle.abort();
+    if let Err(err) = exit_state.flush_sticky_affinity_async().await {
+        tracing::warn!(error = %err, "shutdown sticky affinity flush failed");
+    }
     if let Some(res) = serve_res {
         res?;
     }

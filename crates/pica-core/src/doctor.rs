@@ -343,7 +343,7 @@ fn is_redaction_rule_field(path: &str) -> bool {
         && (path.ends_with("].pattern") || path.ends_with("].prefix"))
 }
 
-fn scan_json_for_secrets(
+pub fn scan_json_for_secrets(
     value: &Value,
     path: &str,
     local_key_opt: Option<&str>,

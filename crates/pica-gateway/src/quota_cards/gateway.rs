@@ -554,6 +554,7 @@ mod tests {
             providers: vec!["workbuddy".to_string(), "workbuddy-ai".to_string()],
             supports_quota: true,
             supports_login: true,
+            supports_http_fetch: false,
         };
 
         let plugin_signals = vec![

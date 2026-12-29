@@ -17,6 +17,8 @@ pub const METHOD_MODELS_LIST: &str = "models.list";
 pub const METHOD_QUOTA_FETCH: &str = "quota.fetch";
 pub const METHOD_CHAT_SEND: &str = "chat.send";
 pub const METHOD_STREAM_CHUNK: &str = "stream.chunk";
+pub const METHOD_HTTP_FETCH: &str = "http.fetch";
+pub const METHOD_HTTP_CHUNK: &str = "http.chunk";
 
 /// Outbound JSON-RPC 2.0 request envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,6 +80,8 @@ pub struct PluginManifest {
     pub supports_quota: bool,
     #[serde(default)]
     pub supports_login: bool,
+    #[serde(default)]
+    pub supports_http_fetch: bool,
 }
 
 const fn default_protocol_version() -> u32 {
@@ -215,6 +219,43 @@ pub enum PluginStreamEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_reason: Option<String>,
     },
+    Error {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status_code: Option<u16>,
+    },
+}
+
+/// Request payload passed to JSON-RPC `http.fetch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginHttpFetchRequest {
+    pub provider_id: String,
+    pub model: String,
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body_base64: String,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Streaming event emitted via JSON-RPC `http.chunk` notifications during `http.fetch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PluginHttpStreamEvent {
+    Head {
+        status: u16,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    },
+    BodyChunk {
+        data_base64: String,
+    },
+    End,
     Error {
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,5 +533,66 @@ mod tests {
         assert_eq!(accounts[0].id, "u-1");
         assert!(accounts[0].active);
         assert_eq!(accounts[0].checkin.as_ref().unwrap()["outcome"], "claimed");
+    }
+
+    #[test]
+    fn manifest_supports_http_fetch_defaults_false_and_roundtrips() {
+        let legacy: PluginManifest = serde_json::from_value(json!({
+            "id": "legacy",
+            "name": "Legacy",
+            "version": "1.0.0"
+        }))
+        .expect("legacy manifest");
+        assert!(!legacy.supports_http_fetch);
+
+        let enabled: PluginManifest = serde_json::from_value(json!({
+            "id": "bridge",
+            "name": "Bridge",
+            "version": "1.0.0",
+            "supports_http_fetch": true
+        }))
+        .expect("http fetch manifest");
+        assert!(enabled.supports_http_fetch);
+    }
+
+    #[test]
+    fn http_fetch_request_and_stream_events_roundtrip() {
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        let req = PluginHttpFetchRequest {
+            provider_id: "opencode".to_string(),
+            model: "claude-sonnet".to_string(),
+            method: "POST".to_string(),
+            url: "https://plugin.local/v1/messages".to_string(),
+            headers,
+            body_base64: "e30=".to_string(),
+            stream: true,
+            timeout_ms: Some(15_000),
+        };
+        let encoded = serde_json::to_value(&req).expect("serialize http fetch req");
+        let decoded: PluginHttpFetchRequest =
+            serde_json::from_value(encoded).expect("deserialize http fetch req");
+        assert_eq!(decoded, req);
+
+        let events = vec![
+            PluginHttpStreamEvent::Head {
+                status: 200,
+                headers: BTreeMap::from([("content-type".to_string(), "text/event-stream".to_string())]),
+            },
+            PluginHttpStreamEvent::BodyChunk {
+                data_base64: "ZGF0YTogeyJva3kiOnRydWV9Cg==".to_string(),
+            },
+            PluginHttpStreamEvent::End,
+            PluginHttpStreamEvent::Error {
+                message: "upstream failed".to_string(),
+                status_code: Some(502),
+            },
+        ];
+        for ev in events {
+            let val = serde_json::to_value(&ev).expect("serialize http stream event");
+            let parsed: PluginHttpStreamEvent =
+                serde_json::from_value(val).expect("deserialize http stream event");
+            assert_eq!(parsed, ev);
+        }
     }
 }

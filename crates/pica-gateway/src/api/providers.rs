@@ -6,11 +6,14 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
+use axum::http::header;
 use axum::Json;
+use base64::Engine as _;
 use pica_core::{
     resolve_proxy, validate_proxy_url, CoreError, ProviderConfig, ProviderKeyEntry, ProviderKind,
     ProxyMode,
 };
+use pica_proto::{encode_request, extract_upstream_error_details, upstream_path, CanonicalMessage, CanonicalRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
@@ -26,7 +29,9 @@ use crate::models::{
     fetch_upstream_models_with_state, merge_fetched_models, merge_plugin_fetched_models,
     FetchedModel,
 };
-use crate::transport::{probe_http_provider, sanitize_proxy_text};
+use crate::transport::{
+    apply_extra_query_params, build_outbound_headers, probe_http_provider, sanitize_proxy_text,
+};
 use crate::GatewayState;
 
 #[derive(Debug, Serialize)]
@@ -146,7 +151,7 @@ pub async fn create_provider(
     if provider.name.is_empty() {
         provider.name = provider.id.clone();
     }
-    if provider.base_url.trim().is_empty() {
+    if !matches!(provider.kind, ProviderKind::Plugin { .. }) && provider.base_url.trim().is_empty() {
         return Err(GatewayError::BadRequest(
             "provider base_url must not be empty".to_string(),
         ));
@@ -282,7 +287,7 @@ pub async fn update_provider(
     if provider.name.is_empty() {
         provider.name = provider.id.clone();
     }
-    if provider.base_url.trim().is_empty() {
+    if !matches!(provider.kind, ProviderKind::Plugin { .. }) && provider.base_url.trim().is_empty() {
         return Err(GatewayError::BadRequest(
             "provider base_url must not be empty".to_string(),
         ));
@@ -462,16 +467,57 @@ pub async fn fetch_provider_models(
             true,
         ),
         _ => {
-            let (key_ref, api_key) = first_enabled_provider_key_async(&state, &provider).await;
             let global_default_proxy = state.config_snapshot().gateway.default_proxy.clone();
-            let fetched = fetch_upstream_models_with_state(
-                &state,
-                &provider,
-                api_key.as_deref().map(String::as_str),
-                key_ref.as_deref(),
-                global_default_proxy.as_deref(),
-            )
-            .await?;
+            let candidates = collect_enabled_provider_keys_async(&state, &provider).await;
+            let fetched = if candidates.is_empty() {
+                fetch_upstream_models_with_state(
+                    &state,
+                    &provider,
+                    None,
+                    None,
+                    global_default_proxy.as_deref(),
+                )
+                .await?
+            } else {
+                let mut errors: Vec<String> = Vec::new();
+                let mut last_err: Option<GatewayError> = None;
+                let mut success: Option<Vec<FetchedModel>> = None;
+                for (key_ref, api_key) in &candidates {
+                    match fetch_upstream_models_with_state(
+                        &state,
+                        &provider,
+                        api_key.as_deref().map(String::as_str),
+                        Some(key_ref.as_str()),
+                        global_default_proxy.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(models) => {
+                            success = Some(models);
+                            break;
+                        }
+                        Err(err) => {
+                            errors.push(format!("{key_ref}: {err}"));
+                            last_err = Some(err);
+                        }
+                    }
+                }
+                match success {
+                    Some(models) => models,
+                    None => {
+                        if errors.len() > 1 {
+                            return Err(GatewayError::BadGateway(format!(
+                                "model discovery failed across {} keys: {}",
+                                errors.len(),
+                                errors.join("; ")
+                            )));
+                        }
+                        return Err(last_err.unwrap_or_else(|| {
+                            GatewayError::BadGateway("model discovery failed".to_string())
+                        }));
+                    }
+                }
+            };
             (fetched, false)
         }
     };
@@ -658,7 +704,7 @@ pub async fn test_provider(
         ProviderKind::Plugin { plugin_id } => {
             test_plugin_provider(
                 &state,
-                &provider.id,
+                &provider,
                 plugin_id,
                 requested_model.as_deref(),
                 requested_upstream.as_deref(),
@@ -672,27 +718,73 @@ pub async fn test_provider(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let effective = provider.effective_keys();
-            let key_entry = match requested_key {
-                Some(kr) => {
-                    let Some(found) = effective.into_iter().find(|k| k.key_ref == kr) else {
-                        return Err(GatewayError::NotFound(format!(
-                            "key_ref '{kr}' not found for provider '{id}'"
-                        )));
-                    };
-                    Some(found)
-                }
-                None => effective.into_iter().find(|k| k.enabled),
-            };
             let global_default_proxy = state.config_snapshot().gateway.default_proxy.clone();
-            test_http_provider(
-                &state,
-                &provider,
-                key_entry.as_ref(),
-                global_default_proxy.as_deref(),
-                requested_model.as_deref(),
-                requested_upstream.as_deref(),
-            )
-            .await
+            if let Some(kr) = requested_key {
+                let Some(found) = effective.into_iter().find(|k| k.key_ref == kr) else {
+                    return Err(GatewayError::NotFound(format!(
+                        "key_ref '{kr}' not found for provider '{id}'"
+                    )));
+                };
+                test_http_provider(
+                    &state,
+                    &provider,
+                    Some(&found),
+                    global_default_proxy.as_deref(),
+                    requested_model.as_deref(),
+                    requested_upstream.as_deref(),
+                )
+                .await
+            } else {
+                let mut stored_enabled_entries: Vec<ProviderKeyEntry> = Vec::new();
+                for entry in effective.iter().filter(|k| k.enabled && !k.key_ref.is_empty()) {
+                    if let Ok(Some(val)) = state.get_secret_async(entry.key_ref.clone()).await {
+                        if !val.is_empty() {
+                            stored_enabled_entries.push(entry.clone());
+                        }
+                    }
+                }
+                if stored_enabled_entries.is_empty() {
+                    let first_enabled = effective.into_iter().find(|k| k.enabled);
+                    test_http_provider(
+                        &state,
+                        &provider,
+                        first_enabled.as_ref(),
+                        global_default_proxy.as_deref(),
+                        requested_model.as_deref(),
+                        requested_upstream.as_deref(),
+                    )
+                    .await
+                } else {
+                    let mut last_res: Option<ProviderTestResult> = None;
+                    let mut errors: Vec<String> = Vec::new();
+                    for entry in &stored_enabled_entries {
+                        let res = test_http_provider(
+                            &state,
+                            &provider,
+                            Some(entry),
+                            global_default_proxy.as_deref(),
+                            requested_model.as_deref(),
+                            requested_upstream.as_deref(),
+                        )
+                        .await;
+                        if res.ok {
+                            last_res = Some(res);
+                            break;
+                        }
+                        errors.push(format!("{}: {}", entry.key_ref, res.message));
+                        last_res = Some(res);
+                    }
+                    let mut final_res = last_res.expect("non-empty stored_enabled_entries");
+                    if !final_res.ok && errors.len() > 1 {
+                        final_res.message = format!(
+                            "all {} keys failed: {}",
+                            errors.len(),
+                            errors.join("; ")
+                        );
+                    }
+                    final_res
+                }
+            }
         }
     };
     Ok(Json(result))
@@ -849,28 +941,37 @@ fn looks_like_raw_secret(s: &str) -> bool {
     t.starts_with("sk-") || t.starts_with("pica-local-") || t.starts_with("pica-ck-")
 }
 
-async fn first_enabled_provider_key_async(
+async fn collect_enabled_provider_keys_async(
     state: &GatewayState,
     provider: &ProviderConfig,
-) -> (Option<String>, Option<Zeroizing<String>>) {
-    let Some(entry) = provider
+) -> Vec<(String, Option<Zeroizing<String>>)> {
+    let enabled: Vec<ProviderKeyEntry> = provider
         .effective_keys()
         .into_iter()
-        .find(|k| k.enabled && !k.key_ref.is_empty())
-    else {
-        return (None, None);
-    };
-    if let Ok(Some(val)) = state.get_secret_async(entry.key_ref.clone()).await {
-        if !val.is_empty() {
-            return (Some(entry.key_ref), Some(val));
+        .filter(|k| k.enabled && !k.key_ref.is_empty())
+        .collect();
+    if enabled.is_empty() {
+        return Vec::new();
+    }
+
+    let mut with_secrets = Vec::new();
+    for entry in &enabled {
+        if let Ok(Some(val)) = state.get_secret_async(entry.key_ref.clone()).await {
+            if !val.is_empty() {
+                with_secrets.push((entry.key_ref.clone(), Some(val)));
+            }
         }
     }
-    (Some(entry.key_ref), None)
+    if with_secrets.is_empty() {
+        vec![(enabled[0].key_ref.clone(), None)]
+    } else {
+        with_secrets
+    }
 }
 
 async fn test_plugin_provider(
     state: &GatewayState,
-    provider_id: &str,
+    provider: &ProviderConfig,
     plugin_id: &str,
     model_id: Option<&str>,
     upstream_id: Option<&str>,
@@ -889,10 +990,173 @@ async fn test_plugin_provider(
         };
     };
 
+    let manifest = match state.plugins.manifest(&entry).await {
+        Ok(m) => m,
+        Err(err) => {
+            return ProviderTestResult {
+                ok: false,
+                status: 503,
+                latency_ms: started.elapsed().as_millis() as u64,
+                message: format!("plugin check failed: {err}"),
+                resolved_proxy: "system".to_string(),
+                model_id: echoed_model,
+            };
+        }
+    };
+
     if let Some(mid) = model_id {
         let target_model = upstream_id.unwrap_or(mid).to_string();
+        if manifest.supports_http_fetch {
+            let probe_req = CanonicalRequest {
+                model: target_model.clone(),
+                messages: vec![CanonicalMessage::user_text("hi")],
+                max_tokens: Some(16),
+                stream: false,
+                ..CanonicalRequest::default()
+            };
+            let encoded_body = match encode_request(provider.protocol, &probe_req) {
+                Ok(b) => b,
+                Err(err) => {
+                    return ProviderTestResult {
+                        ok: false,
+                        status: 400,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: format!("failed to encode probe request: {err}"),
+                        resolved_proxy: "system".to_string(),
+                        model_id: echoed_model,
+                    };
+                }
+            };
+            let base = if provider.base_url.trim().is_empty() {
+                "https://plugin.local"
+            } else {
+                provider.base_url.trim()
+            };
+            let raw_url = match upstream_path(provider.protocol, base, &target_model, false) {
+                Ok(u) => u,
+                Err(err) => {
+                    return ProviderTestResult {
+                        ok: false,
+                        status: 400,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: format!("invalid probe model path: {err}"),
+                        resolved_proxy: "system".to_string(),
+                        model_id: echoed_model,
+                    };
+                }
+            };
+            let url = apply_extra_query_params(&raw_url, &provider.extra_query_params);
+            let req_headers_map = build_outbound_headers(
+                provider,
+                None,
+                &[
+                    (header::CONTENT_TYPE, "application/json"),
+                    (header::ACCEPT, "application/json"),
+                ],
+            );
+            let mut headers = std::collections::BTreeMap::new();
+            for (name, val) in &req_headers_map {
+                if let Ok(v) = val.to_str() {
+                    headers.insert(name.as_str().to_string(), v.to_string());
+                }
+            }
+            let fetch_req = pica_plugin::PluginHttpFetchRequest {
+                provider_id: provider.id.clone(),
+                model: target_model,
+                method: "POST".to_string(),
+                url,
+                headers,
+                body_base64: base64::engine::general_purpose::STANDARD.encode(&encoded_body),
+                stream: false,
+                timeout_ms: Some(20_000),
+            };
+            return match state
+                .plugins
+                .http_fetch_stream_with_timeout(&entry, &fetch_req, Duration::from_secs(20))
+                .await
+            {
+                Ok(mut rx) => match rx.recv().await {
+                    Some(Ok(pica_plugin::PluginHttpStreamEvent::Head { status, .. })) => {
+                        if (200..300).contains(&status) {
+                            ProviderTestResult {
+                                ok: true,
+                                status,
+                                latency_ms: started.elapsed().as_millis() as u64,
+                                message: format!("model {mid} responded (HTTP {status})"),
+                                resolved_proxy: "system".to_string(),
+                                model_id: echoed_model,
+                            }
+                        } else {
+                            let mut err_buf = Vec::new();
+                            while err_buf.len() < 4096 {
+                                match rx.recv().await {
+                                    Some(Ok(pica_plugin::PluginHttpStreamEvent::BodyChunk {
+                                        data_base64,
+                                    })) => {
+                                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD
+                                            .decode(data_base64.as_bytes())
+                                        {
+                                            let rem = 4096 - err_buf.len();
+                                            err_buf.extend_from_slice(&bytes[..bytes.len().min(rem)]);
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            let msg = extract_upstream_error_details(&err_buf)
+                                .map(|(m, _, _)| m)
+                                .unwrap_or_else(|| format!("upstream returned HTTP {status}"));
+                            ProviderTestResult {
+                                ok: false,
+                                status,
+                                latency_ms: started.elapsed().as_millis() as u64,
+                                message: msg,
+                                resolved_proxy: "system".to_string(),
+                                model_id: echoed_model,
+                            }
+                        }
+                    }
+                    Some(Ok(pica_plugin::PluginHttpStreamEvent::Error {
+                        message,
+                        status_code,
+                    })) => ProviderTestResult {
+                        ok: false,
+                        status: status_code.unwrap_or(502),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message,
+                        resolved_proxy: "system".to_string(),
+                        model_id: echoed_model,
+                    },
+                    Some(Err(err)) => ProviderTestResult {
+                        ok: false,
+                        status: 502,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: err.to_string(),
+                        resolved_proxy: "system".to_string(),
+                        model_id: echoed_model,
+                    },
+                    _ => ProviderTestResult {
+                        ok: false,
+                        status: 502,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: "plugin http.fetch ended without head frame".to_string(),
+                        resolved_proxy: "system".to_string(),
+                        model_id: echoed_model,
+                    },
+                },
+                Err(err) => ProviderTestResult {
+                    ok: false,
+                    status: 503,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    message: format!("plugin model probe failed: {err}"),
+                    resolved_proxy: "system".to_string(),
+                    model_id: echoed_model,
+                },
+            };
+        }
+
         let req = pica_plugin::PluginChatRequest {
-            provider_id: provider_id.to_string(),
+            provider_id: provider.id.clone(),
             model: target_model,
             messages: vec![pica_plugin::PluginChatMessage {
                 role: "user".to_string(),
@@ -978,23 +1242,13 @@ async fn test_plugin_provider(
         };
     }
 
-    match state.plugins.manifest(&entry).await {
-        Ok(manifest) => ProviderTestResult {
-            ok: true,
-            status: 200,
-            latency_ms: started.elapsed().as_millis() as u64,
-            message: format!("plugin {} v{} verified", manifest.id, manifest.version),
-            resolved_proxy: "system".to_string(),
-            model_id: None,
-        },
-        Err(err) => ProviderTestResult {
-            ok: false,
-            status: 503,
-            latency_ms: started.elapsed().as_millis() as u64,
-            message: format!("plugin check failed: {err}"),
-            resolved_proxy: "system".to_string(),
-            model_id: None,
-        },
+    ProviderTestResult {
+        ok: true,
+        status: 200,
+        latency_ms: started.elapsed().as_millis() as u64,
+        message: format!("plugin {} v{} verified", manifest.id, manifest.version),
+        resolved_proxy: "system".to_string(),
+        model_id: None,
     }
 }
 

@@ -1,11 +1,13 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use pica_types::{PluginEntry, QuotaSignal};
 use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -14,9 +16,10 @@ use tokio::time::timeout;
 
 use crate::error::{PluginError, Result};
 use crate::protocol::{
-    JsonRpcIncoming, JsonRpcRequest, PluginAuthStatus, PluginChatRequest, PluginManifest,
-    PluginModel, PluginStreamEvent, JSONRPC_VERSION, METHOD_AUTH_LOGIN, METHOD_AUTH_STATUS,
-    METHOD_CHAT_SEND, METHOD_MODELS_LIST, METHOD_PLUGIN_MANIFEST, METHOD_QUOTA_FETCH,
+    JsonRpcIncoming, JsonRpcRequest, PluginAuthStatus, PluginChatRequest, PluginHttpFetchRequest,
+    PluginHttpStreamEvent, PluginManifest, PluginModel, PluginStreamEvent, JSONRPC_VERSION,
+    METHOD_AUTH_LOGIN, METHOD_AUTH_STATUS, METHOD_CHAT_SEND, METHOD_HTTP_CHUNK,
+    METHOD_HTTP_FETCH, METHOD_MODELS_LIST, METHOD_PLUGIN_MANIFEST, METHOD_QUOTA_FETCH,
     METHOD_STREAM_CHUNK, PLUGIN_PROTOCOL_VERSION,
 };
 use crate::verify::verify_plugin_binary;
@@ -80,22 +83,39 @@ impl WorkerKey {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamKind {
+    Chat,
+    Http,
+}
+
 enum StreamEventFrame {
-    Chunk(Result<PluginStreamEvent>),
+    ChatChunk(Result<PluginStreamEvent>),
+    HttpChunk(Result<PluginHttpStreamEvent>),
     FinalResponse(Result<Option<Value>>),
+}
+
+#[derive(Debug, Deserialize)]
+struct UnaryHttpFetchResult {
+    status: u16,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    body_base64: String,
 }
 
 enum PendingCall {
     Unary(oneshot::Sender<Result<Value>>),
     Stream {
+        kind: StreamKind,
         tx: mpsc::Sender<StreamEventFrame>,
     },
 }
 
 struct WorkerState {
     pending: HashMap<u64, PendingCall>,
-    /// Request ID of the single active `chat.send` stream on this worker, if any.
-    /// JSON-RPC `stream.chunk` notifications do not carry a request `id`, so at most
+    /// Request ID of the single active stream (`chat.send` or `http.fetch`) on this worker, if any.
+    /// JSON-RPC `stream.chunk` / `http.chunk` notifications do not carry a request `id`, so at most
     /// one stream runs per worker at a time; overlapping streams use an isolated worker.
     active_stream_id: Option<u64>,
     closed: bool,
@@ -221,7 +241,7 @@ impl PluginWorker {
                 PendingCall::Unary(tx) => {
                     let _ = tx.send(Err(PluginError::ProtocolError(reason.clone())));
                 }
-                PendingCall::Stream { tx } => {
+                PendingCall::Stream { tx, .. } => {
                     drop(tx);
                 }
             }
@@ -752,8 +772,15 @@ impl PluginHost {
             PluginError::ProtocolError(format!("failed to encode chat request: {e}"))
         })?;
 
-        let (worker, is_pooled, reused, internal_rx) = self
-            .start_stream_on_worker(entry, &params, idle_timeout, true)
+        let (worker, is_pooled, reused, req_id, internal_rx) = self
+            .start_stream_on_worker(
+                entry,
+                METHOD_CHAT_SEND,
+                StreamKind::Chat,
+                &params,
+                idle_timeout,
+                true,
+            )
             .await?;
 
         let (out_tx, out_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
@@ -770,6 +797,7 @@ impl PluginHost {
                 worker,
                 is_pooled,
                 reused,
+                req_id,
                 internal_rx,
                 out_tx,
             )
@@ -779,11 +807,81 @@ impl PluginHost {
         Ok(out_rx)
     }
 
-    /// Acquires a worker for a streaming `chat.send` call, registers the stream channel,
-    /// and writes the NDJSON request to stdin.
+    /// Invokes `http.fetch` and streams `PluginHttpStreamEvent` frames over an async `mpsc::Receiver`
+    /// using `self.stream_timeout` as the per-chunk idle timeout.
+    pub async fn http_fetch_stream(
+        &self,
+        entry: &PluginEntry,
+        req: &PluginHttpFetchRequest,
+    ) -> Result<mpsc::Receiver<Result<PluginHttpStreamEvent>>> {
+        self.http_fetch_stream_with_timeout(entry, req, self.stream_timeout)
+            .await
+    }
+
+    /// Invokes `http.fetch` and streams `PluginHttpStreamEvent` frames over an async `mpsc::Receiver`
+    /// using a per-chunk `idle_timeout` that resets every time an `http.chunk` frame arrives.
+    ///
+    /// Enforces a fail-closed `Head`-first state machine, validates base64 payloads against
+    /// `MAX_NDJSON_LINE_BYTES`, and normalizes unary `{ status, headers, body_base64 }` results
+    /// into `Head -> BodyChunk (if non-empty) -> End`.
+    pub async fn http_fetch_stream_with_timeout(
+        &self,
+        entry: &PluginEntry,
+        req: &PluginHttpFetchRequest,
+        idle_timeout: Duration,
+    ) -> Result<mpsc::Receiver<Result<PluginHttpStreamEvent>>> {
+        if !entry.enabled {
+            return Err(PluginError::Disabled(entry.id.clone()));
+        }
+
+        validate_base64_payload(&req.body_base64, "http.fetch request body_base64")?;
+
+        let params = serde_json::to_value(req).map_err(|e| {
+            PluginError::ProtocolError(format!("failed to encode http.fetch request: {e}"))
+        })?;
+
+        let (worker, is_pooled, reused, req_id, internal_rx) = self
+            .start_stream_on_worker(
+                entry,
+                METHOD_HTTP_FETCH,
+                StreamKind::Http,
+                &params,
+                idle_timeout,
+                true,
+            )
+            .await?;
+
+        let (out_tx, out_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let weak_pool = Arc::downgrade(&self.pool);
+        let entry_owned = entry.clone();
+        let params_owned = params;
+
+        tokio::spawn(async move {
+            run_http_stream_relay(
+                weak_pool,
+                entry_owned,
+                params_owned,
+                idle_timeout,
+                worker,
+                is_pooled,
+                reused,
+                req_id,
+                internal_rx,
+                out_tx,
+            )
+            .await;
+        });
+
+        Ok(out_rx)
+    }
+
+    /// Acquires a worker for a streaming call (`chat.send` or `http.fetch`), registers the
+    /// stream channel, and writes the NDJSON request to stdin.
     async fn start_stream_on_worker(
         &self,
         entry: &PluginEntry,
+        method: &'static str,
+        kind: StreamKind,
         params: &Value,
         idle_timeout: Duration,
         allow_reuse_retry: bool,
@@ -791,6 +889,7 @@ impl PluginHost {
         Arc<PluginWorker>,
         bool,
         bool,
+        u64,
         mpsc::Receiver<StreamEventFrame>,
     )> {
         let mut attempt = 0u8;
@@ -805,23 +904,27 @@ impl PluginHost {
                         attempt += 1;
                         continue;
                     }
-                    return Err(PluginError::ProtocolError(
-                        "plugin worker exited before accepting chat.send".to_string(),
-                    ));
+                    return Err(PluginError::ProtocolError(format!(
+                        "plugin worker exited before accepting {method}"
+                    )));
                 }
 
                 if state.active_stream_id.is_none() {
                     let req_id = worker.next_request_id();
                     let (internal_tx, internal_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
                     state.active_stream_id = Some(req_id);
-                    state
-                        .pending
-                        .insert(req_id, PendingCall::Stream { tx: internal_tx });
+                    state.pending.insert(
+                        req_id,
+                        PendingCall::Stream {
+                            kind,
+                            tx: internal_tx,
+                        },
+                    );
                     drop(state);
                     (worker, true, reused, req_id, internal_rx)
                 } else {
                     // Pooled worker already has an active stream; isolate concurrent streams so
-                    // `stream.chunk` notifications never interleave.
+                    // chunk notifications never interleave.
                     drop(state);
                     let isolated = self.pool.spawn_isolated_worker(entry).await?;
                     let req_id = isolated.next_request_id();
@@ -829,22 +932,26 @@ impl PluginHost {
                     {
                         let mut iso_state = isolated.state.lock().await;
                         iso_state.active_stream_id = Some(req_id);
-                        iso_state
-                            .pending
-                            .insert(req_id, PendingCall::Stream { tx: internal_tx });
+                        iso_state.pending.insert(
+                            req_id,
+                            PendingCall::Stream {
+                                kind,
+                                tx: internal_tx,
+                            },
+                        );
                     }
                     (isolated, false, false, req_id, internal_rx)
                 }
             };
 
-            let rpc_req = JsonRpcRequest::new(req_id, METHOD_CHAT_SEND, Some(params.clone()));
+            let rpc_req = JsonRpcRequest::new(req_id, method, Some(params.clone()));
             let mut payload = serde_json::to_vec(&rpc_req).map_err(|e| {
                 PluginError::ProtocolError(format!("failed to encode RPC request: {e}"))
             })?;
             payload.push(b'\n');
 
             match worker.write_request(&payload, idle_timeout).await {
-                Ok(()) => return Ok((worker, is_pooled, reused, internal_rx)),
+                Ok(()) => return Ok((worker, is_pooled, reused, req_id, internal_rx)),
                 Err(PluginError::Timeout { timeout_ms }) => {
                     if is_pooled {
                         self.pool
@@ -1033,6 +1140,7 @@ async fn run_stream_relay(
     mut worker: Arc<PluginWorker>,
     mut is_pooled: bool,
     mut reused: bool,
+    mut req_id: u64,
     mut internal_rx: mpsc::Receiver<StreamEventFrame>,
     out_tx: mpsc::Sender<Result<PluginStreamEvent>>,
 ) {
@@ -1040,17 +1148,27 @@ async fn run_stream_relay(
     let mut received_any_frame = false;
 
     loop {
-        let frame_res = tokio::select! {
-            _ = out_tx.closed() => {
-                tracing::debug!(plugin_id = %entry.id, "chat stream receiver dropped; terminating plugin worker");
-                terminate_stream_worker(&weak_pool, &worker, is_pooled, true).await;
-                return;
+        let frame_res = if saw_done {
+            timeout(idle_timeout, internal_rx.recv()).await
+        } else {
+            tokio::select! {
+                _ = out_tx.closed() => {
+                    if drain_has_clean_final(&mut internal_rx) {
+                        if !is_pooled {
+                            worker.shutdown_gracefully().await;
+                        }
+                        return;
+                    }
+                    tracing::debug!(plugin_id = %entry.id, "chat stream receiver dropped; terminating plugin worker");
+                    terminate_stream_worker_if_active(&weak_pool, &worker, req_id, is_pooled, true).await;
+                    return;
+                }
+                res = timeout(idle_timeout, internal_rx.recv()) => res,
             }
-            res = timeout(idle_timeout, internal_rx.recv()) => res,
         };
 
         match frame_res {
-            Ok(Some(StreamEventFrame::Chunk(ev_res))) => {
+            Ok(Some(StreamEventFrame::ChatChunk(ev_res))) => {
                 received_any_frame = true;
                 worker.touch();
                 match ev_res {
@@ -1059,16 +1177,38 @@ async fn run_stream_relay(
                             saw_done = true;
                         }
                         if out_tx.send(Ok(ev)).await.is_err() {
-                            terminate_stream_worker(&weak_pool, &worker, is_pooled, true).await;
+                            if drain_has_clean_final(&mut internal_rx) {
+                                if !is_pooled {
+                                    worker.shutdown_gracefully().await;
+                                }
+                                return;
+                            }
+                            terminate_stream_worker_if_active(
+                                &weak_pool, &worker, req_id, is_pooled, true,
+                            )
+                            .await;
                             return;
                         }
                     }
                     Err(err) => {
-                        terminate_stream_worker(&weak_pool, &worker, is_pooled, true).await;
+                        terminate_stream_worker_if_active(
+                            &weak_pool, &worker, req_id, is_pooled, true,
+                        )
+                        .await;
                         let _ = out_tx.send(Err(err)).await;
                         return;
                     }
                 }
+            }
+            Ok(Some(StreamEventFrame::HttpChunk(_))) => {
+                terminate_stream_worker_if_active(&weak_pool, &worker, req_id, is_pooled, true)
+                    .await;
+                let _ = out_tx
+                    .send(Err(PluginError::ProtocolError(
+                        "unexpected http.chunk notification during chat.send".to_string(),
+                    )))
+                    .await;
+                return;
             }
             Ok(Some(StreamEventFrame::FinalResponse(resp_res))) => {
                 worker.touch();
@@ -1091,10 +1231,9 @@ async fn run_stream_relay(
                                             saw_done = true;
                                         }
                                         if out_tx.send(Ok(ev)).await.is_err() {
-                                            terminate_stream_worker(
-                                                &weak_pool, &worker, is_pooled, true,
-                                            )
-                                            .await;
+                                            if !is_pooled {
+                                                worker.shutdown_gracefully().await;
+                                            }
                                             return;
                                         }
                                     }
@@ -1145,13 +1284,21 @@ async fn run_stream_relay(
                 if reused && !received_any_frame {
                     if let Some(pool) = weak_pool.upgrade() {
                         pool.remove_worker_if_matching(&worker, false).await;
-                        match spawn_and_start_fresh_stream(&pool, &entry, &params, idle_timeout)
-                            .await
+                        match spawn_and_start_fresh_stream(
+                            &pool,
+                            &entry,
+                            METHOD_CHAT_SEND,
+                            StreamKind::Chat,
+                            &params,
+                            idle_timeout,
+                        )
+                        .await
                         {
-                            Ok((fresh_worker, fresh_pooled, fresh_rx)) => {
+                            Ok((fresh_worker, fresh_pooled, fresh_req_id, fresh_rx)) => {
                                 worker = fresh_worker;
                                 is_pooled = fresh_pooled;
                                 reused = false;
+                                req_id = fresh_req_id;
                                 internal_rx = fresh_rx;
                                 continue;
                             }
@@ -1181,7 +1328,8 @@ async fn run_stream_relay(
                 return;
             }
             Err(_) => {
-                terminate_stream_worker(&weak_pool, &worker, is_pooled, true).await;
+                terminate_stream_worker_if_active(&weak_pool, &worker, req_id, is_pooled, true)
+                    .await;
                 let _ = out_tx
                     .send(Err(PluginError::Timeout {
                         timeout_ms: idle_timeout.as_millis() as u64,
@@ -1193,12 +1341,394 @@ async fn run_stream_relay(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_http_stream_relay(
+    weak_pool: Weak<PoolInner>,
+    entry: PluginEntry,
+    params: Value,
+    idle_timeout: Duration,
+    mut worker: Arc<PluginWorker>,
+    mut is_pooled: bool,
+    mut reused: bool,
+    mut req_id: u64,
+    mut internal_rx: mpsc::Receiver<StreamEventFrame>,
+    out_tx: mpsc::Sender<Result<PluginHttpStreamEvent>>,
+) {
+    let mut saw_head = false;
+    let mut saw_terminal = false;
+    let mut received_any_frame = false;
+
+    loop {
+        let frame_res = if saw_terminal {
+            // End or Error already forwarded: drain FinalResponse cleanly without killing
+            // a healthy pooled worker if the consumer drops `rx` immediately after End/Error.
+            timeout(idle_timeout, internal_rx.recv()).await
+        } else {
+            tokio::select! {
+                _ = out_tx.closed() => {
+                    if drain_has_clean_final(&mut internal_rx) {
+                        if !is_pooled {
+                            worker.shutdown_gracefully().await;
+                        }
+                        return;
+                    }
+                    tracing::debug!(plugin_id = %entry.id, "http stream receiver dropped; terminating plugin worker");
+                    terminate_stream_worker_if_active(&weak_pool, &worker, req_id, is_pooled, true).await;
+                    return;
+                }
+                res = timeout(idle_timeout, internal_rx.recv()) => res,
+            }
+        };
+
+        match frame_res {
+            Ok(Some(StreamEventFrame::HttpChunk(ev_res))) => {
+                received_any_frame = true;
+                worker.touch();
+                match ev_res {
+                    Ok(ev) => match &ev {
+                        PluginHttpStreamEvent::Head { .. } => {
+                            if saw_head || saw_terminal {
+                                terminate_stream_worker_if_active(
+                                    &weak_pool, &worker, req_id, is_pooled, true,
+                                )
+                                .await;
+                                let _ = out_tx
+                                    .send(Err(PluginError::ProtocolError(
+                                        "duplicate or out-of-order http.chunk head frame"
+                                            .to_string(),
+                                    )))
+                                    .await;
+                                return;
+                            }
+                            saw_head = true;
+                            if out_tx.send(Ok(ev)).await.is_err() {
+                                if drain_has_clean_final(&mut internal_rx) {
+                                    if !is_pooled {
+                                        worker.shutdown_gracefully().await;
+                                    }
+                                    return;
+                                }
+                                terminate_stream_worker_if_active(
+                                    &weak_pool, &worker, req_id, is_pooled, true,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                        PluginHttpStreamEvent::BodyChunk { data_base64 } => {
+                            if !saw_head || saw_terminal {
+                                terminate_stream_worker_if_active(
+                                    &weak_pool, &worker, req_id, is_pooled, true,
+                                )
+                                .await;
+                                let _ = out_tx
+                                    .send(Err(PluginError::ProtocolError(
+                                        "http.chunk body_chunk received before head or after stream end"
+                                            .to_string(),
+                                    )))
+                                    .await;
+                                return;
+                            }
+                            if let Err(err) =
+                                validate_base64_payload(data_base64, "http.chunk body_chunk")
+                            {
+                                terminate_stream_worker_if_active(
+                                    &weak_pool, &worker, req_id, is_pooled, true,
+                                )
+                                .await;
+                                let _ = out_tx.send(Err(err)).await;
+                                return;
+                            }
+                            if out_tx.send(Ok(ev)).await.is_err() {
+                                if drain_has_clean_final(&mut internal_rx) {
+                                    if !is_pooled {
+                                        worker.shutdown_gracefully().await;
+                                    }
+                                    return;
+                                }
+                                terminate_stream_worker_if_active(
+                                    &weak_pool, &worker, req_id, is_pooled, true,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                        PluginHttpStreamEvent::End => {
+                            if !saw_head || saw_terminal {
+                                terminate_stream_worker_if_active(
+                                    &weak_pool, &worker, req_id, is_pooled, true,
+                                )
+                                .await;
+                                let _ = out_tx
+                                    .send(Err(PluginError::ProtocolError(
+                                        "http.chunk end received before head or after stream end"
+                                            .to_string(),
+                                    )))
+                                    .await;
+                                return;
+                            }
+                            saw_terminal = true;
+                            if out_tx.send(Ok(ev)).await.is_err() {
+                                if drain_has_clean_final(&mut internal_rx) {
+                                    if !is_pooled {
+                                        worker.shutdown_gracefully().await;
+                                    }
+                                    return;
+                                }
+                                terminate_stream_worker_if_active(
+                                    &weak_pool, &worker, req_id, is_pooled, true,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                        PluginHttpStreamEvent::Error { .. } => {
+                            if saw_terminal {
+                                terminate_stream_worker_if_active(
+                                    &weak_pool, &worker, req_id, is_pooled, true,
+                                )
+                                .await;
+                                let _ = out_tx
+                                    .send(Err(PluginError::ProtocolError(
+                                        "http.chunk error received after stream end".to_string(),
+                                    )))
+                                    .await;
+                                return;
+                            }
+                            saw_terminal = true;
+                            if out_tx.send(Ok(ev)).await.is_err() {
+                                if drain_has_clean_final(&mut internal_rx) {
+                                    if !is_pooled {
+                                        worker.shutdown_gracefully().await;
+                                    }
+                                    return;
+                                }
+                                terminate_stream_worker_if_active(
+                                    &weak_pool, &worker, req_id, is_pooled, true,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    },
+                    Err(err) => {
+                        terminate_stream_worker_if_active(
+                            &weak_pool, &worker, req_id, is_pooled, true,
+                        )
+                        .await;
+                        let _ = out_tx.send(Err(err)).await;
+                        return;
+                    }
+                }
+            }
+            Ok(Some(StreamEventFrame::ChatChunk(_))) => {
+                terminate_stream_worker_if_active(&weak_pool, &worker, req_id, is_pooled, true)
+                    .await;
+                let _ = out_tx
+                    .send(Err(PluginError::ProtocolError(
+                        "unexpected stream.chunk notification during http.fetch".to_string(),
+                    )))
+                    .await;
+                return;
+            }
+            Ok(Some(StreamEventFrame::FinalResponse(resp_res))) => {
+                worker.touch();
+                match resp_res {
+                    Err(err) => {
+                        if !is_pooled {
+                            worker.shutdown_gracefully().await;
+                        }
+                        let _ = out_tx.send(Err(err)).await;
+                        return;
+                    }
+                    Ok(maybe_result) => {
+                        if saw_terminal {
+                            if !is_pooled {
+                                worker.shutdown_gracefully().await;
+                            }
+                            return;
+                        }
+                        if saw_head {
+                            let _ = out_tx.send(Ok(PluginHttpStreamEvent::End)).await;
+                            if !is_pooled {
+                                worker.shutdown_gracefully().await;
+                            }
+                            return;
+                        }
+
+                        // Neither Head nor Error was streamed via `http.chunk`; allow unary
+                        // fallback `{ status, headers, body_base64 }` only.
+                        let Some(result) = maybe_result.filter(|v| v.get("status").is_some()) else {
+                            terminate_stream_worker_if_active(
+                                &weak_pool, &worker, req_id, is_pooled, true,
+                            )
+                            .await;
+                            let _ = out_tx
+                                .send(Err(PluginError::ProtocolError(
+                                    "http.fetch completed without emitting head or error"
+                                        .to_string(),
+                                )))
+                                .await;
+                            return;
+                        };
+
+                        let unary: UnaryHttpFetchResult = match serde_json::from_value(result) {
+                            Ok(parsed) => parsed,
+                            Err(e) => {
+                                terminate_stream_worker_if_active(
+                                    &weak_pool, &worker, req_id, is_pooled, true,
+                                )
+                                .await;
+                                let _ = out_tx
+                                    .send(Err(PluginError::ProtocolError(format!(
+                                        "invalid unary http.fetch result payload: {e}"
+                                    ))))
+                                    .await;
+                                return;
+                            }
+                        };
+
+                        if let Err(err) = validate_base64_payload(
+                            &unary.body_base64,
+                            "http.fetch unary result body_base64",
+                        ) {
+                            terminate_stream_worker_if_active(
+                                &weak_pool, &worker, req_id, is_pooled, true,
+                            )
+                            .await;
+                            let _ = out_tx.send(Err(err)).await;
+                            return;
+                        }
+
+                        if out_tx
+                            .send(Ok(PluginHttpStreamEvent::Head {
+                                status: unary.status,
+                                headers: unary.headers,
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            if !is_pooled {
+                                worker.shutdown_gracefully().await;
+                            }
+                            return;
+                        }
+                        if !unary.body_base64.is_empty()
+                            && out_tx
+                                .send(Ok(PluginHttpStreamEvent::BodyChunk {
+                                    data_base64: unary.body_base64,
+                                }))
+                                .await
+                                .is_err()
+                        {
+                            if !is_pooled {
+                                worker.shutdown_gracefully().await;
+                            }
+                            return;
+                        }
+                        let _ = out_tx.send(Ok(PluginHttpStreamEvent::End)).await;
+                        if !is_pooled {
+                            worker.shutdown_gracefully().await;
+                        }
+                        return;
+                    }
+                }
+            }
+            Ok(None) => {
+                if reused && !received_any_frame {
+                    if let Some(pool) = weak_pool.upgrade() {
+                        pool.remove_worker_if_matching(&worker, false).await;
+                        match spawn_and_start_fresh_stream(
+                            &pool,
+                            &entry,
+                            METHOD_HTTP_FETCH,
+                            StreamKind::Http,
+                            &params,
+                            idle_timeout,
+                        )
+                        .await
+                        {
+                            Ok((fresh_worker, fresh_pooled, fresh_req_id, fresh_rx)) => {
+                                worker = fresh_worker;
+                                is_pooled = fresh_pooled;
+                                reused = false;
+                                req_id = fresh_req_id;
+                                internal_rx = fresh_rx;
+                                continue;
+                            }
+                            Err(err) => {
+                                let _ = out_tx.send(Err(err)).await;
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                let stderr_note = worker.stderr_snapshot(true).await;
+                let reason = worker.close_reason().await;
+                let msg = match reason {
+                    Some(r) if !stderr_note.is_empty() && !r.contains("stderr:") => {
+                        format!("{r} (stderr: {stderr_note})")
+                    }
+                    Some(r) => r,
+                    None if stderr_note.is_empty() => {
+                        "plugin exited before completing http.fetch".to_string()
+                    }
+                    None => format!(
+                        "plugin exited before completing http.fetch (stderr: {stderr_note})"
+                    ),
+                };
+                let _ = out_tx.send(Err(PluginError::ProtocolError(msg))).await;
+                return;
+            }
+            Err(_) => {
+                terminate_stream_worker_if_active(&weak_pool, &worker, req_id, is_pooled, true)
+                    .await;
+                let _ = out_tx
+                    .send(Err(PluginError::Timeout {
+                        timeout_ms: idle_timeout.as_millis() as u64,
+                    }))
+                    .await;
+                return;
+            }
+        }
+    }
+}
+
+fn drain_has_clean_final(internal_rx: &mut mpsc::Receiver<StreamEventFrame>) -> bool {
+    while let Ok(frame) = internal_rx.try_recv() {
+        if let StreamEventFrame::FinalResponse(Ok(_)) = frame {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_base64_payload(encoded: &str, context: &str) -> Result<Vec<u8>> {
+    if encoded.len() > MAX_NDJSON_LINE_BYTES {
+        return Err(PluginError::ProtocolError(format!(
+            "{context} exceeded max NDJSON frame size ({MAX_NDJSON_LINE_BYTES} bytes)"
+        )));
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded.as_bytes())
+        .map_err(|e| PluginError::ProtocolError(format!("invalid base64 in {context}: {e}")))?;
+    if decoded.len() > MAX_NDJSON_LINE_BYTES {
+        return Err(PluginError::ProtocolError(format!(
+            "{context} decoded payload exceeded max size ({MAX_NDJSON_LINE_BYTES} bytes)"
+        )));
+    }
+    Ok(decoded)
+}
+
 async fn spawn_and_start_fresh_stream(
     pool: &Arc<PoolInner>,
     entry: &PluginEntry,
+    method: &'static str,
+    kind: StreamKind,
     params: &Value,
     idle_timeout: Duration,
-) -> Result<(Arc<PluginWorker>, bool, mpsc::Receiver<StreamEventFrame>)> {
+) -> Result<(Arc<PluginWorker>, bool, u64, mpsc::Receiver<StreamEventFrame>)> {
     let (worker, _) = pool.get_or_spawn_worker(entry).await?;
     let (worker, is_pooled, req_id, internal_rx) = {
         let mut state = worker.state.lock().await;
@@ -1206,7 +1736,7 @@ async fn spawn_and_start_fresh_stream(
             let req_id = worker.next_request_id();
             let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
             state.active_stream_id = Some(req_id);
-            state.pending.insert(req_id, PendingCall::Stream { tx });
+            state.pending.insert(req_id, PendingCall::Stream { kind, tx });
             drop(state);
             (worker, true, req_id, rx)
         } else {
@@ -1217,13 +1747,15 @@ async fn spawn_and_start_fresh_stream(
             {
                 let mut iso_state = isolated.state.lock().await;
                 iso_state.active_stream_id = Some(req_id);
-                iso_state.pending.insert(req_id, PendingCall::Stream { tx });
+                iso_state
+                    .pending
+                    .insert(req_id, PendingCall::Stream { kind, tx });
             }
             (isolated, false, req_id, rx)
         }
     };
 
-    let rpc_req = JsonRpcRequest::new(req_id, METHOD_CHAT_SEND, Some(params.clone()));
+    let rpc_req = JsonRpcRequest::new(req_id, method, Some(params.clone()));
     let mut payload = serde_json::to_vec(&rpc_req).map_err(|e| {
         PluginError::ProtocolError(format!("failed to encode RPC request: {e}"))
     })?;
@@ -1239,7 +1771,35 @@ async fn spawn_and_start_fresh_stream(
         return Err(err);
     }
 
-    Ok((worker, is_pooled, internal_rx))
+    Ok((worker, is_pooled, req_id, internal_rx))
+}
+
+async fn terminate_stream_worker_if_active(
+    weak_pool: &Weak<PoolInner>,
+    worker: &PluginWorker,
+    req_id: u64,
+    is_pooled: bool,
+    invalidate_manifest: bool,
+) {
+    let owns_active_stream = {
+        let mut state = worker.state.lock().await;
+        if state.active_stream_id == Some(req_id) {
+            state.closed = true;
+            state.active_stream_id = None;
+            true
+        } else {
+            false
+        }
+    };
+
+    if !owns_active_stream {
+        if !is_pooled {
+            worker.shutdown_gracefully().await;
+        }
+        return;
+    }
+
+    terminate_stream_worker(weak_pool, worker, is_pooled, invalidate_manifest).await;
 }
 
 async fn terminate_stream_worker(
@@ -1291,29 +1851,93 @@ fn spawn_stdout_reader(
                         return;
                     }
 
-                    // Notification frame (`stream.chunk`).
+                    // Notification frame (`stream.chunk` or `http.chunk`).
                     if incoming.id.is_none() {
-                        if incoming.method.as_deref() == Some(METHOD_STREAM_CHUNK) {
-                            let stream_tx = {
-                                let state = worker.state.lock().await;
-                                state.active_stream_id.and_then(|sid| {
-                                    match state.pending.get(&sid) {
-                                        Some(PendingCall::Stream { tx }) => Some(tx.clone()),
-                                        _ => None,
-                                    }
-                                })
-                            };
+                        match incoming.method.as_deref() {
+                            Some(METHOD_STREAM_CHUNK) => {
+                                let target = {
+                                    let state = worker.state.lock().await;
+                                    state.active_stream_id.and_then(|sid| {
+                                        match state.pending.get(&sid) {
+                                            Some(PendingCall::Stream { kind, tx }) => {
+                                                Some((*kind, tx.clone()))
+                                            }
+                                            _ => None,
+                                        }
+                                    })
+                                };
 
-                            if let Some(tx) = stream_tx {
-                                let params_val = incoming.params.unwrap_or(Value::Null);
-                                let parsed = serde_json::from_value::<PluginStreamEvent>(params_val)
-                                    .map_err(|e| {
-                                        PluginError::ProtocolError(format!(
-                                            "invalid stream.chunk event payload: {e}"
-                                        ))
-                                    });
-                                let _ = tx.send(StreamEventFrame::Chunk(parsed)).await;
+                                if let Some((kind, tx)) = target {
+                                    match kind {
+                                        StreamKind::Chat => {
+                                            let params_val = incoming.params.unwrap_or(Value::Null);
+                                            let parsed = serde_json::from_value::<PluginStreamEvent>(
+                                                params_val,
+                                            )
+                                            .map_err(|e| {
+                                                PluginError::ProtocolError(format!(
+                                                    "invalid stream.chunk event payload: {e}"
+                                                ))
+                                            });
+                                            let _ =
+                                                tx.send(StreamEventFrame::ChatChunk(parsed)).await;
+                                        }
+                                        StreamKind::Http => {
+                                            let _ = tx
+                                                .send(StreamEventFrame::HttpChunk(Err(
+                                                    PluginError::ProtocolError(
+                                                        "unexpected stream.chunk notification during http.fetch"
+                                                            .to_string(),
+                                                    ),
+                                                )))
+                                                .await;
+                                        }
+                                    }
+                                }
                             }
+                            Some(METHOD_HTTP_CHUNK) => {
+                                let target = {
+                                    let state = worker.state.lock().await;
+                                    state.active_stream_id.and_then(|sid| {
+                                        match state.pending.get(&sid) {
+                                            Some(PendingCall::Stream { kind, tx }) => {
+                                                Some((*kind, tx.clone()))
+                                            }
+                                            _ => None,
+                                        }
+                                    })
+                                };
+
+                                if let Some((kind, tx)) = target {
+                                    match kind {
+                                        StreamKind::Http => {
+                                            let params_val = incoming.params.unwrap_or(Value::Null);
+                                            let parsed =
+                                                serde_json::from_value::<PluginHttpStreamEvent>(
+                                                    params_val,
+                                                )
+                                                .map_err(|e| {
+                                                    PluginError::ProtocolError(format!(
+                                                        "invalid http.chunk event payload: {e}"
+                                                    ))
+                                                });
+                                            let _ =
+                                                tx.send(StreamEventFrame::HttpChunk(parsed)).await;
+                                        }
+                                        StreamKind::Chat => {
+                                            let _ = tx
+                                                .send(StreamEventFrame::ChatChunk(Err(
+                                                    PluginError::ProtocolError(
+                                                        "unexpected http.chunk notification during chat.send"
+                                                            .to_string(),
+                                                    ),
+                                                )))
+                                                .await;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                         continue;
                     }
@@ -1342,7 +1966,7 @@ fn spawn_stdout_reader(
                                 let _ = tx.send(Ok(incoming.result.unwrap_or(Value::Null)));
                             }
                         }
-                        Some(PendingCall::Stream { tx }) => {
+                        Some(PendingCall::Stream { tx, .. }) => {
                             let frame = if let Some(err) = incoming.error {
                                 StreamEventFrame::FinalResponse(Err(PluginError::RpcError {
                                     code: err.code,
@@ -1410,7 +2034,7 @@ fn spawn_stdout_reader(
                                 PendingCall::Unary(tx) => {
                                     let _ = tx.send(Err(PluginError::ProtocolError(msg.clone())));
                                 }
-                                PendingCall::Stream { tx } => {
+                                PendingCall::Stream { tx, .. } => {
                                     drop(tx);
                                 }
                             }

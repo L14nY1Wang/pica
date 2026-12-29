@@ -86,6 +86,10 @@ impl AppPaths {
         self.root.join("icons")
     }
 
+    pub fn affinity_file(&self) -> PathBuf {
+        self.root.join("affinity.json")
+    }
+
     /// Creates the root and all standard subdirectories with `0700` permissions on Unix.
     pub fn ensure_dirs(&self) -> Result<()> {
         for dir in [
@@ -249,6 +253,7 @@ mod tests {
         assert_eq!(paths.backups_dir(), root.join("backups"));
         assert_eq!(paths.plugins_dir(), root.join("plugins"));
         assert_eq!(paths.icons_dir(), root.join("icons"));
+        assert_eq!(paths.affinity_file(), root.join("affinity.json"));
 
         paths.ensure_dirs().expect("ensure_dirs");
         assert!(paths.root().is_dir());

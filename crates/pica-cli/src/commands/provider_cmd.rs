@@ -697,23 +697,31 @@ pub async fn cmd_provider_fetch_models(env: &CliEnv, id: &str) -> Result<()> {
         );
     }
 
-    let mut selected_key_ref: Option<String> = None;
-    let mut api_key: Option<Zeroizing<String>> = None;
-    if let Some(entry) = provider
+    let enabled_keys: Vec<ProviderKeyEntry> = provider
         .effective_keys()
         .into_iter()
-        .find(|k| k.enabled && !k.key_ref.is_empty())
-    {
-        selected_key_ref = Some(entry.key_ref.clone());
+        .filter(|k| k.enabled && !k.key_ref.is_empty())
+        .collect();
+    let mut candidates: Vec<(Option<String>, Option<Zeroizing<String>>)> = Vec::new();
+    if !enabled_keys.is_empty() {
         let secrets = open_secret_store(&env.paths)
             .context("failed to open local secret store to read provider API key")?;
-        match secrets
-            .get(&entry.key_ref)
-            .with_context(|| format!("failed to read secret ref '{}'", entry.key_ref))?
-        {
-            Some(val) if !val.is_empty() => api_key = Some(val),
-            _ => {}
+        for entry in &enabled_keys {
+            match secrets
+                .get(&entry.key_ref)
+                .with_context(|| format!("failed to read secret ref '{}'", entry.key_ref))?
+            {
+                Some(val) if !val.is_empty() => {
+                    candidates.push((Some(entry.key_ref.clone()), Some(val)));
+                }
+                _ => {}
+            }
         }
+        if candidates.is_empty() {
+            candidates.push((Some(enabled_keys[0].key_ref.clone()), None));
+        }
+    } else {
+        candidates.push((None, None));
     }
 
     let global_default_proxy = cfg.gateway.default_proxy.clone();
@@ -722,15 +730,44 @@ pub async fn cmd_provider_fetch_models(env: &CliEnv, id: &str) -> Result<()> {
         .build()
         .context("failed to build HTTP client")?;
 
-    let fetched = pica_gateway::fetch_upstream_models_with_global_proxy(
-        &client,
-        &provider,
-        api_key.as_deref().map(String::as_str),
-        selected_key_ref.as_deref(),
-        global_default_proxy.as_deref(),
-    )
-    .await
-    .map_err(|err| anyhow!("model discovery failed for provider '{id}': {err}"))?;
+    let mut fetched_opt = None;
+    let mut errors: Vec<String> = Vec::new();
+    for (selected_key_ref, api_key) in &candidates {
+        match pica_gateway::fetch_upstream_models_with_global_proxy(
+            &client,
+            &provider,
+            api_key.as_deref().map(String::as_str),
+            selected_key_ref.as_deref(),
+            global_default_proxy.as_deref(),
+        )
+        .await
+        {
+            Ok(models) => {
+                fetched_opt = Some(models);
+                break;
+            }
+            Err(err) => {
+                let label = selected_key_ref.as_deref().unwrap_or("keyless");
+                errors.push(format!("{label}: {err}"));
+            }
+        }
+    }
+    let fetched = match fetched_opt {
+        Some(models) => models,
+        None => {
+            if errors.len() > 1 {
+                bail!(
+                    "model discovery failed for provider '{id}' across {} keys: {}",
+                    errors.len(),
+                    errors.join("; ")
+                );
+            }
+            bail!(
+                "model discovery failed for provider '{id}': {}",
+                errors.into_iter().next().unwrap_or_else(|| "unknown error".to_string())
+            );
+        }
+    };
     let fetched_count = fetched.len();
     let id_for_update = id.to_string();
     let (added, updated_count, total) = env.update_config(move |cfg| {
@@ -797,108 +834,141 @@ pub async fn cmd_provider_test(env: &CliEnv, id: &str, key_ref: Option<&str>) ->
             let secrets = open_secret_store(&env.paths)
                 .context("failed to open local secret store")?;
             let effective = provider.effective_keys();
-            let entry: Option<ProviderKeyEntry> = match key_ref {
+            let global_default_proxy = cfg.gateway.default_proxy.clone();
+
+            let candidates: Vec<(Option<ProviderKeyEntry>, Option<Zeroizing<String>>)> = match key_ref {
                 Some(target) => {
                     let target = target.trim();
                     if target.is_empty() {
                         bail!("--key-ref must not be empty");
                     }
-                    Some(
-                        effective
-                            .into_iter()
-                            .find(|k| k.key_ref == target)
-                            .ok_or_else(|| {
-                                anyhow!("key_ref '{target}' not found for provider '{id}'")
-                            })?,
-                    )
+                    let entry = effective
+                        .into_iter()
+                        .find(|k| k.key_ref == target)
+                        .ok_or_else(|| {
+                            anyhow!("key_ref '{target}' not found for provider '{id}'")
+                        })?;
+                    let api_key = match secrets.get(&entry.key_ref) {
+                        Ok(Some(val)) if !val.is_empty() => Some(val),
+                        Ok(_) => None,
+                        Err(err) => {
+                            let resolved_proxy = resolve_proxy(
+                                &entry.proxy_mode,
+                                &provider.proxy_mode,
+                                provider.proxy.as_deref(),
+                                global_default_proxy.as_deref(),
+                            );
+                            bail!(
+                                "provider '{}' test failed: secret store error: {} (status=0, latency=0ms, proxy={}, key_ref={})",
+                                provider.id,
+                                err,
+                                resolved_proxy.as_str(),
+                                entry.key_ref
+                            );
+                        }
+                    };
+                    vec![(Some(entry), api_key)]
                 }
-                None => effective.into_iter().find(|k| k.enabled),
-            };
-            let tested_key_ref = entry.as_ref().map(|k| k.key_ref.clone());
-            let key_ref_note = tested_key_ref
-                .as_deref()
-                .map(|r| format!(", key_ref={r}"))
-                .unwrap_or_default();
-            let global_default_proxy = cfg.gateway.default_proxy.clone();
-            let key_mode = entry
-                .as_ref()
-                .map(|k| k.proxy_mode.clone())
-                .unwrap_or_default();
-            let resolved_proxy = resolve_proxy(
-                &key_mode,
-                &provider.proxy_mode,
-                provider.proxy.as_deref(),
-                global_default_proxy.as_deref(),
-            );
-            let resolved_proxy_label = resolved_proxy.as_str().to_string();
-            let proxy_hint = resolved_proxy.custom_url().map(str::to_string);
-
-            let api_key: Option<Zeroizing<String>> = match tested_key_ref.as_deref() {
-                Some(kr) => match secrets.get(kr) {
-                    Ok(Some(val)) if !val.is_empty() => Some(val),
-                    Ok(_) => None,
-                    Err(err) => {
-                        bail!(
-                            "provider '{}' test failed: secret store error: {} (status=0, latency=0ms, proxy={}{})",
-                            provider.id,
-                            err,
-                            resolved_proxy_label,
-                            key_ref_note
-                        );
+                None => {
+                    let enabled: Vec<ProviderKeyEntry> = effective
+                        .into_iter()
+                        .filter(|k| k.enabled)
+                        .collect();
+                    let mut with_secrets = Vec::new();
+                    for entry in &enabled {
+                        if entry.key_ref.is_empty() {
+                            continue;
+                        }
+                        if let Ok(Some(val)) = secrets.get(&entry.key_ref) {
+                            if !val.is_empty() {
+                                with_secrets.push((Some(entry.clone()), Some(val)));
+                            }
+                        }
                     }
-                },
-                None => None,
+                    if with_secrets.is_empty() {
+                        vec![(enabled.into_iter().next(), None)]
+                    } else {
+                        with_secrets
+                    }
+                }
             };
 
-            let timeout_secs = provider.timeout_secs.unwrap_or(10).max(1);
-            let http = match pica_gateway::build_no_redirect_http_client(&resolved_proxy, timeout_secs) {
-                Ok(client) => client,
-                Err(err) => {
-                    let msg = pica_gateway::sanitize_proxy_text(
-                        &err.to_string(),
-                        proxy_hint.as_deref(),
-                    );
-                    bail!(
-                        "provider '{}' test failed: {} (status=0, latency=0ms, proxy={}{})",
-                        provider.id,
-                        msg,
+            let mut failures: Vec<String> = Vec::new();
+            for (entry, api_key) in &candidates {
+                let tested_key_ref = entry.as_ref().map(|k| k.key_ref.clone());
+                let key_ref_note = tested_key_ref
+                    .as_deref()
+                    .map(|r| format!(", key_ref={r}"))
+                    .unwrap_or_default();
+                let key_mode = entry
+                    .as_ref()
+                    .map(|k| k.proxy_mode.clone())
+                    .unwrap_or_default();
+                let resolved_proxy = resolve_proxy(
+                    &key_mode,
+                    &provider.proxy_mode,
+                    provider.proxy.as_deref(),
+                    global_default_proxy.as_deref(),
+                );
+                let resolved_proxy_label = resolved_proxy.as_str().to_string();
+                let proxy_hint = resolved_proxy.custom_url().map(str::to_string);
+
+                let timeout_secs = provider.timeout_secs.unwrap_or(10).max(1);
+                let http = match pica_gateway::build_no_redirect_http_client(&resolved_proxy, timeout_secs) {
+                    Ok(client) => client,
+                    Err(err) => {
+                        let msg = pica_gateway::sanitize_proxy_text(
+                            &err.to_string(),
+                            proxy_hint.as_deref(),
+                        );
+                        failures.push(format!(
+                            "{} (status=0, latency=0ms, proxy={}{})",
+                            msg, resolved_proxy_label, key_ref_note
+                        ));
+                        continue;
+                    }
+                };
+
+                let result = pica_gateway::probe_http_provider(
+                    &http,
+                    &provider,
+                    api_key.as_deref().map(String::as_str),
+                    None,
+                    None,
+                    proxy_hint.as_deref(),
+                )
+                .await;
+                let status_code = result.status.unwrap_or(0);
+                if result.ok {
+                    println!(
+                        "OK: {} (status={}, latency={}ms, proxy={}{})",
+                        result.message,
+                        status_code,
+                        result.latency_ms,
                         resolved_proxy_label,
                         key_ref_note
                     );
+                    return Ok(());
                 }
-            };
+                failures.push(format!(
+                    "{} (status={}, latency={}ms, proxy={}{})",
+                    result.message, status_code, result.latency_ms, resolved_proxy_label, key_ref_note
+                ));
+            }
 
-            let result = pica_gateway::probe_http_provider(
-                &http,
-                &provider,
-                api_key.as_deref().map(String::as_str),
-                None,
-                None,
-                proxy_hint.as_deref(),
-            )
-            .await;
-            let status_code = result.status.unwrap_or(0);
-            if result.ok {
-                println!(
-                    "OK: {} (status={}, latency={}ms, proxy={}{})",
-                    result.message,
-                    status_code,
-                    result.latency_ms,
-                    resolved_proxy_label,
-                    key_ref_note
-                );
-                Ok(())
-            } else {
+            if failures.len() > 1 {
                 bail!(
-                    "provider '{}' test failed: {} (status={}, latency={}ms, proxy={}{})",
+                    "provider '{}' test failed across {} keys: {}",
                     provider.id,
-                    result.message,
-                    status_code,
-                    result.latency_ms,
-                    resolved_proxy_label,
-                    key_ref_note
+                    failures.len(),
+                    failures.join("; ")
                 );
             }
+            bail!(
+                "provider '{}' test failed: {}",
+                provider.id,
+                failures.into_iter().next().unwrap_or_else(|| "unknown error".to_string())
+            );
         }
     }
 }

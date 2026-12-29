@@ -1,4 +1,5 @@
 pub mod agent_cmd;
+pub mod config_cmd;
 pub mod daemon_cmd;
 pub mod doctor_cmd;
 pub mod group_cmd;

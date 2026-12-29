@@ -2959,3 +2959,237 @@ async fn provider_test_forwards_extra_query_params_via_shared_probe() {
         "expected extra_query_params in request line, got: {first_line}"
     );
 }
+
+#[tokio::test]
+async fn provider_fetch_models_and_test_multi_key_failover() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop);
+
+    let handle = std::thread::spawn(move || {
+        while !stop_clone.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    let resp = if req.contains("authorization: bearer sk-good-cli-2") {
+                        let body = r#"{"object":"list","data":[{"id":"gpt-4o"},{"id":"gpt-4o-mini"}]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        let body = r#"{"error":{"message":"invalid api key"}}"#;
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let sandbox = sandbox_with_closed_port();
+    let base = format!("http://127.0.0.1:{}/v1", addr.port());
+
+    sandbox.run_ok(&[
+        "provider",
+        "add",
+        "multi-cli",
+        "--base-url",
+        &base,
+        "--protocol",
+        "openai_chat",
+        "--key",
+        "sk-bad-cli-1",
+    ]);
+    sandbox.run_ok(&[
+        "provider",
+        "key",
+        "add",
+        "multi-cli",
+        "--key-ref",
+        "provider:multi-cli:k2",
+        "--api-key",
+        "sk-good-cli-2",
+    ]);
+
+    let fetch_out = sandbox.run_ok(&["provider", "fetch-models", "multi-cli"]);
+    assert!(fetch_out.contains("Fetched 2 model(s)"), "{fetch_out}");
+
+    let test_out = sandbox.run_ok(&["provider", "test", "multi-cli"]);
+    assert!(test_out.contains("OK:"), "{test_out}");
+    assert!(test_out.contains("key_ref=provider:multi-cli:k2"), "{test_out}");
+
+    let explicit_fail = sandbox.run(&[
+        "provider",
+        "test",
+        "multi-cli",
+        "--key-ref",
+        "provider:multi-cli:default",
+    ]);
+    assert!(
+        !explicit_fail.status.success(),
+        "explicit --key-ref to bad key must still fail"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(addr);
+    let _ = handle.join();
+}
+
+#[tokio::test]
+async fn config_export_and_import_cli_redacted_and_validated() {
+    let sandbox = sandbox_with_closed_port();
+    let raw_secret = "sk-cli-config-secret-1234567890abcdef";
+    sandbox.run_ok(&[
+        "provider",
+        "add",
+        "openai",
+        "--base-url",
+        "https://api.openai.com/v1",
+        "--key",
+        raw_secret,
+    ]);
+
+    let export_path = sandbox._tmp.path().join("backup.json");
+    let export_out = sandbox.run_ok(&[
+        "config",
+        "export",
+        "-o",
+        export_path.to_str().expect("utf8"),
+    ]);
+    assert!(export_out.contains("Exported redacted configuration"), "{export_out}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&export_path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let exported_raw = std::fs::read_to_string(&export_path).expect("read export");
+    assert!(!exported_raw.contains(raw_secret));
+    let mut exported_json: Value = serde_json::from_str(&exported_raw).expect("parse export");
+    assert_eq!(exported_json["version"], 1);
+
+    // Tampered import containing non-integer or unsupported version must be rejected.
+    for bad_ver in [
+        serde_json::json!("2"),
+        serde_json::json!("1"),
+        serde_json::json!(true),
+        serde_json::json!(1.5),
+        serde_json::Value::Null,
+    ] {
+        let bad_ver_path = sandbox._tmp.path().join("bad-ver-backup.json");
+        let mut bad_ver_json = exported_json.clone();
+        bad_ver_json["version"] = bad_ver.clone();
+        std::fs::write(
+            &bad_ver_path,
+            serde_json::to_string_pretty(&bad_ver_json).unwrap(),
+        )
+        .expect("write bad ver");
+        let bad_ver_import = sandbox.run(&["config", "import", bad_ver_path.to_str().expect("utf8")]);
+        assert!(
+            !bad_ver_import.status.success(),
+            "non-integer/unsupported version {bad_ver} import must fail"
+        );
+    }
+
+    // Tampered import containing raw secret must be rejected.
+    let bad_path = sandbox._tmp.path().join("bad-backup.json");
+    let mut bad_json = exported_json.clone();
+    bad_json["config"]["providers"][0]["key_refs"] =
+        serde_json::json!(["sk-ant-api03-raw-injected-secret-123456"]);
+    std::fs::write(&bad_path, serde_json::to_string_pretty(&bad_json).unwrap()).expect("write bad");
+    let bad_import = sandbox.run(&["config", "import", bad_path.to_str().expect("utf8")]);
+    assert!(!bad_import.status.success(), "raw secret import must fail");
+
+    // Valid modified import updates config cleanly.
+    exported_json["config"]["providers"][0]["name"] = serde_json::json!("Restored OpenAI");
+    let good_path = sandbox._tmp.path().join("good-backup.json");
+    std::fs::write(&good_path, serde_json::to_string_pretty(&exported_json).unwrap())
+        .expect("write good");
+    let import_out = sandbox.run_ok(&["config", "import", good_path.to_str().expect("utf8")]);
+    assert!(import_out.contains("Imported configuration"), "{import_out}");
+    assert_eq!(
+        sandbox
+            .read_config()
+            .find_provider("openai")
+            .expect("openai")
+            .name,
+        "Restored OpenAI"
+    );
+}
+
+#[tokio::test]
+async fn plugin_login_forwards_optional_auth_params() {
+    let sandbox = sandbox_with_closed_port();
+    let captured_path = sandbox._tmp.path().join("login-rpc.ndjson");
+    let script_path = sandbox._tmp.path().join("login-params-plugin.sh");
+    let script = format!(
+        r#"#!/bin/sh
+IFS= read -r line
+printf '%s\n' "$line" >> '{}'
+id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '{{"jsonrpc":"2.0","id":%s,"result":{{"authenticated":true,"account_label":"ok-user","details":"logged in"}}}}\n' "$id"
+"#,
+        captured_path.display()
+    );
+    write_executable(&script_path, &script);
+
+    sandbox.run_ok(&[
+        "plugin",
+        "add",
+        "login-plug",
+        script_path.to_str().expect("utf8"),
+        "--enable",
+    ]);
+
+    sandbox.run_ok(&[
+        "plugin",
+        "login",
+        "login-plug",
+        "--api-key",
+        "oc-key-123",
+        "--code",
+        "oauth-code-456",
+        "--method-index",
+        "1",
+        "--site",
+        "us-west",
+    ]);
+
+    sandbox.run_ok(&["plugin", "login", "login-plug"]);
+
+    let captured = std::fs::read_to_string(&captured_path).expect("captured");
+    let mut lines = captured.lines();
+    let rpc1: Value = serde_json::from_str(lines.next().expect("line 1")).expect("rpc1");
+    assert_eq!(rpc1["method"], "auth.login");
+    assert_eq!(rpc1["params"]["api_key"], "oc-key-123");
+    assert_eq!(rpc1["params"]["code"], "oauth-code-456");
+    assert_eq!(rpc1["params"]["method_index"], 1);
+    assert_eq!(rpc1["params"]["site"], "us-west");
+
+    let rpc2: Value = serde_json::from_str(lines.next().expect("line 2")).expect("rpc2");
+    assert_eq!(rpc2["method"], "auth.login");
+    assert!(rpc2.get("params").is_none() || rpc2["params"].is_null());
+}
