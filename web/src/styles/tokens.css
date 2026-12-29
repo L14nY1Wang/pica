@@ -1,0 +1,179 @@
+@layer tokens {
+  /* ==========================================================================
+     pica — Design Tokens (Single Source of Truth)
+     Dark: Minimals Obsidian Slate  |  Light: Pure White & Cool Slate
+     ========================================================================== */
+
+  :root,
+  [data-theme='dark'] {
+    /* Typography */
+    --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text',
+      'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Helvetica Neue',
+      sans-serif;
+    --font-mono: 'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular,
+      Menlo, Monaco, monospace;
+
+    --text-2xs: 10.5px;
+    --text-xs: 11.5px;
+    --text-sm: 12.5px;
+    --text-base: 13.5px;
+    --text-md: 15px;
+    --text-lg: 18px;
+    --text-xl: 22px;
+
+    /* Spacing scale */
+    --space-1: 4px;
+    --space-2: 8px;
+    --space-3: 12px;
+    --space-4: 16px;
+    --space-5: 20px;
+    --space-6: 24px;
+    --space-8: 32px;
+
+    /* Z-index layers */
+    --z-sidebar: 40;
+    --z-popover-backdrop: 80;
+    --z-popover: 85;
+    --z-modal: 100;
+    --z-toast: 200;
+
+    /* Radii */
+    --radius-xs: 6px;
+    --radius-sm: 8px;
+    --radius: 12px;
+    --radius-lg: 16px;
+
+    /* Minimals Obsidian Slate (Dark) */
+    --bg: #141a21;
+    --sidebar-bg: #141a21;
+    --surface: #1c252e;
+    --surface-subtle: #232e39;
+    --surface-hover: rgba(145, 158, 171, 0.10);
+
+    --border: rgba(145, 158, 171, 0.16);
+    --border-strong: rgba(145, 158, 171, 0.30);
+
+    --text: #ffffff;
+    --text-muted: #919eab;
+    --text-subtle: #8494a4;
+
+    /* Solid monochrome ink: primary CTAs, active segments, quota fills, chart bars */
+    --ink-solid: #ffffff;
+    --ink-solid-text: #1c252e;
+    --ink-solid-hover: #e5e8eb;
+
+    /* Monochrome accent mapping */
+    --accent: #ffffff;
+    --accent-hover: #e5e8eb;
+    --accent-soft: rgba(145, 158, 171, 0.14);
+    --accent-border: rgba(145, 158, 171, 0.30);
+
+    /* Surgical signal palette */
+    --ok: #34d399;
+    --ok-soft: rgba(52, 211, 153, 0.14);
+    --ok-border: rgba(52, 211, 153, 0.30);
+    --warn: #f59e0b;
+    --warn-soft: rgba(245, 158, 11, 0.14);
+    --warn-border: rgba(245, 158, 11, 0.32);
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.12);
+    --danger-border: rgba(248, 113, 113, 0.32);
+
+    /* Monochrome secondary chart tone */
+    --bar-secondary: #454f5b;
+
+    /* Restrained feathery elevation */
+    --shadow-card: 0 0 2px 0 rgba(0, 0, 0, 0.24), 0 12px 24px -4px rgba(0, 0, 0, 0.16);
+    --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.64);
+    --shadow-toast: 0 12px 32px rgba(0, 0, 0, 0.48);
+    --btn-primary-hover-shadow: 0 6px 14px rgba(0, 0, 0, 0.28);
+
+    --modal-bg: #1c252e;
+    --modal-backdrop: rgba(12, 16, 22, 0.70);
+    --popover-bg: #1c252e;
+
+    --input-bg: #1c252e;
+    --input-border: rgba(145, 158, 171, 0.20);
+    --btn-bg: #1c252e;
+    --btn-hover: rgba(145, 158, 171, 0.12);
+    --btn-border: rgba(145, 158, 171, 0.22);
+
+    --switch-off: #33414e;
+    --switch-knob: #ffffff;
+    --row-hover: rgba(145, 158, 171, 0.08);
+    --panel-subtle: #182028;
+    --nav-active-bg: rgba(145, 158, 171, 0.16);
+
+    --brand-color-tile-bg: #ffffff;
+    --brand-color-tile-border: rgba(145, 158, 171, 0.20);
+    --brand-mono-tile-bg: #232e39;
+    --brand-mono-tile-border: rgba(145, 158, 171, 0.20);
+    --brand-web-tile-bg: #ffffff;
+    --brand-web-tile-border: rgba(145, 158, 171, 0.20);
+  }
+
+  [data-theme='light'] {
+    /* Pure Crisp White & Cool Slate (Light) */
+    --bg: #f9fafb;
+    --sidebar-bg: #ffffff;
+    --surface: #ffffff;
+    --surface-subtle: #f4f6f8;
+    --surface-hover: rgba(145, 158, 171, 0.08);
+
+    --border: rgba(145, 158, 171, 0.20);
+    --border-strong: rgba(145, 158, 171, 0.34);
+
+    --text: #1c252e;
+    --text-muted: #637381;
+    --text-subtle: #596775;
+
+    --ink-solid: #1c252e;
+    --ink-solid-text: #ffffff;
+    --ink-solid-hover: #2d3843;
+
+    --accent: #1c252e;
+    --accent-hover: #2d3843;
+    --accent-soft: rgba(145, 158, 171, 0.12);
+    --accent-border: rgba(145, 158, 171, 0.32);
+
+    --ok: #15803d;
+    --ok-soft: rgba(21, 128, 61, 0.10);
+    --ok-border: rgba(21, 128, 61, 0.26);
+    --warn: #b45309;
+    --warn-soft: rgba(180, 83, 9, 0.10);
+    --warn-border: rgba(180, 83, 9, 0.26);
+    --danger: #dc2626;
+    --danger-soft: rgba(220, 38, 38, 0.10);
+    --danger-border: rgba(220, 38, 38, 0.26);
+
+    --bar-secondary: #c4cdd5;
+
+    --shadow-card: 0 0 2px 0 rgba(145, 158, 171, 0.16), 0 8px 20px -4px rgba(145, 158, 171, 0.08);
+    --shadow-modal: 0 0 2px 0 rgba(145, 158, 171, 0.20), 0 24px 48px -8px rgba(28, 37, 46, 0.16);
+    --shadow-toast: 0 0 2px 0 rgba(145, 158, 171, 0.20), 0 12px 28px -4px rgba(28, 37, 46, 0.12);
+    --btn-primary-hover-shadow: 0 6px 14px rgba(28, 37, 46, 0.16);
+
+    --modal-bg: #ffffff;
+    --modal-backdrop: rgba(28, 37, 46, 0.32);
+    --popover-bg: #ffffff;
+
+    --input-bg: #ffffff;
+    --input-border: rgba(145, 158, 171, 0.24);
+    --btn-bg: #ffffff;
+    --btn-hover: rgba(145, 158, 171, 0.08);
+    --btn-border: rgba(145, 158, 171, 0.24);
+
+    --switch-off: #dfe3e8;
+    --switch-knob: #ffffff;
+    --row-hover: rgba(145, 158, 171, 0.06);
+    --panel-subtle: #f4f6f8;
+    --nav-active-bg: rgba(145, 158, 171, 0.14);
+
+    --brand-color-tile-bg: #ffffff;
+    --brand-color-tile-border: rgba(145, 158, 171, 0.20);
+    --brand-mono-tile-bg: #f4f6f8;
+    --brand-mono-tile-border: rgba(145, 158, 171, 0.20);
+    --brand-web-tile-bg: #ffffff;
+    --brand-web-tile-border: rgba(145, 158, 171, 0.20);
+  }
+}

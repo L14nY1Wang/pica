@@ -1,0 +1,67 @@
+@layer base {
+  /* ==========================================================================
+     Base Reset, Typography & Shared Utilities
+     ========================================================================== */
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: var(--text-base);
+    line-height: 1.48;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  a { color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
+  button, input, select, textarea { font-family: inherit; font-size: inherit; color: inherit; }
+
+  :focus-visible {
+    outline: 2px solid var(--border-strong);
+    outline-offset: 2px;
+  }
+
+  .mono {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    letter-spacing: -0.01em;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular { font-variant-numeric: tabular-nums; }
+  .nowrap { white-space: nowrap; }
+  .truncate { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .req { color: var(--danger); }
+  .muted-text { color: var(--text-subtle); }
+  .tiny-text { font-size: 11px; color: var(--text-subtle); }
+  .dot-sep { color: var(--text-subtle); margin: 0 3px; }
+  .flip { transform: rotate(180deg); }
+
+  /* Brand Emblem Image (automatic dark-mode inversion) */
+  .pica-emblem-img {
+    display: block;
+    object-fit: contain;
+    flex-shrink: 0;
+    user-select: none;
+    pointer-events: none;
+    transition: filter 0.16s ease;
+  }
+
+  :root .pica-emblem-img,
+  [data-theme='dark'] .pica-emblem-img { filter: invert(0.95) brightness(1.05); }
+  [data-theme='light'] .pica-emblem-img { filter: none; }
+
+  /* Privacy blur transition */
+  .privacy-sensitive { transition: filter 0.16s ease; }
+}
+
+/* Privacy blur — unlayered so (0, 2, 1) beats unlayered CSS Module rules such as .gw-key-token */
+html[data-privacy-blur='on'] .privacy-sensitive { filter: blur(5px); user-select: none; }
+html[data-privacy-blur='on'] .privacy-sensitive:hover,
+html[data-privacy-blur='on'] .privacy-sensitive:focus-within { filter: blur(0); }

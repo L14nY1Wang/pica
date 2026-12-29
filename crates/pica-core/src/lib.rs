@@ -12,8 +12,8 @@ pub mod secrets;
 pub use pica_types::{error, paths, types};
 
 pub use auth::{
-    extract_bearer_token, hash_token, rotate_client_key, AuthPrincipal, ClientKeySpec,
-    LocalAuthManager,
+    extract_bearer_token, hash_token, rotate_client_key, AuthPrincipal, ClientKeyIndex,
+    ClientKeySpec, LocalAuthManager, TokenVerifyResult,
 };
 pub use catalog::{is_non_chat_model_id, lookup_catalog_model};
 pub use db::{

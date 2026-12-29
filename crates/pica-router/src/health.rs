@@ -72,15 +72,42 @@ fn backoff_secs_with_policy(consecutive_failures: u32, base_secs: u64, max_secs:
 
 fn prune_rpm_window(deque: &mut VecDeque<DateTime<Utc>>, now: DateTime<Utc>) {
     let cutoff = now - Duration::seconds(RPM_WINDOW_SECS as i64);
-    deque.retain(|ts| *ts > cutoff);
+    while deque.front().is_some_and(|&ts| ts <= cutoff) {
+        deque.pop_front();
+    }
     while deque.len() >= MAX_RPM_WINDOW_ENTRIES {
         deque.pop_front();
     }
 }
 
+fn push_rpm_timestamp(deque: &mut VecDeque<DateTime<Utc>>, now: DateTime<Utc>) {
+    prune_rpm_window(deque, now);
+    if deque.back().is_none_or(|&last| now >= last) {
+        deque.push_back(now);
+    } else {
+        // Rare clock regression or out-of-order test timestamp: preserve sorted invariant
+        // so `prune_rpm_window` stays amortized O(1) and `count_rpm_window` stays O(log N).
+        let (front, back) = deque.as_slices();
+        let p1 = front.partition_point(|&ts| ts <= now);
+        let pos = if p1 < front.len() {
+            p1
+        } else {
+            front.len() + back.partition_point(|&ts| ts <= now)
+        };
+        deque.insert(pos, now);
+    }
+}
+
 fn count_rpm_window(deque: &VecDeque<DateTime<Utc>>, now: DateTime<Utc>) -> usize {
     let cutoff = now - Duration::seconds(RPM_WINDOW_SECS as i64);
-    deque.iter().filter(|&&ts| ts > cutoff).count()
+    let (front, back) = deque.as_slices();
+    let expired_front = front.partition_point(|&ts| ts <= cutoff);
+    if expired_front < front.len() {
+        (front.len() - expired_front) + back.len()
+    } else {
+        let expired_back = back.partition_point(|&ts| ts <= cutoff);
+        back.len() - expired_back
+    }
 }
 
 fn ensure_rpm_map_capacity(
@@ -182,11 +209,7 @@ impl HealthTracker {
     ) {
         self.ensure_member_capacity(member_key, now);
         let state = self.members.entry(member_key.to_string()).or_default();
-        prune_rpm_window(&mut state.recent_requests, now);
-        state.recent_requests.push_back(now);
-        while state.recent_requests.len() > MAX_RPM_WINDOW_ENTRIES {
-            state.recent_requests.pop_front();
-        }
+        push_rpm_timestamp(&mut state.recent_requests, now);
 
         if let Some(pk) = provider_key.filter(|s| !s.is_empty()) {
             ensure_rpm_map_capacity(&mut self.provider_key_requests, pk, now);
@@ -194,11 +217,7 @@ impl HealthTracker {
                 .provider_key_requests
                 .entry(pk.to_string())
                 .or_default();
-            prune_rpm_window(deque, now);
-            deque.push_back(now);
-            while deque.len() > MAX_RPM_WINDOW_ENTRIES {
-                deque.pop_front();
-            }
+            push_rpm_timestamp(deque, now);
         }
     }
 
@@ -259,10 +278,7 @@ impl HealthTracker {
                     .unwrap_or(1);
                 return Err(retry_after);
             }
-            deque.push_back(now);
-            while deque.len() > MAX_RPM_WINDOW_ENTRIES {
-                deque.pop_front();
-            }
+            push_rpm_timestamp(deque, now);
             return Ok(());
         }
 
@@ -574,5 +590,114 @@ impl HealthTracker {
             .collect();
         out.sort_by(|a, b| a.member_key.cmp(&b.member_key));
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sliding_window_handles_out_of_order_timestamps_and_cap() {
+        let mut tracker = HealthTracker::new();
+        let base = Utc::now();
+        // Insert out-of-order timestamps within a 60s window.
+        tracker.record_request("m:1", Some("p:k"), base + Duration::seconds(20));
+        tracker.record_request("m:1", Some("p:k"), base + Duration::seconds(5));
+        tracker.record_request("m:1", Some("p:k"), base + Duration::seconds(15));
+        tracker.record_request("m:1", Some("p:k"), base + Duration::seconds(10));
+
+        assert_eq!(tracker.member_rpm("m:1", base + Duration::seconds(20)), 4);
+        assert_eq!(
+            tracker.member_rpm("m:1", base + Duration::seconds(65)),
+            3,
+            "t+5 must expire at t+65 while t+10/15/20 remain"
+        );
+        assert_eq!(
+            tracker.member_rpm("m:1", base + Duration::seconds(75)),
+            1,
+            "only t+20 must remain at t+75"
+        );
+        assert_eq!(
+            tracker.provider_key_rpm("p:k", base + Duration::seconds(75)),
+            1
+        );
+
+        // Force the VecDeque ring buffer to wrap across both slices by pushing a first wave,
+        // expiring all of them, and pushing a second wave that wraps past the buffer end.
+        for i in 0..10i64 {
+            tracker.record_request("m:wrap", None, base + Duration::seconds(i));
+        }
+        for i in 0..11i64 {
+            tracker.record_request("m:wrap", None, base + Duration::seconds(100 + i * 2));
+        }
+        {
+            let deque = &tracker.members.get("m:wrap").expect("m:wrap").recent_requests;
+            assert!(
+                !deque.as_slices().1.is_empty(),
+                "expected wrapped VecDeque with non-empty back slice"
+            );
+        }
+
+        // Insert out-of-order timestamps into BOTH the front and back ring-buffer slices.
+        tracker.record_request("m:wrap", None, base + Duration::seconds(103));
+        tracker.record_request("m:wrap", None, base + Duration::seconds(115));
+        {
+            let deque = &tracker.members.get("m:wrap").expect("m:wrap").recent_requests;
+            assert!(
+                !deque.as_slices().1.is_empty(),
+                "deque must remain wrapped after out-of-order inserts"
+            );
+            let ordered: Vec<DateTime<Utc>> = deque.iter().copied().collect();
+            assert!(
+                ordered.windows(2).all(|w| w[0] <= w[1]),
+                "out-of-order inserts across wrapped slices must preserve sorted order"
+            );
+            assert_eq!(ordered.len(), 13);
+        }
+
+        // Verify count_rpm_window across both slices (all active, cutoff in front, cutoff in back).
+        assert_eq!(tracker.member_rpm("m:wrap", base + Duration::seconds(120)), 13);
+        assert_eq!(
+            tracker.member_rpm("m:wrap", base + Duration::seconds(163)),
+            10,
+            "cutoff in front slice (t+103) must exclude t+100/102/103 and keep 10"
+        );
+        assert_eq!(
+            tracker.member_rpm("m:wrap", base + Duration::seconds(175)),
+            3,
+            "cutoff in back slice (t+115) must keep only t+116/118/120"
+        );
+
+        // Verify hitting MAX_RPM_WINDOW_ENTRIES cap evicts oldest entries cleanly.
+        let cap_base = base + Duration::seconds(1_000);
+        let overflow = 25usize;
+        for i in 0..(MAX_RPM_WINDOW_ENTRIES + overflow) {
+            tracker.record_request(
+                "m:cap",
+                None,
+                cap_base + Duration::milliseconds(i as i64),
+            );
+        }
+        {
+            let deque = &tracker.members.get("m:cap").expect("m:cap").recent_requests;
+            assert_eq!(deque.len(), MAX_RPM_WINDOW_ENTRIES);
+            assert_eq!(
+                deque.front(),
+                Some(&(cap_base + Duration::milliseconds(overflow as i64)))
+            );
+            assert_eq!(
+                deque.back(),
+                Some(&(cap_base + Duration::milliseconds((MAX_RPM_WINDOW_ENTRIES + overflow - 1) as i64)))
+            );
+        }
+        // Out-of-order insert at cap must also maintain exact cap and sorted order.
+        tracker.record_request("m:cap", None, cap_base + Duration::milliseconds(500));
+        {
+            let deque = &tracker.members.get("m:cap").expect("m:cap").recent_requests;
+            assert_eq!(deque.len(), MAX_RPM_WINDOW_ENTRIES);
+            let ordered: Vec<DateTime<Utc>> = deque.iter().copied().collect();
+            assert!(ordered.windows(2).all(|w| w[0] <= w[1]));
+        }
     }
 }

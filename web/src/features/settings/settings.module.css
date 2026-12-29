@@ -1,0 +1,106 @@
+/* ==========================================================================
+   Settings Modal & Doctor Feature Styles
+   ========================================================================== */
+
+.settings-tabs {
+  padding-bottom: 4px;
+}
+
+.settings-service-control {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.retention-seg {
+  flex-wrap: wrap;
+  width: fit-content;
+  max-width: 100%;
+}
+
+.retention-seg :global(.seg-btn) {
+  padding: 4px 9px;
+  font-size: 11.5px;
+}
+
+.gateway-ops-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.gw-settings-jump {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 11px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.gw-settings-jump:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-subtle);
+}
+
+.gw-ops-card .gateway-ops-row {
+  justify-content: flex-start;
+}
+
+.doctor-list {
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+  padding: 0;
+}
+
+:global(.modal-body) .doctor-list {
+  box-shadow: none;
+}
+
+.doctor-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 11px 14px;
+}
+
+.doctor-card + .doctor-card {
+  border-top: 1px solid var(--border);
+}
+
+.doctor-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.doctor-title {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text);
+}
+
+.doctor-detail {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}

@@ -3,7 +3,7 @@ use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::SystemTime;
 
 use aes_gcm::aead::{Aead, KeyInit};
@@ -42,6 +42,13 @@ pub trait SecretStore: Send + Sync {
     fn delete(&self, key: &str) -> Result<()>;
     fn list_keys(&self) -> Result<Vec<String>>;
     fn backend_name(&self) -> &'static str;
+
+    /// Fast-path lookup served directly from an up-to-date in-memory cache without
+    /// slow decryption or OS keychain IPC. Returns `None` when callers should fall back
+    /// to [`Self::get`] on a blocking thread pool.
+    fn get_fast(&self, _key: &str) -> Option<Result<Option<Zeroizing<String>>>> {
+        None
+    }
 }
 
 fn validate_secret_key(key: &str) -> Result<()> {
@@ -129,7 +136,7 @@ pub struct EncryptedFileVault {
     kdf: VaultKdf,
     salt: Option<[u8; SALT_LEN]>,
     master_key: Zeroizing<[u8; KEY_LEN]>,
-    cache: Mutex<VaultCache>,
+    cache: RwLock<VaultCache>,
 }
 
 impl fmt::Debug for EncryptedFileVault {
@@ -183,13 +190,13 @@ impl EncryptedFileVault {
             kdf: VaultKdf::RawKeyfile,
             salt: None,
             master_key,
-            cache: Mutex::new(VaultCache::empty()),
+            cache: RwLock::new(VaultCache::empty()),
         };
 
         // Fail-closed: verify existing vault decrypts cleanly on open and prime cache.
         if vault.vault_path.exists() {
             let (stamp, entries) = vault.read_map_under_file_lock()?;
-            let mut cache = vault.lock_cache()?;
+            let mut cache = vault.write_cache()?;
             cache.stamp = stamp;
             cache.entries = entries;
             #[cfg(test)]
@@ -242,13 +249,13 @@ impl EncryptedFileVault {
             kdf: VaultKdf::Argon2id,
             salt: Some(salt),
             master_key,
-            cache: Mutex::new(VaultCache::empty()),
+            cache: RwLock::new(VaultCache::empty()),
         };
 
         if existed {
             // Fail-closed: verify passphrase actually decrypts existing vault and prime cache.
             let (stamp, entries) = vault.read_map_under_file_lock()?;
-            let mut cache = vault.lock_cache()?;
+            let mut cache = vault.write_cache()?;
             cache.stamp = stamp;
             cache.entries = entries;
             #[cfg(test)]
@@ -260,7 +267,7 @@ impl EncryptedFileVault {
             // initializers converge on the same KDF salt instead of generating conflicting salts.
             let empty = BTreeMap::new();
             let stamp = vault.write_map_under_file_lock(&empty)?;
-            let mut cache = vault.lock_cache()?;
+            let mut cache = vault.write_cache()?;
             cache.stamp = Some(stamp);
             cache.entries = empty;
         }
@@ -268,10 +275,21 @@ impl EncryptedFileVault {
         Ok(vault)
     }
 
-    fn lock_cache(&self) -> Result<MutexGuard<'_, VaultCache>> {
+    fn read_cache(&self) -> Result<RwLockReadGuard<'_, VaultCache>> {
         self.cache
-            .lock()
-            .map_err(|_| CoreError::SecretStore("vault mutex poisoned".to_string()))
+            .read()
+            .map_err(|_| CoreError::SecretStore("vault rwlock poisoned".to_string()))
+    }
+
+    fn write_cache(&self) -> Result<RwLockWriteGuard<'_, VaultCache>> {
+        self.cache
+            .write()
+            .map_err(|_| CoreError::SecretStore("vault rwlock poisoned".to_string()))
+    }
+
+    #[cfg(test)]
+    fn lock_cache(&self) -> Result<RwLockReadGuard<'_, VaultCache>> {
+        self.read_cache()
     }
 
     fn ensure_fresh_cache(&self, cache: &mut VaultCache) -> Result<()> {
@@ -394,16 +412,40 @@ impl EncryptedFileVault {
 }
 
 impl SecretStore for EncryptedFileVault {
+    fn get_fast(&self, key: &str) -> Option<Result<Option<Zeroizing<String>>>> {
+        if let Err(err) = validate_secret_key(key) {
+            return Some(Err(err));
+        }
+        let Ok(disk_stamp) = stat_file_stamp(&self.vault_path) else {
+            return None;
+        };
+        let Ok(cache) = self.cache.try_read() else {
+            return None;
+        };
+        if cache.stamp == disk_stamp {
+            Some(Ok(cache.entries.get(key).cloned()))
+        } else {
+            None
+        }
+    }
+
     fn get(&self, key: &str) -> Result<Option<Zeroizing<String>>> {
         validate_secret_key(key)?;
-        let mut cache = self.lock_cache()?;
+        let disk_stamp = stat_file_stamp(&self.vault_path)?;
+        {
+            let cache = self.read_cache()?;
+            if cache.stamp == disk_stamp {
+                return Ok(cache.entries.get(key).cloned());
+            }
+        }
+        let mut cache = self.write_cache()?;
         self.ensure_fresh_cache(&mut cache)?;
         Ok(cache.entries.get(key).cloned())
     }
 
     fn set(&self, key: &str, value: &str) -> Result<()> {
         validate_secret_key(key)?;
-        let mut cache = self.lock_cache()?;
+        let mut cache = self.write_cache()?;
         let _file_lock = lock_file_exclusive(&self.lock_path)?;
         self.refresh_cache_under_file_lock(&mut cache)?;
         let mut next = cache.entries.clone();
@@ -416,7 +458,7 @@ impl SecretStore for EncryptedFileVault {
 
     fn delete(&self, key: &str) -> Result<()> {
         validate_secret_key(key)?;
-        let mut cache = self.lock_cache()?;
+        let mut cache = self.write_cache()?;
         let _file_lock = lock_file_exclusive(&self.lock_path)?;
         self.refresh_cache_under_file_lock(&mut cache)?;
         if cache.entries.contains_key(key) {
@@ -430,7 +472,14 @@ impl SecretStore for EncryptedFileVault {
     }
 
     fn list_keys(&self) -> Result<Vec<String>> {
-        let mut cache = self.lock_cache()?;
+        let disk_stamp = stat_file_stamp(&self.vault_path)?;
+        {
+            let cache = self.read_cache()?;
+            if cache.stamp == disk_stamp {
+                return Ok(cache.entries.keys().cloned().collect());
+            }
+        }
+        let mut cache = self.write_cache()?;
         self.ensure_fresh_cache(&mut cache)?;
         Ok(cache.entries.keys().cloned().collect())
     }
@@ -618,6 +667,19 @@ impl KeychainSecretStore {
 }
 
 impl SecretStore for KeychainSecretStore {
+    fn get_fast(&self, key: &str) -> Option<Result<Option<Zeroizing<String>>>> {
+        if let Err(err) = validate_secret_key(key) {
+            return Some(Err(err));
+        }
+        let Ok(pre_stamp) = stat_file_stamp(&self.index_path) else {
+            return None;
+        };
+        let Ok(guard) = self.cache.try_read() else {
+            return None;
+        };
+        guard.get_if_fresh(key, pre_stamp).map(|v| Ok(Some(v)))
+    }
+
     fn get(&self, key: &str) -> Result<Option<Zeroizing<String>>> {
         validate_secret_key(key)?;
         let pre_stamp = stat_file_stamp(&self.index_path)?;
@@ -757,6 +819,10 @@ impl MemorySecretStore {
 }
 
 impl SecretStore for MemorySecretStore {
+    fn get_fast(&self, key: &str) -> Option<Result<Option<Zeroizing<String>>>> {
+        Some(self.get(key))
+    }
+
     fn get(&self, key: &str) -> Result<Option<Zeroizing<String>>> {
         validate_secret_key(key)?;
         let guard = self
@@ -1298,5 +1364,82 @@ mod tests {
             let mode = fs::metadata(f).expect("meta").permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "expected 0600 on {}", f.display());
         }
+    }
+
+    #[test]
+    fn secret_store_get_fast_hits_invalidates_and_never_blocks_on_write_lock() {
+        let tmp = TempDir::new().expect("tempdir");
+        let vault_path = tmp.path().join("vault.enc");
+        let key_path = tmp.path().join("vault.key");
+
+        let vault =
+            EncryptedFileVault::open_with_keyfile(vault_path.clone(), key_path.clone()).expect("open");
+        vault.set("provider:openai:primary", "sk-v1").expect("set v1");
+
+        // Cache hit after set().
+        let hit = vault
+            .get_fast("provider:openai:primary")
+            .expect("expected cache hit")
+            .expect("ok");
+        assert_eq!(hit.as_deref().map(String::as_str), Some("sk-v1"));
+
+        // Invalid key returns Some(Err(_)) without touching disk or cache.
+        assert!(matches!(vault.get_fast(""), Some(Err(_))));
+        assert!(matches!(vault.get_fast("bad\0key"), Some(Err(_))));
+
+        // External rewrite via a second vault instance changes FileStamp -> get_fast returns None.
+        let external =
+            EncryptedFileVault::open_with_keyfile(vault_path, key_path).expect("open external");
+        external
+            .set("provider:openai:primary", "sk-v2")
+            .expect("external overwrite");
+        assert!(
+            vault.get_fast("provider:openai:primary").is_none(),
+            "stale file stamp must cause get_fast to fall back to None"
+        );
+
+        // Subsequent get() refreshes the cache so get_fast hits with the updated value.
+        assert_eq!(
+            vault
+                .get("provider:openai:primary")
+                .expect("refresh get")
+                .as_deref()
+                .map(String::as_str),
+            Some("sk-v2")
+        );
+        let refreshed = vault
+            .get_fast("provider:openai:primary")
+            .expect("cache hit after refresh")
+            .expect("ok");
+        assert_eq!(refreshed.as_deref().map(String::as_str), Some("sk-v2"));
+
+        // While vault.cache.write() is held, get_fast must return None immediately without blocking.
+        {
+            let _write_guard = vault.cache.write().expect("acquire write lock");
+            std::thread::scope(|s| {
+                let res = s
+                    .spawn(|| vault.get_fast("provider:openai:primary"))
+                    .join()
+                    .expect("join reader");
+                assert!(
+                    res.is_none(),
+                    "get_fast must return None without blocking while write lock is held"
+                );
+            });
+        }
+
+        // MemorySecretStore::get_fast hit / miss / invalid key check.
+        let mem = MemorySecretStore::new();
+        mem.set("mem:key", "mem-val").expect("mem set");
+        assert_eq!(
+            mem.get_fast("mem:key")
+                .expect("mem hit")
+                .expect("ok")
+                .as_deref()
+                .map(String::as_str),
+            Some("mem-val")
+        );
+        assert_eq!(mem.get_fast("mem:missing").expect("mem miss").expect("ok"), None);
+        assert!(matches!(mem.get_fast(""), Some(Err(_))));
     }
 }
