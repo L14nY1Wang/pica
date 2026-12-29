@@ -1,0 +1,100 @@
+.swatchGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 10px;
+}
+
+.swatchCard {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.swatchChip {
+  height: 36px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+}
+
+.swatchMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.swatchToken {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.swatchCaption {
+  font-size: var(--text-xs);
+  color: var(--text-subtle);
+}
+
+.demoGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.demoRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.demoLabel {
+  width: 76px;
+  flex-shrink: 0;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.quotaStack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.quotaRow {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.quotaMeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.emptyGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: stretch;
+}
+
+.bannerSection :global(.status-banner-stack) {
+  margin-bottom: 0;
+}
+
+@media (max-width: 760px) {
+  .emptyGrid {
+    grid-template-columns: 1fr;
+  }
+}

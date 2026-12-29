@@ -27,7 +27,7 @@ import {
   proxyResolvedLabel,
   quotaRemainingTone,
   sourceTotalTokens,
-} from './utils.ts';
+} from './utils/index.ts';
 
 test('parseMemberKey preserves colon-bearing model IDs with :provider: suffix', () => {
   const parsed = parseMemberKey('ollama:qwen2.5-coder:14b:provider:ollama:default');
