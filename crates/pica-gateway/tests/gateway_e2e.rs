@@ -7056,17 +7056,40 @@ async fn lan_security_guardrails_peer_ip_cors_and_fail_closed_auth() {
     assert_eq!(ov["gateway"]["allow_lan_admin"], true);
     assert!(ov["gateway"]["lan_addresses"].is_array());
 
-    // Foreign Origin & Origin: null still rejected (403)!
-    for bad in ["https://evil.example", "null", "http://192.168.1.99:3426"] {
+    // Same-origin RFC 6598 CGNAT/VPN (100.64.0.0/10, e.g. Tailscale) and IPv6 ULA also work!
+    for (host, origin) in [
+        ("100.64.0.2:3426", "http://100.64.0.2:3426"),
+        ("[fd00::1]:3426", "http://[fd00::1]:3426"),
+    ] {
         let res = client
             .get(format!("{base}/api/overview"))
             .header(header::AUTHORIZATION, &admin_auth)
-            .header(header::HOST, "192.168.1.10:3426")
+            .header(header::HOST, host)
+            .header(header::ORIGIN, origin)
+            .send()
+            .await
+            .expect("cgnat/ula same-origin ok");
+        assert_eq!(res.status(), 200, "same-origin {origin} must be allowed");
+    }
+
+    // Foreign Origin, Origin: null, and non-private public IPs (including 100.128.0.1 outside /10) still rejected (403)!
+    for (host, bad) in [
+        ("192.168.1.10:3426", "https://evil.example"),
+        ("192.168.1.10:3426", "null"),
+        ("192.168.1.10:3426", "http://192.168.1.99:3426"),
+        ("100.64.0.2:3426", "http://100.64.0.99:3426"),
+        ("100.128.0.1:3426", "http://100.128.0.1:3426"),
+        ("8.8.8.8:3426", "http://8.8.8.8:3426"),
+    ] {
+        let res = client
+            .get(format!("{base}/api/overview"))
+            .header(header::AUTHORIZATION, &admin_auth)
+            .header(header::HOST, host)
             .header(header::ORIGIN, bad)
             .send()
             .await
             .expect("bad origin");
-        assert_eq!(res.status(), 403, "origin {bad} must be rejected");
+        assert_eq!(res.status(), 403, "origin {bad} against {host} must be rejected");
     }
 
     // 6. PUT /api/gateway rejects setting require_local_auth=false on non-loopback host (400).
