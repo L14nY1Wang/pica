@@ -1,0 +1,12 @@
+target/
+plugins/
+web/node_modules
+web/dist
+.DS_Store
+*.db
+*.db-wal
+*.db-shm
+vault.enc
+vault.key
+local-key
+keychain-index.json

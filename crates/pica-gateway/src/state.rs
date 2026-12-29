@@ -1,0 +1,1387 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant, SystemTime};
+
+use chrono::{DateTime, Utc};
+use pica_agents::{CatalogEntry, GatewayEndpoint};
+use pica_core::{
+    open_secret_store, AppConfig, AppPaths, AuthPrincipal, ClientKeyConfig, ClientKeySpec,
+    CoreError, LocalAuthManager, LocalSessionSyncReport, ModelInfo, QuotaSignal, RedactConfig,
+    RedactMode, RedactionEventRecord, ResolvedProxy, Result, RoutingGroup, SecretStore, UsageDb,
+    UsageRecord,
+};
+use pica_plugin::PluginHost;
+use pica_proto::CatalogModel;
+use pica_redact::RedactionEngine;
+use pica_router::RouterEngine;
+use tracing::warn;
+use zeroize::Zeroizing;
+
+use crate::error::GatewayError;
+use crate::quota_cards::QuotaCardCache;
+use crate::transport::build_no_redirect_http_client;
+
+const HTTP_CLIENT_CACHE_CAP: usize = 64;
+const ICON_LOCK_MAP_SOFT_CAP: usize = 256;
+
+pub(crate) type FileSignature = (Option<SystemTime>, u64);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiskFileSignatures {
+    config: FileSignature,
+    local_key: FileSignature,
+}
+
+pub(crate) fn read_file_signature(path: &Path) -> FileSignature {
+    match std::fs::metadata(path) {
+        Ok(meta) => (meta.modified().ok(), meta.len()),
+        Err(_) => (None, 0),
+    }
+}
+
+/// RAII reservation guard preventing concurrent `add_api_key` requests from allocating the same
+/// logical `key_ref` before `config.json` is committed.
+pub(crate) struct KeyRefReservation {
+    key_ref: String,
+    set: Arc<Mutex<HashSet<String>>>,
+}
+
+impl KeyRefReservation {
+    pub(crate) fn key_ref(&self) -> &str {
+        &self.key_ref
+    }
+}
+
+impl Drop for KeyRefReservation {
+    fn drop(&mut self) {
+        let mut guard = self
+            .set
+            .lock()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner());
+        guard.remove(&self.key_ref);
+    }
+}
+
+/// Holds either a working privacy redaction engine or an immutable error state
+/// when configuration contained invalid enabled custom regexes.
+///
+/// Outbound requests fail closed (`503`) when redaction is active and the slot is in
+/// [`RedactorSlot::Failed`].
+#[derive(Debug, Clone)]
+pub enum RedactorSlot {
+    Ready {
+        engine: Arc<RedactionEngine>,
+        config: RedactConfig,
+    },
+    Failed {
+        config: RedactConfig,
+        error: String,
+    },
+}
+
+impl RedactorSlot {
+    pub fn config(&self) -> &RedactConfig {
+        match self {
+            Self::Ready { config, .. } | Self::Failed { config, .. } => config,
+        }
+    }
+
+    /// Returns `true` if redaction is configured to run on outbound prompts.
+    pub fn is_active(&self) -> bool {
+        let cfg = self.config();
+        cfg.enabled && cfg.mode != RedactMode::Off
+    }
+}
+
+/// Shared application state for the local `pica` HTTP gateway and management API.
+pub struct GatewayState {
+    pub paths: AppPaths,
+    pub home_dir: PathBuf,
+    pub local_home_dir: Option<PathBuf>,
+    local_sync_lock: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    config: RwLock<Arc<AppConfig>>,
+    config_write_lock: tokio::sync::Mutex<()>,
+    config_io_lock: Arc<Mutex<()>>,
+    in_flight_key_refs: Arc<Mutex<HashSet<String>>>,
+    icon_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub runtime_host: RwLock<String>,
+    pub runtime_port: RwLock<u16>,
+    restart_requested: AtomicBool,
+    restart_signaled: AtomicBool,
+    restart_notify: Arc<tokio::sync::Notify>,
+    pub secrets: Arc<dyn SecretStore>,
+    pub auth: RwLock<LocalAuthManager>,
+    pub db: Arc<UsageDb>,
+    pub router: Arc<RouterEngine>,
+    pub redactor: RwLock<RedactorSlot>,
+    pub plugins: Arc<PluginHost>,
+    pub quota_cards: QuotaCardCache,
+    http_clients: RwLock<HashMap<(String, u64), reqwest::Client>>,
+    file_sigs: Mutex<DiskFileSignatures>,
+    pub instance_id: String,
+    pub started_at: DateTime<Utc>,
+    pub version: String,
+    #[cfg(test)]
+    allow_local_icon_fetch_for_test: std::sync::atomic::AtomicBool,
+}
+
+impl std::fmt::Debug for GatewayState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatewayState")
+            .field("paths", &self.paths)
+            .field("home_dir", &self.home_dir)
+            .field("secrets_backend", &self.secrets.backend_name())
+            .field("version", &self.version)
+            .field("started_at", &self.started_at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GatewayState {
+    /// Builds production `GatewayState` from on-disk `AppPaths` and user `home_dir`.
+    pub fn from_paths(paths: AppPaths, home_dir: PathBuf) -> Result<Arc<Self>> {
+        paths.ensure_dirs()?;
+        let config = AppConfig::load(&paths)?;
+        let secrets = open_secret_store(&paths)?;
+        let auth = LocalAuthManager::load_or_create(&paths)?;
+        let db = Arc::new(UsageDb::open(&paths.usage_db())?);
+        Ok(Self::assemble(
+            paths,
+            home_dir,
+            pica_core::user_home_dir(),
+            config,
+            secrets,
+            auth,
+            db,
+        ))
+    }
+
+    /// Builds isolated `GatewayState` for deterministic tests with custom config,
+    /// secret store (e.g. `MemorySecretStore`), auth manager, and in-memory `UsageDb`.
+    pub fn new_custom(
+        paths: AppPaths,
+        home_dir: PathBuf,
+        config: AppConfig,
+        secrets: Arc<dyn SecretStore>,
+        auth: Arc<LocalAuthManager>,
+        db: Arc<UsageDb>,
+    ) -> Result<Arc<Self>> {
+        let owned_auth = match Arc::try_unwrap(auth) {
+            Ok(mgr) => mgr,
+            Err(shared) => LocalAuthManager::from_key(shared.local_key().to_string())?,
+        };
+        let local_home_dir = Some(home_dir.clone());
+        Ok(Self::assemble(
+            paths,
+            home_dir,
+            local_home_dir,
+            config,
+            secrets,
+            owned_auth,
+            db,
+        ))
+    }
+
+    /// Overrides `local_home_dir` (for isolated tests without modifying global `HOME`).
+    pub fn with_local_home_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.local_home_dir = dir;
+        self
+    }
+
+    fn assemble(
+        paths: AppPaths,
+        home_dir: PathBuf,
+        local_home_dir: Option<PathBuf>,
+        config: AppConfig,
+        secrets: Arc<dyn SecretStore>,
+        auth: LocalAuthManager,
+        db: Arc<UsageDb>,
+    ) -> Arc<Self> {
+        let router = Arc::new(RouterEngine::new());
+
+        // Load saved quota snapshots from SQLite into the in-memory router quota tracker.
+        match db.list_quotas() {
+            Ok(quotas) if !quotas.is_empty() => router.ingest_quotas(quotas),
+            Ok(_) => {}
+            Err(err) => warn!(error = %err, "failed to load saved quota snapshots from usage db"),
+        }
+
+        let redactor = build_redactor_slot(&config.redaction);
+
+        let runtime_host = RwLock::new(config.gateway.host.clone());
+        let runtime_port = RwLock::new(config.gateway.port);
+        let initial_sigs = DiskFileSignatures {
+            config: read_file_signature(&paths.config_file()),
+            local_key: read_file_signature(&paths.local_key_file()),
+        };
+
+        #[cfg(test)]
+        let allow_local_icon_fetch_for_test = std::sync::atomic::AtomicBool::new(false);
+
+        Arc::new(Self {
+            paths,
+            home_dir,
+            local_home_dir,
+            local_sync_lock: Arc::new(tokio::sync::Mutex::new(None)),
+            config: RwLock::new(Arc::new(config)),
+            config_write_lock: tokio::sync::Mutex::new(()),
+            config_io_lock: Arc::new(Mutex::new(())),
+            in_flight_key_refs: Arc::new(Mutex::new(HashSet::new())),
+            icon_locks: Mutex::new(HashMap::new()),
+            runtime_host,
+            runtime_port,
+            restart_requested: AtomicBool::new(false),
+            restart_signaled: AtomicBool::new(false),
+            restart_notify: Arc::new(tokio::sync::Notify::new()),
+            secrets,
+            auth: RwLock::new(auth),
+            db,
+            router,
+            redactor: RwLock::new(redactor),
+            plugins: Arc::new(PluginHost::default()),
+            quota_cards: QuotaCardCache::new(),
+            http_clients: RwLock::new(HashMap::new()),
+            file_sigs: Mutex::new(initial_sigs),
+            instance_id: uuid::Uuid::new_v4().to_string(),
+            started_at: Utc::now(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            #[cfg(test)]
+            allow_local_icon_fetch_for_test,
+        })
+    }
+
+    /// Returns whether local/loopback icon fetches are permitted.
+    ///
+    /// Always `false` in production builds; unit tests inside `pica-gateway` may toggle it
+    /// with [`Self::set_allow_local_icon_fetch_for_test`] for mock-server verification.
+    #[cfg(test)]
+    pub fn allow_local_icon_fetch_for_test(&self) -> bool {
+        self.allow_local_icon_fetch_for_test
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn set_allow_local_icon_fetch_for_test(&self, allow: bool) {
+        self.allow_local_icon_fetch_for_test
+            .store(allow, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    pub fn allow_local_icon_fetch_for_test(&self) -> bool {
+        false
+    }
+
+    /// Returns an O(1) cloned `Arc<AppConfig>` snapshot without deep-copying config data.
+    pub fn config_snapshot(&self) -> Arc<AppConfig> {
+        Arc::clone(
+            &self
+                .config
+                .read()
+                .unwrap_or_else(|e: PoisonError<_>| e.into_inner()),
+        )
+    }
+
+    /// Alias for [`Self::config_snapshot`] returning an O(1) `Arc<AppConfig>`.
+    pub fn config_read(&self) -> Arc<AppConfig> {
+        self.config_snapshot()
+    }
+
+    fn config_write(&self) -> RwLockWriteGuard<'_, Arc<AppConfig>> {
+        self.config
+            .write()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner())
+    }
+
+    pub fn redactor_read(&self) -> RwLockReadGuard<'_, RedactorSlot> {
+        self.redactor
+            .read()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner())
+    }
+
+    pub fn redactor_write(&self) -> RwLockWriteGuard<'_, RedactorSlot> {
+        self.redactor
+            .write()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner())
+    }
+
+    pub fn auth_read(&self) -> RwLockReadGuard<'_, LocalAuthManager> {
+        self.auth
+            .read()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner())
+    }
+
+    pub fn auth_write(&self) -> RwLockWriteGuard<'_, LocalAuthManager> {
+        self.auth
+            .write()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner())
+    }
+
+    /// Reserves a unique logical `key_ref` under `prefix` across `existing_refs`, `stored_keys`,
+    /// and any concurrently in-flight reservations, releasing the reservation on drop.
+    pub(crate) fn reserve_provider_key_ref(
+        &self,
+        prefix: &str,
+        existing_refs: &[String],
+        stored_keys: &HashSet<String>,
+    ) -> KeyRefReservation {
+        let mut in_flight = self
+            .in_flight_key_refs
+            .lock()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner());
+
+        let is_taken = |cand: &str, set: &HashSet<String>| {
+            existing_refs.iter().any(|r| r == cand)
+                || stored_keys.contains(cand)
+                || set.contains(cand)
+        };
+
+        let chosen = if existing_refs.is_empty() {
+            let default_ref = format!("{prefix}default");
+            if !is_taken(&default_ref, &in_flight) {
+                default_ref
+            } else {
+                next_free_k_ref(prefix, existing_refs, stored_keys, &in_flight)
+            }
+        } else {
+            next_free_k_ref(prefix, existing_refs, stored_keys, &in_flight)
+        };
+
+        in_flight.insert(chosen.clone());
+        KeyRefReservation {
+            key_ref: chosen,
+            set: Arc::clone(&self.in_flight_key_refs),
+        }
+    }
+
+    /// Returns a per-`provider_id` async singleflight mutex for icon cache misses.
+    pub(crate) fn icon_fetch_lock(&self, provider_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .icon_locks
+            .lock()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner());
+        if map.len() >= ICON_LOCK_MAP_SOFT_CAP && !map.contains_key(provider_id) {
+            map.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        Arc::clone(
+            map.entry(provider_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    /// Verifies a raw bearer token against the active local admin key and client keys.
+    pub fn verify_token(&self, token: &str, cfg: &AppConfig) -> Option<AuthPrincipal> {
+        self.auth_read().verify_token(token, cfg)
+    }
+
+    /// Returns a zeroizing copy of the active local admin bearer key.
+    /// Callers must NEVER log this value.
+    pub fn local_key_copy(&self) -> Zeroizing<String> {
+        Zeroizing::new(self.auth_read().local_key().to_string())
+    }
+
+    /// Ergonomic alias for [`Self::local_key_copy`].
+    pub fn local_key(&self) -> Zeroizing<String> {
+        self.local_key_copy()
+    }
+
+    /// Hot-swaps the active [`LocalAuthManager`] in memory and refreshes the tracked
+    /// `local-key` file signature.
+    pub fn replace_auth(&self, new_auth: LocalAuthManager) {
+        let sig = read_file_signature(&self.paths.local_key_file());
+        self.replace_auth_with_sig(new_auth, sig);
+    }
+
+    /// Hot-swaps the active [`LocalAuthManager`] using a pre-computed `local-key` file signature
+    /// (avoiding blocking `stat()` on async worker threads).
+    pub(crate) fn replace_auth_with_sig(&self, new_auth: LocalAuthManager, sig: FileSignature) {
+        *self.auth_write() = new_auth;
+        let mut sigs = self
+            .file_sigs
+            .lock()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner());
+        sigs.local_key = sig;
+    }
+
+    /// Issues a new scoped client key using the active [`LocalAuthManager`].
+    pub fn issue_scoped_client_key(
+        &self,
+        spec: ClientKeySpec,
+    ) -> (Zeroizing<String>, ClientKeyConfig) {
+        self.auth_read().issue_scoped_client_key(spec)
+    }
+
+    /// Clears the cached outbound HTTP client pool (e.g. when `default_proxy` changes).
+    pub fn invalidate_http_clients(&self) {
+        self.http_clients
+            .write()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner())
+            .clear();
+    }
+
+    /// Checks via cheap `stat()` metadata whether `config.json` or `local-key` changed on disk
+    /// since the last load/save/reload.
+    pub fn has_disk_changes(&self) -> bool {
+        let cfg_sig = read_file_signature(&self.paths.config_file());
+        let key_sig = read_file_signature(&self.paths.local_key_file());
+        self.sigs_differ(cfg_sig, key_sig)
+    }
+
+    /// Non-blocking version of [`Self::has_disk_changes`] offloaded to `spawn_blocking`.
+    pub async fn has_disk_changes_async(&self) -> bool {
+        let cfg_path = self.paths.config_file();
+        let key_path = self.paths.local_key_file();
+        let Ok((cfg_sig, key_sig)) = tokio::task::spawn_blocking(move || {
+            (read_file_signature(&cfg_path), read_file_signature(&key_path))
+        })
+        .await
+        else {
+            return false;
+        };
+        self.sigs_differ(cfg_sig, key_sig)
+    }
+
+    fn sigs_differ(&self, cfg_sig: FileSignature, key_sig: FileSignature) -> bool {
+        let sigs = self
+            .file_sigs
+            .lock()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner());
+        sigs.config != cfg_sig || sigs.local_key != key_sig
+    }
+
+    fn set_config_signature(&self, cfg_sig: FileSignature) {
+        let mut sigs = self
+            .file_sigs
+            .lock()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner());
+        sigs.config = cfg_sig;
+    }
+
+    /// Reloads `config.json` and `local-key` from disk when present and changed, updating
+    /// in-memory `AppConfig`, rebuilding [`RedactorSlot`], updating [`LocalAuthManager`],
+    /// pruning stale router state, invalidating cached HTTP clients when `default_proxy`
+    /// changed, and clearing plugin caches.
+    ///
+    /// Returns `Ok(true)` if any in-memory config or auth state changed, or `Ok(false)` if
+    /// on-disk files matched the current in-memory state.
+    pub fn reload_from_disk(&self) -> std::result::Result<bool, GatewayError> {
+        let (changed, cfg_changed) = self.reload_from_disk_blocking()?;
+        if cfg_changed {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let plugins = Arc::clone(&self.plugins);
+                handle.spawn(async move {
+                    plugins.clear_caches().await;
+                });
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Non-blocking variant of [`Self::reload_from_disk`] that offloads disk I/O and regex
+    /// recompilation to `spawn_blocking`, then clears plugin caches when configuration changed.
+    pub async fn reload_from_disk_async(&self) -> std::result::Result<bool, GatewayError> {
+        let paths = self.paths.clone();
+        let current_cfg = self.config_snapshot();
+        let current_key_digest = self.auth_read().local_key_digest_hex();
+
+        let loaded = tokio::task::spawn_blocking(move || {
+            let config_path = paths.config_file();
+            let next_cfg_opt = if config_path.is_file() {
+                let disk_cfg = AppConfig::load(&paths)?;
+                if *current_cfg != disk_cfg {
+                    let redaction_slot = if current_cfg.redaction != disk_cfg.redaction {
+                        Some(build_redactor_slot(&disk_cfg.redaction))
+                    } else {
+                        None
+                    };
+                    Some((disk_cfg, redaction_slot))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let key_path = paths.local_key_file();
+            let next_auth_opt = if key_path.is_file() {
+                let disk_auth = LocalAuthManager::load_or_create(&paths)?;
+                if disk_auth.local_key_digest_hex() != current_key_digest {
+                    Some(disk_auth)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let next_cfg_sig = read_file_signature(&config_path);
+            let next_key_sig = read_file_signature(&key_path);
+
+            Ok::<_, CoreError>((next_cfg_opt, next_auth_opt, next_cfg_sig, next_key_sig))
+        })
+        .await
+        .map_err(|e| GatewayError::ServiceUnavailable(format!("reload task failed: {e}")))??;
+
+        let (next_cfg_opt, next_auth_opt, next_cfg_sig, next_key_sig) = loaded;
+        let mut changed = false;
+        let mut cfg_changed = false;
+
+        if let Some((disk_cfg, prebuilt_redactor)) = next_cfg_opt {
+            let (actually_changed, redaction_changed, proxy_changed) = {
+                let mut guard = self.config_write();
+                if **guard != disk_cfg {
+                    let redaction_changed = guard.redaction != disk_cfg.redaction;
+                    let proxy_changed =
+                        guard.gateway.default_proxy != disk_cfg.gateway.default_proxy;
+                    *guard = Arc::new(disk_cfg.clone());
+                    (true, redaction_changed, proxy_changed)
+                } else {
+                    (false, false, false)
+                }
+            };
+            if actually_changed {
+                if redaction_changed {
+                    let slot = match prebuilt_redactor {
+                        Some(s) if *s.config() == disk_cfg.redaction => s,
+                        _ => {
+                            let rcfg = disk_cfg.redaction.clone();
+                            tokio::task::spawn_blocking(move || build_redactor_slot(&rcfg))
+                                .await
+                                .map_err(|e| {
+                                    GatewayError::ServiceUnavailable(format!(
+                                        "redactor rebuild task failed: {e}"
+                                    ))
+                                })?
+                        }
+                    };
+                    *self.redactor_write() = slot;
+                }
+                self.router.prune_stale_state(&disk_cfg);
+                if proxy_changed {
+                    self.invalidate_http_clients();
+                }
+                changed = true;
+                cfg_changed = true;
+            }
+        }
+
+        if let Some(disk_auth) = next_auth_opt {
+            *self.auth_write() = disk_auth;
+            changed = true;
+        }
+
+        {
+            let mut sigs = self
+                .file_sigs
+                .lock()
+                .unwrap_or_else(|e: PoisonError<_>| e.into_inner());
+            sigs.config = next_cfg_sig;
+            sigs.local_key = next_key_sig;
+        }
+
+        if cfg_changed {
+            self.plugins.clear_caches().await;
+        }
+
+        Ok(changed)
+    }
+
+    fn reload_from_disk_blocking(&self) -> std::result::Result<(bool, bool), GatewayError> {
+        let mut changed = false;
+        let mut cfg_changed_out = false;
+
+        let config_path = self.paths.config_file();
+        if config_path.is_file() {
+            let disk_cfg = AppConfig::load(&self.paths)?;
+            let (cfg_changed, redaction_changed, proxy_changed) = {
+                let mut guard = self.config_write();
+                if **guard != disk_cfg {
+                    let redaction_changed = guard.redaction != disk_cfg.redaction;
+                    let proxy_changed =
+                        guard.gateway.default_proxy != disk_cfg.gateway.default_proxy;
+                    *guard = Arc::new(disk_cfg.clone());
+                    (true, redaction_changed, proxy_changed)
+                } else {
+                    (false, false, false)
+                }
+            };
+            if cfg_changed {
+                if redaction_changed {
+                    *self.redactor_write() = build_redactor_slot(&disk_cfg.redaction);
+                }
+                self.router.prune_stale_state(&disk_cfg);
+                if proxy_changed {
+                    self.invalidate_http_clients();
+                }
+                changed = true;
+                cfg_changed_out = true;
+            }
+        }
+
+        let key_path = self.paths.local_key_file();
+        if key_path.is_file() {
+            let disk_auth = LocalAuthManager::load_or_create(&self.paths)?;
+            let current_digest = self.auth_read().local_key_digest_hex();
+            if disk_auth.local_key_digest_hex() != current_digest {
+                *self.auth_write() = disk_auth;
+                changed = true;
+            }
+        }
+
+        let next_cfg_sig = read_file_signature(&config_path);
+        let next_key_sig = read_file_signature(&key_path);
+        {
+            let mut sigs = self
+                .file_sigs
+                .lock()
+                .unwrap_or_else(|e: PoisonError<_>| e.into_inner());
+            sigs.config = next_cfg_sig;
+            sigs.local_key = next_key_sig;
+        }
+
+        Ok((changed, cfg_changed_out))
+    }
+
+    /// Returns a cached no-redirect `reqwest::Client` keyed by resolved proxy and clamped
+    /// connect timeout (`1..=15`s), reusing connection pools across requests.
+    pub fn http_client(
+        &self,
+        resolved: &ResolvedProxy,
+        timeout_secs: u64,
+    ) -> std::result::Result<reqwest::Client, GatewayError> {
+        let connect_secs = timeout_secs.clamp(1, 15);
+        let proxy_key = match resolved {
+            ResolvedProxy::Direct => "direct".to_string(),
+            ResolvedProxy::System => "system".to_string(),
+            ResolvedProxy::Custom(url) => format!("custom:{}", url.trim()),
+        };
+        let cache_key = (proxy_key, connect_secs);
+
+        if let Some(client) = self
+            .http_clients
+            .read()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner())
+            .get(&cache_key)
+            .cloned()
+        {
+            return Ok(client);
+        }
+
+        let client = build_no_redirect_http_client(resolved, connect_secs)?;
+        let mut cache = self
+            .http_clients
+            .write()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner());
+        if cache.len() >= HTTP_CLIENT_CACHE_CAP && !cache.contains_key(&cache_key) {
+            cache.clear();
+        }
+        cache.insert(cache_key, client.clone());
+        Ok(client)
+    }
+
+    /// Offloads a blocking secret lookup onto Tokio's blocking thread pool.
+    pub async fn secret_get_async(&self, key: String) -> Result<Option<Zeroizing<String>>> {
+        let secrets = Arc::clone(&self.secrets);
+        tokio::task::spawn_blocking(move || secrets.get(&key))
+            .await
+            .map_err(|e| CoreError::SecretStore(format!("secret lookup task failed: {e}")))?
+    }
+
+    /// Alias for [`Self::secret_get_async`].
+    pub async fn get_secret_async(&self, key: String) -> Result<Option<Zeroizing<String>>> {
+        self.secret_get_async(key).await
+    }
+
+    /// Offloads a blocking secret write onto Tokio's blocking thread pool.
+    pub async fn set_secret_async(&self, key: String, value: Zeroizing<String>) -> Result<()> {
+        let secrets = Arc::clone(&self.secrets);
+        tokio::task::spawn_blocking(move || secrets.set(&key, value.as_str()))
+            .await
+            .map_err(|e| CoreError::SecretStore(format!("secret write task failed: {e}")))?
+    }
+
+    /// Offloads a blocking secret deletion onto Tokio's blocking thread pool.
+    pub async fn delete_secret_async(&self, key: String) -> Result<()> {
+        let secrets = Arc::clone(&self.secrets);
+        tokio::task::spawn_blocking(move || secrets.delete(&key))
+            .await
+            .map_err(|e| CoreError::SecretStore(format!("secret delete task failed: {e}")))?
+    }
+
+    /// Offloads a blocking secret key listing onto Tokio's blocking thread pool.
+    pub async fn list_secret_keys_async(&self) -> Result<HashSet<String>> {
+        let secrets = Arc::clone(&self.secrets);
+        tokio::task::spawn_blocking(move || {
+            secrets
+                .list_keys()
+                .map(|keys| keys.into_iter().collect::<HashSet<String>>())
+        })
+        .await
+        .map_err(|e| CoreError::SecretStore(format!("secret list task failed: {e}")))?
+    }
+
+    /// Offloads a blocking usage record write onto Tokio's blocking thread pool.
+    pub async fn record_request_async(&self, rec: UsageRecord) -> Result<()> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || db.record_request(&rec))
+            .await
+            .map_err(|e| {
+                CoreError::Io(std::io::Error::other(format!(
+                    "usage db task failed: {e}"
+                )))
+            })?
+    }
+
+    /// Offloads a blocking client budget/token query onto Tokio's blocking thread pool.
+    pub async fn client_spend_and_tokens_since_async(
+        &self,
+        client_key_id: String,
+        since: DateTime<Utc>,
+    ) -> Result<(f64, u64)> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || db.client_spend_and_tokens_since(&client_key_id, since))
+            .await
+            .map_err(|e| {
+                CoreError::Io(std::io::Error::other(format!(
+                    "budget query task failed: {e}"
+                )))
+            })?
+    }
+
+    /// Offloads a blocking quota upsert onto Tokio's blocking thread pool.
+    pub async fn upsert_quota_async(&self, signal: QuotaSignal) -> Result<()> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || db.upsert_quota(&signal))
+            .await
+            .map_err(|e| {
+                CoreError::Io(std::io::Error::other(format!(
+                    "quota upsert task failed: {e}"
+                )))
+            })?
+    }
+
+    /// Offloads a blocking single redaction audit write onto Tokio's blocking thread pool.
+    pub async fn record_redaction_event_async(&self, record: RedactionEventRecord) -> Result<i64> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || db.record_redaction_event(&record))
+            .await
+            .map_err(|e| {
+                CoreError::Io(std::io::Error::other(format!(
+                    "redaction event task failed: {e}"
+                )))
+            })?
+    }
+
+    /// Offloads a blocking batch redaction audit write (single SQLite transaction) onto
+    /// Tokio's blocking thread pool.
+    pub async fn record_redaction_events_async(
+        &self,
+        records: Vec<RedactionEventRecord>,
+    ) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || db.record_redaction_events(&records))
+            .await
+            .map_err(|e| {
+                CoreError::Io(std::io::Error::other(format!(
+                    "redaction events batch task failed: {e}"
+                )))
+            })?
+    }
+
+    /// Runs an immediate incremental scan of local coding-agent session files under
+    /// `local_home_dir`, serialized by `local_sync_lock` and offloaded via `spawn_blocking`.
+    pub async fn sync_local_sessions_now(&self) -> Result<LocalSessionSyncReport> {
+        let mut guard = self.local_sync_lock.lock().await;
+        let report = self.run_local_session_sync_locked().await?;
+        *guard = Some(Instant::now());
+        Ok(report)
+    }
+
+    /// Triggers a background incremental local-session scan if at least `min_interval` has
+    /// elapsed since the previous scan and no scan is currently running.
+    ///
+    /// Returns immediately without blocking the caller so `GET /api/usage` and
+    /// `GET /api/usage/export` serve current DB rows with zero filesystem stall.
+    pub fn trigger_local_session_sync_if_stale(self: &Arc<Self>, min_interval: Duration) -> bool {
+        let Ok(mut guard) = Arc::clone(&self.local_sync_lock).try_lock_owned() else {
+            return false;
+        };
+        if guard.is_some_and(|last| last.elapsed() < min_interval) {
+            return false;
+        }
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            match state.run_local_session_sync_locked().await {
+                Ok(_) => {
+                    *guard = Some(Instant::now());
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "background local session sync failed");
+                }
+            }
+        });
+        true
+    }
+
+    async fn run_local_session_sync_locked(&self) -> Result<LocalSessionSyncReport> {
+        let Some(home_dir) = self.local_home_dir.clone() else {
+            return Ok(LocalSessionSyncReport::default());
+        };
+        let db = Arc::clone(&self.db);
+        let config = self.config_snapshot();
+        tokio::task::spawn_blocking(move || {
+            pica_core::sync_local_sessions_into_db(&db, &home_dir, &config)
+        })
+        .await
+        .map_err(|e| {
+            CoreError::Io(std::io::Error::other(format!(
+                "local session sync task failed: {e}"
+            )))
+        })?
+    }
+
+    /// Async non-blocking config mutation: serializes writers via `config_write_lock` (never
+    /// holding the `RwLockWriteGuard` across disk `flock`/`fsync`), runs `AppConfig::update` in
+    /// `spawn_blocking`, swaps the `Arc<AppConfig>` briefly under write lock, and reconciles
+    /// dependent caches (`RedactorSlot`, router state, HTTP client pool, plugin caches).
+    pub async fn mutate_config_async<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut AppConfig) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.mutate_config_with_redactor_async(f, None).await
+    }
+
+    /// Like [`Self::mutate_config_async`], optionally installing a prebuilt [`RedactorSlot`]
+    /// when `updated.redaction` matches `prebuilt.config()`, avoiding double regex compilation.
+    pub(crate) async fn mutate_config_with_redactor_async<F, R>(
+        &self,
+        f: F,
+        prebuilt_redactor: Option<RedactorSlot>,
+    ) -> Result<R>
+    where
+        F: FnOnce(&mut AppConfig) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        let _write_guard = self.config_write_lock.lock().await;
+        let paths = self.paths.clone();
+        let fallback_cfg = self.config_snapshot();
+        let io_lock = Arc::clone(&self.config_io_lock);
+
+        let (result, updated, next_sig) = tokio::task::spawn_blocking(move || {
+            let _io = io_lock
+                .lock()
+                .unwrap_or_else(|e: PoisonError<_>| e.into_inner());
+            let (res, updated) = AppConfig::update(&paths, |disk_cfg| {
+                if !paths.config_file().exists() {
+                    *disk_cfg = (*fallback_cfg).clone();
+                }
+                let r = f(disk_cfg)?;
+                Ok((r, disk_cfg.clone()))
+            })?;
+            let sig = read_file_signature(&paths.config_file());
+            Ok::<_, CoreError>((res, updated, sig))
+        })
+        .await
+        .map_err(|e| {
+            CoreError::Io(std::io::Error::other(format!(
+                "config mutation task failed: {e}"
+            )))
+        })??;
+
+        let (redaction_changed, proxy_changed, plugins_changed) = {
+            let mut guard = self.config_write();
+            let redaction_changed = guard.redaction != updated.redaction;
+            let proxy_changed = guard.gateway.default_proxy != updated.gateway.default_proxy;
+            let plugins_changed = guard.plugins != updated.plugins;
+            *guard = Arc::new(updated.clone());
+            (redaction_changed, proxy_changed, plugins_changed)
+        };
+
+        self.set_config_signature(next_sig);
+        if redaction_changed {
+            let slot = match prebuilt_redactor {
+                Some(pre) if *pre.config() == updated.redaction => pre,
+                _ => {
+                    let rcfg = updated.redaction.clone();
+                    tokio::task::spawn_blocking(move || build_redactor_slot(&rcfg))
+                        .await
+                        .map_err(|e| {
+                            CoreError::Io(std::io::Error::other(format!(
+                                "redactor rebuild task failed: {e}"
+                            )))
+                        })?
+                }
+            };
+            *self.redactor_write() = slot;
+        }
+        self.router.prune_stale_state(&updated);
+        if proxy_changed {
+            self.invalidate_http_clients();
+        }
+        if plugins_changed {
+            self.plugins.clear_caches().await;
+        }
+
+        Ok(result)
+    }
+
+    /// Synchronous variant of config mutation (kept for tests/CLI setup). Never holds
+    /// `self.config` write lock across disk `flock`/`fsync`.
+    pub fn mutate_config<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut AppConfig) -> Result<R>,
+    {
+        let fallback_cfg = self.config_snapshot();
+        let (result, updated, next_sig) = {
+            let _io = self
+                .config_io_lock
+                .lock()
+                .unwrap_or_else(|e: PoisonError<_>| e.into_inner());
+            let (res, updated) = AppConfig::update(&self.paths, |disk_cfg| {
+                if !self.paths.config_file().exists() {
+                    *disk_cfg = (*fallback_cfg).clone();
+                }
+                let r = f(disk_cfg)?;
+                Ok((r, disk_cfg.clone()))
+            })?;
+            let sig = read_file_signature(&self.paths.config_file());
+            (res, updated, sig)
+        };
+
+        let (redaction_changed, proxy_changed, plugins_changed) = {
+            let mut guard = self.config_write();
+            let redaction_changed = guard.redaction != updated.redaction;
+            let proxy_changed = guard.gateway.default_proxy != updated.gateway.default_proxy;
+            let plugins_changed = guard.plugins != updated.plugins;
+            *guard = Arc::new(updated.clone());
+            (redaction_changed, proxy_changed, plugins_changed)
+        };
+
+        self.set_config_signature(next_sig);
+        if redaction_changed {
+            *self.redactor_write() = build_redactor_slot(&updated.redaction);
+        }
+        self.router.prune_stale_state(&updated);
+        if proxy_changed {
+            self.invalidate_http_clients();
+        }
+        if plugins_changed {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let plugins = Arc::clone(&self.plugins);
+                handle.spawn(async move {
+                    plugins.clear_caches().await;
+                });
+            }
+        }
+        Ok(result)
+    }
+
+    /// Returns the active runtime listener host (may differ from persisted config when
+    /// `--host`/`--port` CLI overrides were supplied).
+    pub fn runtime_host(&self) -> String {
+        self.runtime_host
+            .read()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner())
+            .clone()
+    }
+
+    /// Returns the active runtime listener port.
+    pub fn runtime_port(&self) -> u16 {
+        *self
+            .runtime_port
+            .read()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner())
+    }
+
+    /// Returns `(runtime_host, runtime_port)`.
+    pub fn runtime_listener(&self) -> (String, u16) {
+        (self.runtime_host(), self.runtime_port())
+    }
+
+    /// Updates ONLY the in-memory runtime listener (used for CORS same-origin checks,
+    /// `gateway_base_url()`, `build_gateway_endpoint()`, and `/api/overview`).
+    ///
+    /// Does NOT modify `config.json` on disk.
+    pub fn set_runtime_listener(&self, host: &str, port: u16) {
+        *self
+            .runtime_host
+            .write()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner()) = host.to_string();
+        *self
+            .runtime_port
+            .write()
+            .unwrap_or_else(|e: PoisonError<_>| e.into_inner()) = port;
+    }
+
+    /// Builds the `GatewayEndpoint` used for wiring coding agents to this gateway,
+    /// honoring the active runtime listener host/port over persisted config.
+    pub fn build_gateway_endpoint(&self) -> GatewayEndpoint {
+        let cfg = self.config_snapshot();
+        let (runtime_host, runtime_port) = self.runtime_listener();
+        let local_key = self.local_key_copy();
+        build_gateway_endpoint_with_listener(
+            &cfg,
+            local_key.as_str(),
+            Some(&runtime_host),
+            Some(runtime_port),
+        )
+    }
+
+    /// Returns the active gateway base URL (`http://<runtime-host>:<runtime-port>`).
+    pub fn gateway_base_url(&self) -> String {
+        let (host, port) = self.runtime_listener();
+        gateway_base_url(&host, port)
+    }
+
+    /// Marks that an authenticated admin requested a daemon restart.
+    /// Returns `true` only on the first call so duplicate timers are never spawned.
+    pub fn request_restart(&self) -> bool {
+        !self.restart_requested.swap(true, Ordering::SeqCst)
+    }
+
+    /// Signals the active HTTP server loop to begin graceful shutdown for restart.
+    pub fn trigger_restart_now(&self) {
+        self.restart_signaled.store(true, Ordering::SeqCst);
+        self.restart_notify.notify_waiters();
+    }
+
+    /// Returns `true` if a restart has been requested on this instance.
+    pub fn is_restart_requested(&self) -> bool {
+        self.restart_requested.load(Ordering::SeqCst)
+    }
+
+    /// Awaits until [`Self::trigger_restart_now`] has been invoked.
+    pub async fn wait_restart(&self) {
+        let notified = self.restart_notify.notified();
+        if self.restart_signaled.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+
+    /// Computes the effective `(host, port)` the restarted instance will listen on:
+    /// applies the latest saved `config.json` listener so UI-triggered restarts clear
+    /// `restart_required`, falling back to the current runtime listener when config values are unset.
+    pub fn next_restart_listener(&self) -> (String, u16) {
+        let cfg = self.config_snapshot();
+        let (rt_host, rt_port) = self.runtime_listener();
+        let host = if !cfg.gateway.host.trim().is_empty() {
+            cfg.gateway.host.clone()
+        } else {
+            rt_host
+        };
+        let port = if cfg.gateway.port > 0 {
+            cfg.gateway.port
+        } else {
+            rt_port
+        };
+        (host, port)
+    }
+}
+
+fn next_free_k_ref(
+    prefix: &str,
+    existing_refs: &[String],
+    stored_keys: &HashSet<String>,
+    in_flight: &HashSet<String>,
+) -> String {
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("{prefix}k{n}");
+        if !existing_refs.iter().any(|r| r == &candidate)
+            && !stored_keys.contains(&candidate)
+            && !in_flight.contains(&candidate)
+        {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Compiles `RedactConfig` into a [`RedactorSlot`], capturing init errors instead of panicking.
+pub fn build_redactor_slot(redact_cfg: &RedactConfig) -> RedactorSlot {
+    match RedactionEngine::new(redact_cfg.clone()) {
+        Ok(engine) => RedactorSlot::Ready {
+            engine: Arc::new(engine),
+            config: redact_cfg.clone(),
+        },
+        Err(err) => {
+            warn!(
+                error = %err,
+                "redaction engine failed to initialize; outbound requests will fail closed while redaction is active"
+            );
+            RedactorSlot::Failed {
+                config: redact_cfg.clone(),
+                error: err.to_string(),
+            }
+        }
+    }
+}
+
+/// Normalizes a listener host to a browser/agent-usable address, bracketing bare IPv6 hosts.
+pub fn normalize_local_host(host: &str) -> String {
+    match host.trim() {
+        "" | "0.0.0.0" | "127.0.0.1" => "127.0.0.1".to_string(),
+        "::" | "::1" | "[::1]" => "[::1]".to_string(),
+        "localhost" => "localhost".to_string(),
+        other if other.contains(':') && !other.starts_with('[') => format!("[{other}]"),
+        other => other.to_string(),
+    }
+}
+
+/// Formats the local gateway base URL for a configured host and port.
+pub fn gateway_base_url(host: &str, port: u16) -> String {
+    let normalized = normalize_local_host(host);
+    format!("http://{normalized}:{port}")
+}
+
+/// Resolves the first available model metadata capabilities for a group (including nested groups).
+fn group_model_capabilities(
+    config: &AppConfig,
+    group: &RoutingGroup,
+    visited: &mut HashSet<String>,
+) -> Option<ModelInfo> {
+    for member in &group.members {
+        if !member.enabled {
+            continue;
+        }
+        if let Some(child_id) = member.nested_group_id() {
+            if visited.contains(child_id) {
+                continue;
+            }
+            if let Some(child) = config.find_group(child_id).filter(|g| g.enabled) {
+                visited.insert(child_id.to_string());
+                let res = group_model_capabilities(config, child, visited);
+                visited.remove(child_id);
+                if res.is_some() {
+                    return res;
+                }
+            }
+            continue;
+        }
+        if let Some(provider) = config
+            .find_provider(&member.provider_id)
+            .filter(|p| p.enabled)
+        {
+            if let Some(m) = provider.models.iter().find(|m| m.id == member.model_id) {
+                if m.enabled {
+                    return Some(m.clone());
+                }
+                continue;
+            }
+        }
+        if let Some(info) =
+            pica_core::lookup_model_info(config, &member.provider_id, &member.model_id)
+        {
+            return Some(info);
+        }
+    }
+    None
+}
+
+struct ResolvedCatalogItem {
+    owned_by: String,
+    id: String,
+    display_name: String,
+    context_window: u64,
+    max_output_tokens: u64,
+    input_price_per_m: f64,
+    output_price_per_m: f64,
+    cached_input_price_per_m: f64,
+    cache_write_price_per_m: f64,
+    supports_vision: bool,
+    supports_reasoning: bool,
+    supports_tools: bool,
+    reasoning_levels: Vec<String>,
+}
+
+fn resolved_catalog_from_config(config: &AppConfig) -> Vec<ResolvedCatalogItem> {
+    let mut out = Vec::new();
+
+    for group in &config.groups {
+        if !group.enabled {
+            continue;
+        }
+        let mut visited = HashSet::new();
+        visited.insert(group.id.clone());
+        let info = group_model_capabilities(config, group, &mut visited);
+
+        let display_name = if group.name.is_empty() {
+            group.id.clone()
+        } else {
+            group.name.clone()
+        };
+        let (
+            context_window,
+            max_output_tokens,
+            input_price_per_m,
+            output_price_per_m,
+            cached_input_price_per_m,
+            cache_write_price_per_m,
+            supports_vision,
+            supports_reasoning,
+            supports_tools,
+            reasoning_levels,
+        ) = match info {
+            Some(m) => (
+                m.context_window.max(1),
+                m.max_output_tokens.max(1),
+                m.input_price_per_m,
+                m.output_price_per_m,
+                m.cached_input_price_per_m,
+                m.cache_write_price_per_m,
+                m.supports_vision,
+                m.supports_reasoning,
+                m.supports_tools,
+                m.reasoning_levels,
+            ),
+            None => (
+                128_000,
+                16_384,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                false,
+                true,
+                true,
+                Vec::new(),
+            ),
+        };
+
+        out.push(ResolvedCatalogItem {
+            owned_by: "pica-group".to_string(),
+            id: format!("group/{}", group.id),
+            display_name,
+            context_window,
+            max_output_tokens,
+            input_price_per_m,
+            output_price_per_m,
+            cached_input_price_per_m,
+            cache_write_price_per_m,
+            supports_vision,
+            supports_reasoning,
+            supports_tools,
+            reasoning_levels,
+        });
+    }
+
+    for provider in &config.providers {
+        if !provider.enabled {
+            continue;
+        }
+        for model in &provider.models {
+            if !model.enabled {
+                continue;
+            }
+            let full_id = format!("{}/{}", provider.id, model.id);
+            let display_name = if model.display_name.is_empty() {
+                full_id.clone()
+            } else {
+                model.display_name.clone()
+            };
+            out.push(ResolvedCatalogItem {
+                owned_by: provider.id.clone(),
+                id: full_id,
+                display_name,
+                context_window: model.context_window,
+                max_output_tokens: model.max_output_tokens,
+                input_price_per_m: model.input_price_per_m,
+                output_price_per_m: model.output_price_per_m,
+                cached_input_price_per_m: model.cached_input_price_per_m,
+                cache_write_price_per_m: model.cache_write_price_per_m,
+                supports_vision: model.supports_vision,
+                supports_reasoning: model.supports_reasoning,
+                supports_tools: model.supports_tools,
+                reasoning_levels: model.reasoning_levels.clone(),
+            });
+        }
+    }
+
+    out
+}
+
+/// Aggregates all enabled `group/<id>` and `<provider>/<model>` catalog entries.
+pub fn catalog_models_from_config(config: &AppConfig) -> Vec<CatalogModel> {
+    let created = Utc::now().timestamp();
+    resolved_catalog_from_config(config)
+        .into_iter()
+        .map(|item| CatalogModel {
+            id: item.id,
+            display_name: item.display_name,
+            owned_by: item.owned_by,
+            created,
+            context_window: item.context_window,
+            max_output_tokens: item.max_output_tokens,
+            supports_vision: item.supports_vision,
+            supports_reasoning: item.supports_reasoning,
+            supports_tools: item.supports_tools,
+        })
+        .collect()
+}
+
+/// Builds enriched agent [`CatalogEntry`] items directly from `AppConfig`, populating full
+/// pricing, capability flags, and reasoning levels from [`ModelInfo`].
+fn catalog_entries_from_config(config: &AppConfig) -> Vec<CatalogEntry> {
+    resolved_catalog_from_config(config)
+        .into_iter()
+        .map(|item| CatalogEntry {
+            provider_id: item.owned_by,
+            model_id: item.id,
+            display_name: item.display_name,
+            context_window: item.context_window,
+            max_output_tokens: item.max_output_tokens,
+            input_price_per_1m: item.input_price_per_m,
+            output_price_per_1m: item.output_price_per_m,
+            cache_read_price_per_1m: item.cached_input_price_per_m,
+            cache_write_price_per_1m: item.cache_write_price_per_m,
+            supports_vision: item.supports_vision,
+            supports_reasoning: item.supports_reasoning,
+            supports_tools: item.supports_tools,
+            reasoning_levels: item.reasoning_levels,
+        })
+        .collect()
+}
+
+/// Builds a `GatewayEndpoint` with optional explicit host/port overrides (for CLI flags).
+pub fn build_gateway_endpoint_with_listener(
+    config: &AppConfig,
+    api_key: &str,
+    host_override: Option<&str>,
+    port_override: Option<u16>,
+) -> GatewayEndpoint {
+    let host = host_override.unwrap_or(&config.gateway.host);
+    let port = port_override.unwrap_or(config.gateway.port);
+    let base_url = gateway_base_url(host, port);
+    let catalog_models = catalog_entries_from_config(config);
+
+    GatewayEndpoint {
+        base_url,
+        api_key: api_key.to_string(),
+        catalog_models,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_local_host_brackets_bare_ipv6_addresses() {
+        assert_eq!(normalize_local_host("0.0.0.0"), "127.0.0.1");
+        assert_eq!(normalize_local_host("::"), "[::1]");
+        assert_eq!(normalize_local_host("::1"), "[::1]");
+        assert_eq!(normalize_local_host("[::1]"), "[::1]");
+        assert_eq!(normalize_local_host("fd00::10"), "[fd00::10]");
+        assert_eq!(normalize_local_host("[fd00::10]"), "[fd00::10]");
+        assert_eq!(
+            gateway_base_url("fd00::10", 3426),
+            "http://[fd00::10]:3426"
+        );
+    }
+}
