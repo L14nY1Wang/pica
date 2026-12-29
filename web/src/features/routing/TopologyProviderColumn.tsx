@@ -4,7 +4,7 @@ import {
   formatCountdownCompact,
   quotaTone,
 } from '../../lib/utils/index.ts';
-import { ProviderBrandIcon } from '../../ui/icons';
+import { ChevronRightIcon, ProviderBrandIcon } from '../../ui/icons';
 import {
   type AnimatedNode,
   type HoverFocus,
@@ -25,14 +25,18 @@ export interface ProviderColumnProps {
   animProviders: AnimatedNode<TopoProviderNode>[];
   spotlight: RoutingSpotlight | null;
   burstKeys: Set<string>;
+  selectedProviderId?: string | null;
   onHoverFocus: (focus: HoverFocus | null) => void;
+  onSelectProvider?: (prov: TopoProviderNode) => void;
 }
 
 export function ProviderColumn({
   animProviders,
   spotlight,
   burstKeys,
+  selectedProviderId = null,
   onHoverFocus,
+  onSelectProvider,
 }: ProviderColumnProps) {
   return (
     <div class={styles.flowCol}>
@@ -42,14 +46,22 @@ export function ProviderColumn({
         </div>
       ) : (
         animProviders.map(({ item: prov, phase }) => {
+          const isSelected = selectedProviderId === prov.id;
           const isDimmed = spotlight !== null && !spotlight.providers.has(prov.id);
           const isSpot = spotlight !== null && spotlight.providers.has(prov.id);
           const isBurst = burstKeys.has(`provider:${prov.id}`);
+          const isDense = prov.candidates.length > 3;
+          const isScrollable = prov.candidates.length > 6;
 
           const cardCls = [
             styles.topoProvCard,
+            styles.topoInteractiveNode,
             prov.active ? styles.isActive : '',
+            prov.edgeState === 'cooling' ? styles.isCooling : '',
+            prov.edgeState === 'error' ? styles.isError : '',
             !prov.enabled ? styles.isDisabled : '',
+            isDense ? styles.isDense : '',
+            isSelected ? styles.isSelected : '',
             isDimmed ? styles.isDimmed : '',
             isSpot ? styles.isSpotlight : '',
             isBurst ? styles.topoLiveBurst : '',
@@ -57,12 +69,24 @@ export function ProviderColumn({
             .filter(Boolean)
             .join(' ');
 
+          const candListCls = [
+            styles.topoCandList,
+            isDense ? styles.isDense : '',
+            isScrollable ? styles.isScrollable : '',
+          ]
+            .filter(Boolean)
+            .join(' ');
+
           return (
             <div key={prov.id} class={slotClass(phase)}>
               <div class={styles.topoSlotInner}>
-                <div
+                <button
+                  type="button"
                   class={cardCls}
                   data-topo-right={prov.id}
+                  aria-label={`诊断供应商 ${prov.name}`}
+                  title={`点击查看 ${prov.name} 健康、密钥、额度与决策诊断`}
+                  onClick={() => phase !== 'exiting' && onSelectProvider?.(prov)}
                   onMouseEnter={() =>
                     phase !== 'exiting' &&
                     onHoverFocus({
@@ -71,6 +95,14 @@ export function ProviderColumn({
                     })
                   }
                   onMouseLeave={() => onHoverFocus(null)}
+                  onFocus={() =>
+                    phase !== 'exiting' &&
+                    onHoverFocus({
+                      kind: 'provider',
+                      providerId: prov.id,
+                    })
+                  }
+                  onBlur={() => onHoverFocus(null)}
                 >
                   <div class={styles.topoProvHead}>
                     <ProviderBrandIcon
@@ -78,12 +110,20 @@ export function ProviderColumn({
                       baseUrl={prov.baseUrl}
                       iconUrl={prov.iconUrl}
                       name={prov.name}
-                      size={26}
+                      size={isDense ? 24 : 26}
                       allowWebFetch={prov.allowWebFetch}
                     />
                     <span class={styles.topoProvName} title={prov.name}>
                       {prov.name}
                     </span>
+                    {isDense && (
+                      <span
+                        class={`${styles.topoCandCountBadge} mono`}
+                        title={`${prov.candidates.length} 个候选模型`}
+                      >
+                        {prov.candidates.length}
+                      </span>
+                    )}
                     <span
                       class={`${styles.topoProvStatus} mono nowrap`}
                       style={{ color: prov.statusColor }}
@@ -108,20 +148,28 @@ export function ProviderColumn({
                         <span>{prov.statusText}</span>
                       )}
                     </span>
+                    <ChevronRightIcon size={11} class={styles.topoNodeChev} />
                   </div>
 
                   {prov.candidates.length > 0 && (
-                    <div class={styles.topoCandList}>
+                    <div class={candListCls}>
                       {prov.candidates.map((cand) => {
                         const cd = cand.quota
                           ? formatCountdownCompact(cand.quota.resets_at)
                           : null;
-                        const miniPacePct = cand.quota
-                          ? computeQuotaPacePct(
-                              cand.quota.window_name,
-                              cand.quota.resets_at
-                            )
-                          : null;
+                        const resetExpired = Boolean(
+                          cd?.expired ||
+                            (cand.quota?.resets_at &&
+                              Number.isFinite(Date.parse(cand.quota.resets_at)) &&
+                              Date.parse(cand.quota.resets_at) <= Date.now())
+                        );
+                        const miniPacePct =
+                          cand.quota && !resetExpired
+                            ? computeQuotaPacePct(
+                                cand.quota.window_name,
+                                cand.quota.resets_at
+                              )
+                            : null;
                         const paceTooltip = cand.quota
                           ? `${cand.quota.remaining_usd != null ? `余额 ${formatBalanceUsd(cand.quota.remaining_usd)} · ` : ''}${
                               miniPacePct != null
@@ -152,6 +200,9 @@ export function ProviderColumn({
 
                         const candCls = [
                           styles.topoCandRow,
+                          cand.active && cand.enabled ? styles.isCandActive : '',
+                          cand.cooling && cand.enabled ? styles.isCandCooling : '',
+                          cand.failing && cand.enabled ? styles.isCandError : '',
                           !cand.enabled ? styles.isDisabled : '',
                           isCandDimmed ? styles.isDimmed : '',
                         ]
@@ -250,7 +301,7 @@ export function ProviderColumn({
                       })}
                     </div>
                   )}
-                </div>
+                </button>
               </div>
             </div>
           );

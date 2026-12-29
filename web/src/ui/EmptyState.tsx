@@ -45,7 +45,7 @@ export function EmptyState({
           </p>
         )}
         {children}
-        {action && <div style={{ marginTop: '12px' }}>{action}</div>}
+        {action && <div class="empty-state-actions">{action}</div>}
       </div>
     );
   }
@@ -56,7 +56,7 @@ export function EmptyState({
       <h3 class="empty-state-title">{title}</h3>
       {description && <p class="empty-state-desc">{description}</p>}
       {children}
-      {action}
+      {action && <div class="empty-state-actions">{action}</div>}
     </div>
   );
 }

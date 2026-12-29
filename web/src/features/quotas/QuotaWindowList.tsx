@@ -16,6 +16,45 @@ function toneClass(tone: 'ok' | 'warn' | 'danger'): string {
   return styles.toneDanger;
 }
 
+interface WindowPaceBadge {
+  text: string;
+  cls: string;
+  title: string;
+}
+
+function getWindowPaceBadge(
+  w: QuotaWindowCard,
+  remPct: number,
+  pace: { remainingPacePct: number; elapsedPct: number } | null
+): WindowPaceBadge | null {
+  if (!pace) return null;
+  const paceDelta = pace.remainingPacePct - remPct;
+  const elapsedRounded = Math.round(pace.elapsedPct);
+  if (pace.elapsedPct >= 95) {
+    return {
+      text: '末段释放',
+      cls: `${styles.qcPacePill} ${styles.isTail}`,
+      title: `窗口已走过 ${elapsedRounded}%，接近重置`,
+    };
+  }
+  if (paceDelta > 2) {
+    const deltaRounded = Math.round(paceDelta);
+    return {
+      text: `节奏超前 +${deltaRounded}%`,
+      cls:
+        paceDelta > 15
+          ? `${styles.qcPacePill} ${styles.isDanger}`
+          : `${styles.qcPacePill} ${styles.isWarn}`,
+      title: `消耗超前线性进度 ${deltaRounded}%（已用 ${formatQuotaPct(w.used_pct)}% vs 已过时间 ${elapsedRounded}%）`,
+    };
+  }
+  return {
+    text: '节拍稳健',
+    cls: `${styles.qcPacePill} ${styles.isOk}`,
+    title: `消耗节奏稳健（已用 ${formatQuotaPct(w.used_pct)}% vs 已过时间 ${elapsedRounded}%）`,
+  };
+}
+
 export interface QuotaWindowListProps {
   windows: QuotaWindowCard[];
   nowMs: number;
@@ -40,6 +79,7 @@ export function QuotaWindowList({ windows, nowMs }: QuotaWindowListProps) {
               w.resets_at,
               nowMs
             );
+            const paceBadge = getWindowPaceBadge(w, remPct, pace);
             const resetInfo = formatResetCountdown(w.resets_at, nowMs);
 
             return (
@@ -57,6 +97,11 @@ export function QuotaWindowList({ windows, nowMs }: QuotaWindowListProps) {
                       {w.label || w.name}
                     </span>
                     {w.aside && <span class={styles.qcAsidePill}>附加</span>}
+                    {paceBadge && (
+                      <span class={paceBadge.cls} title={paceBadge.title}>
+                        {paceBadge.text}
+                      </span>
+                    )}
                   </div>
                   <div class={styles.qcWinStats}>
                     {amountText && (

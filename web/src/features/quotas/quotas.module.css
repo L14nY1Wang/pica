@@ -48,11 +48,37 @@
   padding: 18px 20px;
 }
 
+.quotas-kpi-primary {
+  background: var(--surface);
+}
+
+.quotas-kpi-secondary {
+  background: var(--panel-subtle);
+}
+
+.quotas-kpi-value-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .quotas-kpi-strip :global(.kpi-value) {
   font-size: 28px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.quotas-kpi-hero-val {
+  font-size: 32px;
+  font-weight: 350;
+}
+
+.quotas-kpi-meta-val {
+  font-size: 24px;
+  color: var(--text-muted);
 }
 
 .quotas-kpi-strip .tone-ok {
@@ -208,11 +234,29 @@
 .qc-balance-hero {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   padding: 12px 14px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--surface-subtle);
+}
+
+.qc-hero-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-subtle);
+}
+
+.qc-hero-label {
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-subtle);
 }
 
 .qc-balance-val {
@@ -221,6 +265,18 @@
   letter-spacing: -0.03em;
   line-height: 1.15;
   color: var(--text);
+}
+
+.qc-balance-val.tone-ok {
+  color: var(--ok);
+}
+
+.qc-balance-val.tone-warn {
+  color: var(--warn);
+}
+
+.qc-balance-val.tone-danger {
+  color: var(--danger);
 }
 
 .qc-balance-parts {
@@ -322,6 +378,45 @@
   background: var(--surface-subtle);
   color: var(--text-subtle);
   flex-shrink: 0;
+}
+
+.qc-pace-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.45;
+  border: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: help;
+}
+
+.qc-pace-pill.is-ok {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.qc-pace-pill.is-warn {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.qc-pace-pill.is-danger {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.qc-pace-pill.is-tail {
+  border-color: var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--text-muted);
 }
 
 .qc-win-stats {
@@ -489,6 +584,14 @@
   gap: 6px;
   flex-wrap: wrap;
   max-width: 520px;
+}
+
+.quotas-empty-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .quotas-filter-empty {

@@ -54,8 +54,8 @@
     --border-strong: rgba(145, 158, 171, 0.30);
 
     --text: #ffffff;
-    --text-muted: #919eab;
-    --text-subtle: #8494a4;
+    --text-muted: #9ba8b5;
+    --text-subtle: #8d9ba9;
 
     /* Solid monochrome ink: primary CTAs, active segments, quota fills, chart bars */
     --ink-solid: #ffffff;
@@ -124,8 +124,8 @@
     --border-strong: rgba(145, 158, 171, 0.34);
 
     --text: #1c252e;
-    --text-muted: #637381;
-    --text-subtle: #596775;
+    --text-muted: #566573;
+    --text-subtle: #5c6b79;
 
     --ink-solid: #1c252e;
     --ink-solid-text: #ffffff;

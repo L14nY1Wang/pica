@@ -23,6 +23,7 @@ const TOKEN_SWATCHES = [
   ['--border', 'Hairline Border'],
   ['--text', 'Primary Text'],
   ['--text-muted', 'Muted Text'],
+  ['--text-subtle', 'Subtle Text'],
 ] as const;
 
 const KPI_DEMOS = [
@@ -142,7 +143,9 @@ export function DesignShowcase({ theme, onToggleTheme, onNotify }: DesignShowcas
             <span class={styles.demoLabel}>Badges</span>
             <span class="badge">Default</span>
             <span class="badge badge-mono">openai_responses</span>
-            <span class="badge badge-info">Info</span>
+            <span class="badge badge-info">HTTP 透传</span>
+            <span class="badge">OAuth 登录</span>
+            <span class="badge">配额查询</span>
             <span class="badge badge-warn">Warn</span>
             <span class="badge badge-danger">Danger</span>
             <span class="tag-pill primary">Primary</span>

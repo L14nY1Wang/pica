@@ -483,3 +483,29 @@ test('buildRestartRedirectUrl returns null on same port and carries route+token 
     remainingHash: '',
   });
 });
+
+test('quota helpers handle 0%/100%/skewed/expired windows and USD-only amounts', () => {
+  const nowMs = Date.parse('2026-12-29T10:00:00Z');
+  // 0% and 100% boundary tones & formatting
+  assert.equal(quotaRemainingTone(0), 'danger');
+  assert.equal(quotaRemainingTone(100), 'ok');
+  assert.equal(formatQuotaPct(0), '0');
+  assert.equal(formatQuotaPct(100), '100');
+
+  // Clock skew / resets_at farther than window_secs clamps elapsedPct to 0%
+  assert.deepEqual(
+    computeWindowPaceRemainingPct(3600, '2026-12-29T13:00:00Z', nowMs),
+    { remainingPacePct: 100, elapsedPct: 0 }
+  );
+
+  // Near-end window (99% elapsed)
+  const nearEnd = computeWindowPaceRemainingPct(18000, '2026-12-29T10:03:00Z', nowMs);
+  assert.deepEqual(nearEnd, { remainingPacePct: 1, elapsedPct: 99 });
+
+  // Expired window
+  assert.equal(computeWindowPaceRemainingPct(18000, '2026-12-29T10:00:00Z', nowMs), null);
+  assert.equal(formatResetCountdown('2026-12-29T10:00:00Z', nowMs).expired, true);
+
+  // USD-only without limit
+  assert.equal(formatQuotaAmount({ amount_used: 12.5, unit: 'USD' }), '$12.5');
+});

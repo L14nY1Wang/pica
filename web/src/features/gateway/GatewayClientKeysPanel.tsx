@@ -5,6 +5,7 @@ import {
   formatTokens,
   formatUsd,
 } from '../../lib/utils/index.ts';
+import { EmptyState } from '../../ui/EmptyState';
 import {
   CheckIcon,
   CopyIcon,
@@ -69,15 +70,25 @@ export function GatewayClientKeysPanel({
 
       <div class={styles.gwKeysList}>
         {loadingKeys && clientKeys.length === 0 ? (
-          <div class="empty-state">加载中…</div>
+          <EmptyState
+            variant="compact"
+            showEmblem={false}
+            borderless
+            title="正在加载客户端密钥…"
+          />
         ) : clientKeys.length === 0 ? (
-          <div class={`empty-state ${styles.gwKeysEmpty}`}>
-            <span>暂无客户端密钥</span>
-            <button type="button" class="btn btn-sm" onClick={onCreateKey}>
-              <PlusIcon size={12} />
-              <span>签发第一把密钥</span>
-            </button>
-          </div>
+          <EmptyState
+            variant="compact"
+            showEmblem={false}
+            title="暂无客户端密钥"
+            description="为不同团队、脚本或设备签发独立密钥，可分别限制允许访问的模型、RPM 速率、每日/每月预算与有效期。"
+            action={
+              <button type="button" class="btn btn-primary btn-sm" onClick={onCreateKey}>
+                <PlusIcon size={12} />
+                <span>签发第一把密钥</span>
+              </button>
+            }
+          />
         ) : (
           clientKeys.map((k) => {
             const expiry = describeKeyExpiry(k.expires_at);

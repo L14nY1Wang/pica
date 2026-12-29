@@ -1,6 +1,8 @@
 import { useMemo } from 'preact/hooks';
 import type { QuotaCard, QuotaWindowCard } from '../../lib/types';
 import {
+  clampPct,
+  computeWindowPaceRemainingPct,
   formatCountdownCompact,
   formatQuotaPct,
   formatResetCountdown,
@@ -66,6 +68,18 @@ export function QuotaKpiStrip({ cards, nowMs }: QuotaKpiStripProps) {
   const tightestTone = kpiMetrics.tightest
     ? quotaRemainingTone(kpiMetrics.tightest.window.remaining_pct)
     : null;
+  const tightestPace = kpiMetrics.tightest
+    ? computeWindowPaceRemainingPct(
+        kpiMetrics.tightest.window.window_secs,
+        kpiMetrics.tightest.window.resets_at,
+        nowMs
+      )
+    : null;
+  const tightestPaceDelta =
+    kpiMetrics.tightest && tightestPace
+      ? tightestPace.remainingPacePct - clampPct(kpiMetrics.tightest.window.remaining_pct)
+      : null;
+
   const soonestCountdown = kpiMetrics.soonest
     ? formatCountdownCompact(kpiMetrics.soonest.window.resets_at)
     : null;
@@ -83,9 +97,98 @@ export function QuotaKpiStrip({ cards, nowMs }: QuotaKpiStripProps) {
 
   return (
     <div class={`kpi-strip ${styles.quotasKpiStrip}`}>
-      <div class="kpi-cell">
+      <div class={`kpi-cell ${styles.quotasKpiPrimary}`}>
+        <div class="kpi-label">最紧缺窗口</div>
+        <div class={styles.quotasKpiValueRow}>
+          <div
+            class={
+              tightestTone
+                ? `kpi-value ${styles.quotasKpiHeroVal} ${toneClass(tightestTone)}`
+                : `kpi-value ${styles.quotasKpiHeroVal}`
+            }
+          >
+            {kpiMetrics.tightest
+              ? `${formatQuotaPct(kpiMetrics.tightest.window.remaining_pct)}%`
+              : '—'}
+          </div>
+          {tightestPace && tightestPaceDelta !== null && (
+            <span
+              class={
+                tightestPace.elapsedPct >= 95
+                  ? `${styles.qcPacePill} ${styles.isTail}`
+                  : tightestPaceDelta > 2
+                    ? tightestPaceDelta > 15
+                      ? `${styles.qcPacePill} ${styles.isDanger}`
+                      : `${styles.qcPacePill} ${styles.isWarn}`
+                    : `${styles.qcPacePill} ${styles.isOk}`
+              }
+            >
+              {tightestPace.elapsedPct >= 95
+                ? '末段释放'
+                : tightestPaceDelta > 2
+                  ? `超前 +${Math.round(tightestPaceDelta)}%`
+                  : '节拍稳健'}
+            </span>
+          )}
+        </div>
+        <div
+          class="kpi-sub"
+          title={
+            kpiMetrics.tightest
+              ? `${kpiMetrics.tightest.card.name} · ${kpiMetrics.tightest.window.label || kpiMetrics.tightest.window.name}`
+              : undefined
+          }
+        >
+          {kpiMetrics.tightest
+            ? `${kpiMetrics.tightest.card.name} · ${kpiMetrics.tightest.window.label || kpiMetrics.tightest.window.name}`
+            : '暂无活跃窗口'}
+        </div>
+      </div>
+
+      <div class={`kpi-cell ${styles.quotasKpiPrimary}`}>
+        <div class="kpi-label">可用余额</div>
+        <div class={`kpi-value ${styles.quotasKpiHeroVal}`}>
+          {kpiMetrics.balanceCards.length === 1
+            ? kpiMetrics.balanceCards[0].balance
+            : kpiMetrics.balanceCards.length}
+          {kpiMetrics.balanceCards.length > 1 && (
+            <span class="kpi-unit">项</span>
+          )}
+        </div>
+        <div class="kpi-sub mono" title={balancePreview || undefined}>
+          {kpiMetrics.balanceCards.length === 0
+            ? '暂无余额上报'
+            : kpiMetrics.balanceCards.length === 1
+              ? kpiMetrics.balanceCards[0].name
+              : balancePreview}
+        </div>
+      </div>
+
+      <div class={`kpi-cell ${styles.quotasKpiSecondary}`}>
+        <div class="kpi-label">最早重置</div>
+        <div
+          class={`kpi-value ${styles.quotasKpiMetaVal}`}
+          title={soonestResetInfo?.fullTitle || undefined}
+        >
+          {soonestCountdown ? soonestCountdown.compact : '—'}
+        </div>
+        <div
+          class="kpi-sub"
+          title={
+            kpiMetrics.soonest
+              ? `${kpiMetrics.soonest.card.name} · ${kpiMetrics.soonest.window.label || kpiMetrics.soonest.window.name}`
+              : undefined
+          }
+        >
+          {kpiMetrics.soonest
+            ? `${kpiMetrics.soonest.card.name} · ${kpiMetrics.soonest.window.label || kpiMetrics.soonest.window.name}`
+            : '暂无倒计时'}
+        </div>
+      </div>
+
+      <div class={`kpi-cell ${styles.quotasKpiSecondary}`}>
         <div class="kpi-label">已配置额度源</div>
-        <div class="kpi-value">
+        <div class={`kpi-value ${styles.quotasKpiMetaVal}`}>
           {kpiMetrics.healthyCount}
           {kpiMetrics.errorCount > 0 && (
             <span class="kpi-unit mono">
@@ -107,74 +210,6 @@ export function QuotaKpiStrip({ cards, nowMs }: QuotaKpiStripProps) {
             : kpiMetrics.errorCount > 0
               ? `${kpiMetrics.healthyCount} 正常 · ${kpiMetrics.errorCount} 异常`
               : '全部运行正常'}
-        </div>
-      </div>
-
-      <div class="kpi-cell">
-        <div class="kpi-label">最紧缺窗口</div>
-        <div
-          class={
-            tightestTone
-              ? `kpi-value ${toneClass(tightestTone)}`
-              : 'kpi-value'
-          }
-        >
-          {kpiMetrics.tightest
-            ? `${formatQuotaPct(kpiMetrics.tightest.window.remaining_pct)}%`
-            : '—'}
-        </div>
-        <div
-          class="kpi-sub"
-          title={
-            kpiMetrics.tightest
-              ? `${kpiMetrics.tightest.card.name} · ${kpiMetrics.tightest.window.label || kpiMetrics.tightest.window.name}`
-              : undefined
-          }
-        >
-          {kpiMetrics.tightest
-            ? `${kpiMetrics.tightest.card.name} · ${kpiMetrics.tightest.window.label || kpiMetrics.tightest.window.name}`
-            : '暂无活跃窗口'}
-        </div>
-      </div>
-
-      <div class="kpi-cell">
-        <div class="kpi-label">最早重置</div>
-        <div
-          class="kpi-value"
-          title={soonestResetInfo?.fullTitle || undefined}
-        >
-          {soonestCountdown ? soonestCountdown.compact : '—'}
-        </div>
-        <div
-          class="kpi-sub"
-          title={
-            kpiMetrics.soonest
-              ? `${kpiMetrics.soonest.card.name} · ${kpiMetrics.soonest.window.label || kpiMetrics.soonest.window.name}`
-              : undefined
-          }
-        >
-          {kpiMetrics.soonest
-            ? `${kpiMetrics.soonest.card.name} · ${kpiMetrics.soonest.window.label || kpiMetrics.soonest.window.name}`
-            : '暂无倒计时'}
-        </div>
-      </div>
-
-      <div class="kpi-cell">
-        <div class="kpi-label">可用余额项</div>
-        <div class="kpi-value">
-          {kpiMetrics.balanceCards.length === 1
-            ? kpiMetrics.balanceCards[0].balance
-            : kpiMetrics.balanceCards.length}
-          {kpiMetrics.balanceCards.length > 1 && (
-            <span class="kpi-unit">项</span>
-          )}
-        </div>
-        <div class="kpi-sub mono" title={balancePreview || undefined}>
-          {kpiMetrics.balanceCards.length === 0
-            ? '暂无余额上报'
-            : kpiMetrics.balanceCards.length === 1
-              ? kpiMetrics.balanceCards[0].name
-              : balancePreview}
         </div>
       </div>
     </div>

@@ -8,9 +8,11 @@ import { PlusIcon, RefreshIcon } from '../../ui/icons';
 import { GroupEditorModal } from './GroupEditorModal';
 import { DecisionLedger, RoutingGroupsFooter } from './GroupSummarySection';
 import { TopologyCanvas } from './TopologyCanvas';
+import { TopologyNodeDrawer } from './TopologyNodeDrawer';
 import {
   type HoverFocus,
   type TopologyScope,
+  type TopologySelectedNode,
   buildRoutingGraph,
   computeRoutingSpotlight,
   findHealthForTarget,
@@ -41,6 +43,8 @@ export function RoutingView({
   const [scope, setScope] = useState<TopologyScope>('active');
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [hoverFocus, setHoverFocus] = useState<HoverFocus | null>(null);
+  const [selectedNode, setSelectedNode] = useState<TopologySelectedNode | null>(null);
+  const [drawerNowMs, setDrawerNowMs] = useState<number>(() => Date.now());
 
   const [showGroupModal, setShowGroupModal] = useState(false);
   const [editingGroup, setEditingGroup] = useState<RoutingGroup | null>(null);
@@ -104,23 +108,39 @@ export function RoutingView({
         : hoverFocus.kind === 'route'
           ? graph.hubRoutes.some((r) => r.id === hoverFocus.routeId)
           : graph.providers.some((p) => p.id === hoverFocus.providerId);
-    if (!stillPresent) {
-      setHoverFocus(null);
-    }
+    if (!stillPresent) setHoverFocus(null);
   }, [hoverFocus, graph.sources, graph.hubRoutes, graph.providers]);
 
-  const spotlight = useMemo(
-    () => computeRoutingSpotlight(hoverFocus, graph),
-    [hoverFocus, graph]
-  );
+  useEffect(() => {
+    if (!selectedNode) return;
+    const stillPresent =
+      selectedNode.kind === 'source'
+        ? graph.sources.some((s) => s.id === selectedNode.sourceId)
+        : graph.providers.some((p) => p.id === selectedNode.providerId);
+    if (!stillPresent) setSelectedNode(null);
+  }, [selectedNode, graph.sources, graph.providers]);
 
+  useEffect(() => {
+    if (!selectedNode) return;
+    setDrawerNowMs(Date.now());
+    const id = window.setInterval(() => setDrawerNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [selectedNode]);
+
+  const effectiveFocus = useMemo<HoverFocus | null>(() => {
+    if (hoverFocus) return hoverFocus;
+    if (!selectedNode) return null;
+    return selectedNode.kind === 'source'
+      ? { kind: 'source', sourceId: selectedNode.sourceId }
+      : { kind: 'provider', providerId: selectedNode.providerId };
+  }, [hoverFocus, selectedNode]);
+
+  const spotlight = useMemo(() => computeRoutingSpotlight(effectiveFocus, graph), [effectiveFocus, graph]);
+
+  const needsOnboarding = providers.length === 0 && groups.length === 0;
   const hasAnyRoutingData =
-    groups.length > 0 || graph.hubRoutes.length > 0 || graph.sources.length > 0;
-
-  const enabledGroupCount = useMemo(
-    () => groups.filter((g) => g.enabled).length,
-    [groups]
-  );
+    !needsOnboarding && (groups.length > 0 || graph.hubRoutes.length > 0 || graph.sources.length > 0);
+  const enabledGroupCount = useMemo(() => groups.filter((g) => g.enabled).length, [groups]);
 
   const memberHealthStats = useMemo(() => {
     const seen = new Map<string, GroupMember>();
@@ -230,7 +250,23 @@ export function RoutingView({
       </div>
 
       {/* Empty State OR Unified Live Routing Topology */}
-      {!hasAnyRoutingData ? (
+      {needsOnboarding ? (
+        <EmptyState
+          title="暂无供应商与路由组"
+          description="先添加上游供应商并配置密钥，再创建路由组以启用多模型调度、配额节拍保持与自动故障转移。"
+          action={
+            <div class="row-wrap" style={{ justifyContent: 'center', gap: '8px' }}>
+              <button type="button" class="btn btn-primary btn-sm" onClick={() => { window.location.hash = '#/providers'; }}>
+                <span>添加供应商</span>
+              </button>
+              <button type="button" class="btn btn-sm" onClick={openNewGroup}>
+                <PlusIcon size={12} />
+                <span>新建路由组</span>
+              </button>
+            </div>
+          }
+        />
+      ) : !hasAnyRoutingData ? (
         <EmptyState
           title="暂无路由组"
           description="创建路由组以编排多供应商模型、配额节拍调度与自动故障转移。"
@@ -243,54 +279,27 @@ export function RoutingView({
         />
       ) : (
         <section class="panel-flat">
-          {/* Clean Single-Row Live Topology Header */}
           <div class={`panel-head ${styles.topoPanelHead}`}>
             <div class={styles.topoHeadLeft}>
               <div class={styles.topoTitleGroup}>
-                <span
-                  class={
-                    autoRefresh
-                      ? `${styles.topoLiveDot} ${styles.isLive}`
-                      : styles.topoLiveDot
-                  }
-                  aria-hidden="true"
-                />
+                <span class={autoRefresh ? `${styles.topoLiveDot} ${styles.isLive}` : styles.topoLiveDot} aria-hidden="true" />
                 <h2 class="section-title">实时拓扑</h2>
               </div>
               <div class="seg-group" role="tablist" aria-label="拓扑范围">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={scope === 'active'}
-                  class={scope === 'active' ? 'seg-btn active' : 'seg-btn'}
-                  onClick={() => setScope('active')}
-                >
+                <button type="button" role="tab" aria-selected={scope === 'active'} class={scope === 'active' ? 'seg-btn active' : 'seg-btn'} onClick={() => setScope('active')}>
                   实际使用
                 </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={scope === 'all'}
-                  class={scope === 'all' ? 'seg-btn active' : 'seg-btn'}
-                  onClick={() => setScope('all')}
-                >
+                <button type="button" role="tab" aria-selected={scope === 'all'} class={scope === 'all' ? 'seg-btn active' : 'seg-btn'} onClick={() => setScope('all')}>
                   全部编排
                 </button>
               </div>
             </div>
-
             <div class={styles.topoHeadRight}>
               <span class={`${styles.topoSummary} mono`}>
                 {graph.providers.length} 供应商 · {graph.activeEdgeCount} 条活跃链路
               </span>
               <label class="switch" title="标签页可见时每 5 秒自动轮询">
-                <input
-                  type="checkbox"
-                  checked={autoRefresh}
-                  onChange={(e) =>
-                    setAutoRefresh((e.currentTarget as HTMLInputElement).checked)
-                  }
-                />
+                <input type="checkbox" checked={autoRefresh} onChange={(e) => setAutoRefresh((e.currentTarget as HTMLInputElement).checked)} />
                 <span class="switch-track" />
                 <span class="switch-label mono">5s</span>
               </label>
@@ -312,8 +321,11 @@ export function RoutingView({
             animRightEdges={animRightEdges}
             spotlight={spotlight}
             burstKeys={burstKeys}
+            selectedNode={selectedNode}
             onHoverFocus={setHoverFocus}
             onEditGroup={openEditGroup}
+            onSelectSource={(src) => setSelectedNode({ kind: 'source', sourceId: src.id })}
+            onSelectProvider={(prov) => setSelectedNode({ kind: 'provider', providerId: prov.id })}
             onShowAllScope={() => setScope('all')}
           />
 
@@ -333,6 +345,23 @@ export function RoutingView({
         groups={groups}
         providers={providers}
       />
+
+      {selectedNode && (
+        <TopologyNodeDrawer
+          selectedNode={selectedNode}
+          graph={graph}
+          groups={groups}
+          providers={providers}
+          agents={agents}
+          healthList={healthList}
+          quotas={quotas}
+          decisions={decisions}
+          usageRecent={usageRecent}
+          nowMs={Math.max(liveNowMs, drawerNowMs)}
+          onClose={() => setSelectedNode(null)}
+          onEditGroup={openEditGroup}
+        />
+      )}
 
       {/* Create / Edit Group Modal */}
       {showGroupModal && (

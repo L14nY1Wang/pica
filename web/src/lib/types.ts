@@ -649,6 +649,17 @@ export interface PluginAuthStatus {
   accounts?: PluginAccountSummary[] | null;
 }
 
+export interface PluginManifest {
+  id: string;
+  name: string;
+  version: string;
+  protocol_version: number;
+  providers: string[];
+  supports_quota: boolean;
+  supports_login: boolean;
+  supports_http_fetch?: boolean;
+}
+
 export interface PluginLoginRequest {
   mode?: 'add' | 'default';
   action?: 'add' | 'use' | 'remove' | 'checkin';
@@ -657,18 +668,60 @@ export interface PluginLoginRequest {
   force?: boolean;
   force_new?: boolean;
   make_active?: boolean;
+  api_key?: string;
+  code?: string;
+  method_index?: number;
 }
 
 export interface PluginProbeResponse {
-  manifest: Record<string, unknown>;
+  manifest: PluginManifest;
   auth_status: PluginAuthStatus | string;
 }
 
 export interface PluginLoginResponse {
   ok: boolean;
-  manifest: Record<string, unknown>;
+  manifest: PluginManifest;
   auth_status: PluginAuthStatus;
   latency_ms: number;
+}
+
+export interface PluginQuotasResponse {
+  updated: number;
+  quotas: QuotaSignal[];
+}
+
+export interface PluginModel {
+  id: string;
+  display_name: string;
+  context_window?: number;
+  max_output_tokens?: number;
+  supports_vision?: boolean;
+  supports_reasoning?: boolean;
+  reasoning_levels?: string[];
+}
+
+export interface PluginModelsResponse {
+  models: PluginModel[];
+}
+
+export interface ConfigExportBundle {
+  version: number;
+  exported_at: string;
+  config: Record<string, unknown>;
+}
+
+export interface ConfigImportRequest {
+  version?: number;
+  exported_at?: string;
+  config: Record<string, unknown>;
+}
+
+export interface ConfigImportResponse {
+  ok?: boolean;
+  imported?: boolean;
+  providers_count?: number;
+  groups_count?: number;
+  plugins_count?: number;
 }
 
 export interface DoctorCheck {

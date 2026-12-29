@@ -5,6 +5,9 @@ import type {
   ClientKeyCreated,
   ClientKeyUpdateRequest,
   ClientKeyWithUsage,
+  ConfigExportBundle,
+  ConfigImportRequest,
+  ConfigImportResponse,
   DeclarativeAgentManifest,
   DoctorResponse,
   FetchModelsResponse,
@@ -16,7 +19,9 @@ import type {
   PluginEntry,
   PluginLoginRequest,
   PluginLoginResponse,
+  PluginModelsResponse,
   PluginProbeResponse,
+  PluginQuotasResponse,
   PluginUpdateRequest,
   Profile,
   ProviderConfig,
@@ -440,10 +445,16 @@ export const api = {
     apiFetch<unknown>(`/api/client-keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   plugins: (signal?: AbortSignal) => apiFetch<PluginEntry[]>('/api/plugins', { signal }),
+  createPlugin: (entry: PluginEntry) =>
+    apiFetch<PluginEntry>('/api/plugins', { method: 'POST', body: entry }),
   updatePlugin: (id: string, payload: boolean | PluginUpdateRequest) =>
     apiFetch<PluginEntry>(`/api/plugins/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: typeof payload === 'boolean' ? { enabled: payload } : payload,
+    }),
+  deletePlugin: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/plugins/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     }),
   probePlugin: (id: string) =>
     apiFetch<PluginProbeResponse>(`/api/plugins/${encodeURIComponent(id)}/probe`, {
@@ -453,5 +464,23 @@ export const api = {
     apiFetch<PluginLoginResponse>(`/api/plugins/${encodeURIComponent(id)}/login`, {
       method: 'POST',
       ...(body ? { body } : {}),
+    }),
+  refreshPluginQuotas: (id: string) =>
+    apiFetch<PluginQuotasResponse>(
+      `/api/plugins/${encodeURIComponent(id)}/refresh-quotas`,
+      { method: 'POST' }
+    ),
+  pluginModels: (id: string, params?: Record<string, unknown>) =>
+    apiFetch<PluginModelsResponse>(`/api/plugins/${encodeURIComponent(id)}/models`, {
+      method: 'POST',
+      ...(params ? { body: params } : {}),
+    }),
+
+  exportConfig: (signal?: AbortSignal) =>
+    apiFetch<ConfigExportBundle>('/api/config/export', { signal }),
+  importConfig: (payload: ConfigImportRequest) =>
+    apiFetch<ConfigImportResponse>('/api/config/import', {
+      method: 'POST',
+      body: payload,
     }),
 };
