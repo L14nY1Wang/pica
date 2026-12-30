@@ -24,3 +24,8 @@ auto-includes = false
 include = ["README.md", "LICENSE"]
 # Whether to install an updater program
 install-updater = false
+
+# Route macOS ARM64 release builds to an on-demand local Apple Silicon self-hosted runner
+# (GitHub's free macos-15 ARM64 queue is heavily congested; x86_64-apple-darwin stays on fast macos-15-intel)
+[dist.github-custom-runners]
+aarch64-apple-darwin = "pica-mac-arm64"
