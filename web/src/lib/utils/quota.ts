@@ -1,6 +1,14 @@
 import type { QuotaWindowCard } from '../types.ts';
 import { formatFullLocalDateTime, formatNumber, formatTokens } from './format.ts';
 
+export const MULTI_ACCOUNT_POOL_LABEL = '分账号明细';
+export const MULTI_KEY_POOL_LABEL = '分 Key 明细';
+
+export function isMemberBreakdownPool(pool: string | undefined | null): boolean {
+  const trimmed = (pool || '').trim();
+  return trimmed === MULTI_ACCOUNT_POOL_LABEL || trimmed === MULTI_KEY_POOL_LABEL;
+}
+
 /**
  * Semantic quota tone aligned with design spec:
  * emerald > 40%, amber 15-40%, coral < 15%.
@@ -164,29 +172,257 @@ function formatCompactAmountValue(v: number): string {
   return Number(v.toFixed(2)).toString();
 }
 
+function formatScaledAmount(v: number, scaleRef: number, unit: string): string {
+  const safe = Number.isFinite(v) ? Math.max(0, v) : 0;
+  if (unit === 'USD' || unit === '$') return `$${formatCompactAmountValue(safe)}`;
+  if (unit === 'CNY' || unit === '¥') return `¥${formatCompactAmountValue(safe)}`;
+  if (scaleRef >= 10_000) return formatTokens(safe);
+  return formatCompactAmountValue(safe);
+}
+
+function unitSuffix(unit: string): string {
+  if (!unit || unit === 'USD' || unit === '$' || unit === 'CNY' || unit === '¥') {
+    return '';
+  }
+  return ` ${unit}`;
+}
+
 export function formatQuotaAmount(
   w: Pick<QuotaWindowCard, 'display' | 'amount_used' | 'amount_limit' | 'unit'>
 ): string | null {
   if (w.display && w.display.trim()) return w.display.trim();
   const unit = (w.unit || '').trim();
   if (w.amount_used != null && w.amount_limit != null) {
-    if (unit === 'USD' || unit === '$') {
-      return `$${formatCompactAmountValue(w.amount_used)} / $${formatCompactAmountValue(w.amount_limit)}`;
-    }
-    if (unit === 'CNY' || unit === '¥') {
-      return `¥${formatCompactAmountValue(w.amount_used)} / ¥${formatCompactAmountValue(w.amount_limit)}`;
-    }
-    if (w.amount_limit >= 10_000) {
-      return `${formatTokens(w.amount_used)} / ${formatTokens(w.amount_limit)}${unit ? ` ${unit}` : ''}`;
-    }
-    return `${formatCompactAmountValue(w.amount_used)} / ${formatCompactAmountValue(w.amount_limit)}${unit ? ` ${unit}` : ''}`;
+    const usedStr = formatScaledAmount(w.amount_used, w.amount_limit, unit);
+    const limitStr = formatScaledAmount(w.amount_limit, w.amount_limit, unit);
+    return `${usedStr} / ${limitStr}${unitSuffix(unit)}`;
   }
   if (w.amount_used != null) {
-    if (unit === 'USD' || unit === '$') return `$${formatCompactAmountValue(w.amount_used)}`;
-    if (unit === 'CNY' || unit === '¥') return `¥${formatCompactAmountValue(w.amount_used)}`;
-    return `${formatCompactAmountValue(w.amount_used)}${unit ? ` ${unit}` : ''}`;
+    const usedStr = formatScaledAmount(w.amount_used, w.amount_used, unit);
+    return `${usedStr}${unitSuffix(unit)}`;
   }
   return null;
+}
+
+export function formatQuotaRemainingAmount(
+  w: Pick<QuotaWindowCard, 'amount_used' | 'amount_limit' | 'unit'>
+): string | null {
+  if (
+    w.amount_used == null ||
+    w.amount_limit == null ||
+    !Number.isFinite(w.amount_used) ||
+    !Number.isFinite(w.amount_limit) ||
+    w.amount_limit <= 0
+  ) {
+    return null;
+  }
+  const unit = (w.unit || '').trim();
+  const remaining = Math.max(0, w.amount_limit - w.amount_used);
+  const remStr = formatScaledAmount(remaining, w.amount_limit, unit);
+  const limStr = formatScaledAmount(w.amount_limit, w.amount_limit, unit);
+  return `余 ${remStr} / ${limStr}${unitSuffix(unit)}`;
+}
+
+// ---------- Full-Window Quota Forecast ----------
+
+export type QuotaForecastStatus =
+  | 'exhausted'
+  | 'idle'
+  | 'warming'
+  | 'safe'
+  | 'tight'
+  | 'overrun';
+
+export interface QuotaWindowForecast {
+  status: QuotaForecastStatus;
+  tone: 'ok' | 'warn' | 'danger' | 'muted';
+  elapsedPct: number;
+  remainingSec: number;
+  elapsedSec: number;
+  projectedUsedPct: number;
+  projectedRemainingPct: number;
+  projectedUsedAmount: number | null;
+  projectedRemainingAmount: number | null;
+  secsUntilExhaust: number | null;
+  headline: string;
+  detail: string;
+  shortBadge: string;
+  title: string;
+}
+
+function formatForecastDuration(secs: number): string {
+  if (!Number.isFinite(secs) || secs <= 0) return '<1 分钟';
+  if (secs < 60) return '<1 分钟';
+  if (secs < 3600) {
+    return `${Math.max(1, Math.round(secs / 60))} 分钟`;
+  }
+  if (secs < 86_400) {
+    const hrs = Math.floor(secs / 3600);
+    const mins = Math.floor((secs % 3600) / 60);
+    return mins > 0 ? `${hrs} 小时 ${mins} 分钟` : `${hrs} 小时`;
+  }
+  const days = Math.floor(secs / 86_400);
+  const remHrs = Math.floor((secs % 86_400) / 3600);
+  return remHrs > 0 ? `${days} 天 ${remHrs} 小时` : `${days} 天`;
+}
+
+/**
+ * Projects end-of-window quota consumption and surplus (or time-to-exhaustion)
+ * linearly from elapsed window fraction and current consumption.
+ */
+export function computeWindowQuotaForecast(
+  w: Pick<
+    QuotaWindowCard,
+    'used_pct' | 'remaining_pct' | 'window_secs' | 'resets_at' | 'amount_used' | 'amount_limit' | 'unit'
+  >,
+  nowMs: number = Date.now()
+): QuotaWindowForecast | null {
+  if (!w.window_secs || !Number.isFinite(w.window_secs) || w.window_secs <= 0) {
+    return null;
+  }
+  if (!w.resets_at) return null;
+  const targetMs = Date.parse(w.resets_at);
+  if (!Number.isFinite(targetMs)) return null;
+
+  const remainingSec = (targetMs - nowMs) / 1000;
+  if (remainingSec <= 0) return null;
+
+  const remainingRatio = Math.max(0, Math.min(1, remainingSec / w.window_secs));
+  const elapsedRatio = Math.max(0, Math.min(1, 1 - remainingRatio));
+  const elapsedSec = elapsedRatio * w.window_secs;
+  const elapsedPct = clampPct(elapsedRatio * 100);
+
+  const usedPct = clampPct(
+    Number.isFinite(w.used_pct) ? w.used_pct : 100 - clampPct(w.remaining_pct)
+  );
+  const remPct = clampPct(100 - usedPct);
+
+  const limit =
+    w.amount_limit != null && Number.isFinite(w.amount_limit) && w.amount_limit > 0
+      ? w.amount_limit
+      : null;
+  const unit = (w.unit || '').trim();
+  const fmtAmt = (val: number) =>
+    limit != null ? `${formatScaledAmount(val, limit, unit)}${unitSuffix(unit)}` : '';
+
+  if (usedPct >= 99.95) {
+    return {
+      status: 'exhausted',
+      tone: 'danger',
+      elapsedPct,
+      remainingSec,
+      elapsedSec,
+      projectedUsedPct: 100,
+      projectedRemainingPct: 0,
+      projectedUsedAmount: limit,
+      projectedRemainingAmount: limit != null ? 0 : null,
+      secsUntilExhaust: 0,
+      headline: '本窗口已耗尽',
+      detail: `${formatForecastDuration(remainingSec)}后重置恢复`,
+      shortBadge: '已耗尽',
+      title: `当前窗口额度已用尽，预计 ${formatForecastDuration(remainingSec)} 后重置。`,
+    };
+  }
+
+  if (usedPct <= 0.01) {
+    const surplusAmt = limit != null ? `（${fmtAmt(limit)}）` : '';
+    return {
+      status: 'idle',
+      tone: 'ok',
+      elapsedPct,
+      remainingSec,
+      elapsedSec,
+      projectedUsedPct: 0,
+      projectedRemainingPct: 100,
+      projectedUsedAmount: limit != null ? 0 : null,
+      projectedRemainingAmount: limit,
+      secsUntilExhaust: null,
+      headline: '整窗暂无消耗',
+      detail: `预计结余 100%${surplusAmt}`,
+      shortBadge: '预计结余 100%',
+      title: `窗口已走过 ${formatQuotaPct(elapsedPct)}%，尚无额度消耗，按当前速率重置前预计结余 100%${surplusAmt}。`,
+    };
+  }
+
+  if (elapsedPct < 3) {
+    return {
+      status: 'warming',
+      tone: 'muted',
+      elapsedPct,
+      remainingSec,
+      elapsedSec,
+      projectedUsedPct: usedPct,
+      projectedRemainingPct: remPct,
+      projectedUsedAmount: limit != null ? (limit * usedPct) / 100 : null,
+      projectedRemainingAmount: limit != null ? (limit * remPct) / 100 : null,
+      secsUntilExhaust: null,
+      headline: '窗口初期 · 采样中',
+      detail: `已过 ${elapsedPct.toFixed(1)}%，稍后推算整窗用量`,
+      shortBadge: '采样中',
+      title: `当前窗口仅走过 ${elapsedPct.toFixed(1)}%，样本时间过短，避免线性放大误差。`,
+    };
+  }
+
+  const projectedUsedPct = usedPct / elapsedRatio;
+  if (projectedUsedPct <= 100) {
+    const projectedRemainingPct = clampPct(100 - projectedUsedPct);
+    const projectedUsedAmount = limit != null ? (limit * projectedUsedPct) / 100 : null;
+    const projectedRemainingAmount =
+      limit != null && projectedUsedAmount != null
+        ? Math.max(0, limit - projectedUsedAmount)
+        : null;
+    const status: QuotaForecastStatus = projectedUsedPct >= 85 ? 'tight' : 'safe';
+    const tone: 'ok' | 'warn' = status === 'tight' ? 'warn' : 'ok';
+    const usedAmtText =
+      projectedUsedAmount != null ? `（约 ${fmtAmt(projectedUsedAmount)}）` : '';
+    const remAmtText =
+      projectedRemainingAmount != null ? `（约 ${fmtAmt(projectedRemainingAmount)}）` : '';
+
+    return {
+      status,
+      tone,
+      elapsedPct,
+      remainingSec,
+      elapsedSec,
+      projectedUsedPct,
+      projectedRemainingPct,
+      projectedUsedAmount,
+      projectedRemainingAmount,
+      secsUntilExhaust: null,
+      headline: `预计整窗消耗 ${formatQuotaPct(projectedUsedPct)}%${usedAmtText}`,
+      detail: `预计结余 ${formatQuotaPct(projectedRemainingPct)}%${remAmtText}`,
+      shortBadge: `整窗预计用 ${formatQuotaPct(projectedUsedPct)}%`,
+      title: `窗口已走过 ${formatQuotaPct(elapsedPct)}%（当前已用 ${formatQuotaPct(usedPct)}%），按当前平均速率线性推算：至重置时预计累计消耗 ${formatQuotaPct(projectedUsedPct)}%${usedAmtText}，结余 ${formatQuotaPct(projectedRemainingPct)}%${remAmtText}。`,
+    };
+  }
+
+  // Overrun: current burn pace will exhaust the window before reset.
+  const burnPctPerSec = usedPct / elapsedSec;
+  const secsUntilExhaust = Math.max(1, remPct / burnPctPerSec);
+  const projectedUsedAmount = limit != null ? (limit * projectedUsedPct) / 100 : null;
+  const tone: 'warn' | 'danger' =
+    projectedUsedPct >= 120 || secsUntilExhaust < 6 * 3600 ? 'danger' : 'warn';
+  const durationText = formatForecastDuration(secsUntilExhaust);
+  const demandAmtText =
+    projectedUsedAmount != null ? `（约 ${fmtAmt(projectedUsedAmount)}）` : '';
+  const demandPctInt = Math.round(projectedUsedPct);
+
+  return {
+    status: 'overrun',
+    tone,
+    elapsedPct,
+    remainingSec,
+    elapsedSec,
+    projectedUsedPct,
+    projectedRemainingPct: 0,
+    projectedUsedAmount,
+    projectedRemainingAmount: limit != null ? 0 : null,
+    secsUntilExhaust,
+    headline: `预计约 ${durationText} 后耗尽`,
+    detail: `按当前速率整窗需 ${demandPctInt}%${demandAmtText}`,
+    shortBadge: `约 ${durationText} 耗尽`,
+    title: `消耗速率超过时间进度（窗口已走过 ${formatQuotaPct(elapsedPct)}%，已用 ${formatQuotaPct(usedPct)}%），按当前平均速率约 ${durationText} 后将耗尽本窗口，完整周期预计需求 ${demandPctInt}%${demandAmtText}。`,
+  };
 }
 
 export function groupQuotaWindows(

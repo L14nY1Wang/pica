@@ -4,15 +4,18 @@ import {
   actionDotTone,
   buildRestartRedirectUrl,
   computeWindowPaceRemainingPct,
+  computeWindowQuotaForecast,
   fmtCount,
   formatClockTime,
   formatContextWindow,
   formatQuotaAmount,
   formatQuotaPct,
+  formatQuotaRemainingAmount,
   formatResetCountdown,
   formatSubscriptionDate,
   formatTokenSize,
   groupQuotaWindows,
+  isMemberBreakdownPool,
   isoToLocalDateInput,
   localDateEndOfDayIso,
   normalizeProviderKeys,
@@ -508,4 +511,149 @@ test('quota helpers handle 0%/100%/skewed/expired windows and USD-only amounts',
 
   // USD-only without limit
   assert.equal(formatQuotaAmount({ amount_used: 12.5, unit: 'USD' }), '$12.5');
+});
+
+test('computeWindowQuotaForecast projects safe, tight, overrun, idle, warming, and exhausted windows', () => {
+  const nowMs = Date.parse('2026-12-30T02:00:00Z');
+  const monthSecs = 31 * 86_400; // Dec 2026
+  const decEnd = '2026-12-31T15:59:59Z'; // ~38h remaining -> ~94.9% elapsed
+
+  // Safe multi-account WorkBuddy pool (~40% used at 94.9% elapsed -> ~42.1% projected used)
+  const wbForecast = computeWindowQuotaForecast(
+    {
+      used_pct: 39.95,
+      remaining_pct: 60.05,
+      window_secs: monthSecs,
+      resets_at: decEnd,
+      amount_used: 4832.2,
+      amount_limit: 12097,
+      unit: 'credits',
+    },
+    nowMs
+  );
+  assert.ok(wbForecast);
+  assert.equal(wbForecast.status, 'safe');
+  assert.equal(wbForecast.tone, 'ok');
+  assert.ok(wbForecast.projectedUsedPct > 41 && wbForecast.projectedUsedPct < 43);
+  assert.ok(wbForecast.projectedRemainingPct > 57 && wbForecast.projectedRemainingPct < 59);
+  assert.match(wbForecast.headline, /预计整窗消耗/);
+  assert.match(wbForecast.headline, /5\.1K credits/);
+  assert.match(wbForecast.detail, /预计结余/);
+
+  // Tight window (85%–100% projected usage)
+  const weekSecs = 7 * 86_400;
+  const halfWeekLater = new Date(nowMs + (weekSecs / 2) * 1000).toISOString();
+  const tight = computeWindowQuotaForecast(
+    {
+      used_pct: 45,
+      remaining_pct: 55,
+      window_secs: weekSecs,
+      resets_at: halfWeekLater,
+    },
+    nowMs
+  );
+  assert.ok(tight);
+  assert.equal(tight.status, 'tight');
+  assert.equal(tight.tone, 'warn');
+  assert.equal(Math.round(tight.projectedUsedPct), 90);
+  assert.equal(Math.round(tight.projectedRemainingPct), 10);
+
+  // Overrun window (60% used at 40% elapsed -> 150% demand, exhausts before reset)
+  const sixtyPctRemLater = new Date(nowMs + weekSecs * 0.6 * 1000).toISOString();
+  const overrun = computeWindowQuotaForecast(
+    {
+      used_pct: 60,
+      remaining_pct: 40,
+      window_secs: weekSecs,
+      resets_at: sixtyPctRemLater,
+      amount_used: 60_000_000,
+      amount_limit: 100_000_000,
+      unit: 'credits',
+    },
+    nowMs
+  );
+  assert.ok(overrun);
+  assert.equal(overrun.status, 'overrun');
+  assert.equal(overrun.tone, 'danger');
+  assert.equal(Math.round(overrun.projectedUsedPct), 150);
+  assert.ok(overrun.secsUntilExhaust && overrun.secsUntilExhaust < weekSecs * 0.6);
+  assert.match(overrun.headline, /预计约 .* 后耗尽/);
+  assert.match(overrun.detail, /150%/);
+
+  // Warming (<3% elapsed) avoids noisy early extrapolation
+  const justStarted = new Date(nowMs + weekSecs * 0.99 * 1000).toISOString();
+  const warming = computeWindowQuotaForecast(
+    {
+      used_pct: 5,
+      remaining_pct: 95,
+      window_secs: weekSecs,
+      resets_at: justStarted,
+    },
+    nowMs
+  );
+  assert.ok(warming);
+  assert.equal(warming.status, 'warming');
+  assert.equal(warming.tone, 'muted');
+
+  // Idle (0% used)
+  const idle = computeWindowQuotaForecast(
+    {
+      used_pct: 0,
+      remaining_pct: 100,
+      window_secs: weekSecs,
+      resets_at: halfWeekLater,
+      amount_used: 0,
+      amount_limit: 1000,
+      unit: 'credits',
+    },
+    nowMs
+  );
+  assert.ok(idle);
+  assert.equal(idle.status, 'idle');
+  assert.equal(idle.tone, 'ok');
+  assert.match(idle.detail, /1,000 credits/);
+
+  // Exhausted (100% used)
+  const exhausted = computeWindowQuotaForecast(
+    {
+      used_pct: 100,
+      remaining_pct: 0,
+      window_secs: weekSecs,
+      resets_at: halfWeekLater,
+    },
+    nowMs
+  );
+  assert.ok(exhausted);
+  assert.equal(exhausted.status, 'exhausted');
+  assert.equal(exhausted.tone, 'danger');
+
+  // Missing window_secs or expired resets_at -> null
+  assert.equal(
+    computeWindowQuotaForecast({ used_pct: 20, remaining_pct: 80, resets_at: halfWeekLater }, nowMs),
+    null
+  );
+  assert.equal(
+    computeWindowQuotaForecast(
+      { used_pct: 20, remaining_pct: 80, window_secs: weekSecs, resets_at: new Date(nowMs - 1000).toISOString() },
+      nowMs
+    ),
+    null
+  );
+
+  // Remaining amount & breakdown pool helpers
+  assert.equal(
+    formatQuotaRemainingAmount({ amount_used: 4832.2, amount_limit: 12097, unit: 'credits' }),
+    '余 7.3K / 12.1K credits'
+  );
+  assert.equal(
+    formatQuotaRemainingAmount({ amount_used: 103.16, amount_limit: 890, unit: 'credits' }),
+    '余 786.84 / 890 credits'
+  );
+  assert.equal(
+    formatQuotaRemainingAmount({ amount_used: 6_390_000, amount_limit: 100_000_000, unit: 'credits' }),
+    '余 93.61M / 100.00M credits'
+  );
+  assert.equal(isMemberBreakdownPool('分账号明细'), true);
+  assert.equal(isMemberBreakdownPool('分 Key 明细'), true);
+  assert.equal(isMemberBreakdownPool('Gemini Models'), false);
 });

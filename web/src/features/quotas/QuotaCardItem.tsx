@@ -1,9 +1,12 @@
 import type { QuotaCard } from '../../lib/types';
 import {
   clampPct,
+  computeWindowQuotaForecast,
   formatQuotaPct,
+  formatQuotaRemainingAmount,
   formatRelativeTime,
   formatSubscriptionDate,
+  isMemberBreakdownPool,
   quotaRemainingTone,
 } from '../../lib/utils/index.ts';
 import { ProviderBrandIcon, RefreshIcon } from '../../ui/icons';
@@ -39,13 +42,30 @@ export function QuotaCardItem({
   const kindText = KIND_LABELS[card.kind] || card.kind;
 
   // Highlight lowest primary remaining percentage when card has no USD/CNY balance hero
+  const primaryWindows = windows.filter(
+    (w) => !w.aside && Number.isFinite(w.remaining_pct)
+  );
   const primaryWindow = !hasBalance
-    ? windows
-        .filter((w) => !w.aside && Number.isFinite(w.remaining_pct))
-        .sort((a, b) => a.remaining_pct - b.remaining_pct)[0]
+    ? [...primaryWindows].sort((a, b) => a.remaining_pct - b.remaining_pct)[0]
     : undefined;
   const primaryRem = primaryWindow ? clampPct(primaryWindow.remaining_pct) : null;
   const primaryTone = primaryRem !== null ? quotaRemainingTone(primaryRem) : null;
+  const primaryRemAmount = primaryWindow
+    ? formatQuotaRemainingAmount(primaryWindow)
+    : null;
+  const primaryForecast = primaryWindow
+    ? computeWindowQuotaForecast(primaryWindow, nowMs)
+    : null;
+  const isMultiMemberPool = windows.some((w) => isMemberBreakdownPool(w.pool));
+
+  const forecastToneClass =
+    primaryForecast?.tone === 'ok'
+      ? styles.toneOk
+      : primaryForecast?.tone === 'warn'
+        ? styles.toneWarn
+        : primaryForecast?.tone === 'danger'
+          ? styles.toneDanger
+          : styles.toneMuted;
 
   const cardCls = [
     styles.quotaCard,
@@ -128,29 +148,64 @@ export function QuotaCardItem({
         primaryRem !== null && (
           <div class={styles.qcHeroSummary}>
             <div class={styles.qcHeroLabel}>
-              主窗口余量 · {primaryWindow.label || primaryWindow.name}
+              {isMultiMemberPool ? '整池余量' : '主窗口余量'} ·{' '}
+              {primaryWindow.label || primaryWindow.name}
             </div>
-            <div
-              class={
-                primaryTone
-                  ? `${styles.qcBalanceVal} mono tabular ${
-                      primaryTone === 'ok'
-                        ? styles.toneOk
-                        : primaryTone === 'warn'
-                          ? styles.toneWarn
-                          : styles.toneDanger
-                    }`
-                  : `${styles.qcBalanceVal} mono tabular`
-              }
-            >
-              {formatQuotaPct(primaryRem)}%
+            <div class={styles.qcHeroValRow}>
+              <div
+                class={
+                  primaryTone
+                    ? `${styles.qcBalanceVal} mono tabular ${
+                        primaryTone === 'ok'
+                          ? styles.toneOk
+                          : primaryTone === 'warn'
+                            ? styles.toneWarn
+                            : styles.toneDanger
+                      }`
+                    : `${styles.qcBalanceVal} mono tabular`
+                }
+              >
+                {formatQuotaPct(primaryRem)}%
+              </div>
+              {primaryRemAmount && (
+                <span
+                  class={`${styles.qcHeroAmount} mono tabular`}
+                  title={primaryRemAmount}
+                >
+                  {primaryRemAmount}
+                </span>
+              )}
             </div>
+            {primaryForecast && (
+              <div
+                class={styles.qcForecastRow}
+                title={primaryForecast.title}
+              >
+                <span class={styles.qcForecastTag}>整窗预估</span>
+                <div class={styles.qcForecastBody}>
+                  <span
+                    class={`${styles.qcForecastHeadline} ${forecastToneClass}`}
+                  >
+                    {primaryForecast.headline}
+                  </span>
+                  <span class={`${styles.qcForecastDetail} mono tabular`}>
+                    {primaryForecast.detail}
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
         )
       )}
 
       {/* Quota Windows */}
-      {hasWindows && <QuotaWindowList windows={windows} nowMs={nowMs} />}
+      {hasWindows && (
+        <QuotaWindowList
+          windows={windows}
+          nowMs={nowMs}
+          primaryResetsAt={primaryWindow?.resets_at}
+        />
+      )}
 
       {/* Error Banner */}
       {card.error && (

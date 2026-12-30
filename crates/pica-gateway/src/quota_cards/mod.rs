@@ -23,7 +23,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
+use futures_util::future::join_all;
 use pica_core::{AppConfig, ProviderConfig, ProviderKeyEntry, ProviderKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -45,6 +46,9 @@ use crate::transport::sanitize_reqwest_error;
 
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_QUOTA_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_PLAN_KEYS: usize = 8;
+pub(super) const MULTI_ACCOUNT_POOL_LABEL: &str = "分账号明细";
+pub(super) const MULTI_KEY_POOL_LABEL: &str = "分 Key 明细";
 
 // ---------- Public Data Structures ----------
 
@@ -508,18 +512,34 @@ fn merge_with_live_gateway_cards(
         .iter()
         .filter(|c| c.kind == "plan" && c.error.is_none() && !c.windows.is_empty())
     {
-        let first_key_ref = config.find_provider(&card.provider_id).and_then(|p| {
-            p.effective_keys()
-                .into_iter()
-                .find(|k| k.enabled && !k.key_ref.is_empty())
-                .map(|k| k.key_ref)
-        });
+        let is_multi_key_card = card
+            .windows
+            .iter()
+            .any(|w| w.pool.as_deref() == Some(MULTI_KEY_POOL_LABEL));
+        let key_refs: Vec<Option<String>> = config
+            .find_provider(&card.provider_id)
+            .map(|p| {
+                let iter = p
+                    .effective_keys()
+                    .into_iter()
+                    .filter(|k| k.enabled && !k.key_ref.is_empty())
+                    .map(|k| Some(k.key_ref));
+                if is_multi_key_card {
+                    iter.take(MAX_PLAN_KEYS).collect()
+                } else {
+                    iter.take(1).collect()
+                }
+            })
+            .unwrap_or_default();
+        let covered_refs: Vec<Option<String>> = if key_refs.is_empty() {
+            vec![None]
+        } else {
+            key_refs
+        };
         for w in card.windows.iter().filter(|w| !w.aside) {
-            covered_plan_signals.insert((
-                card.provider_id.clone(),
-                first_key_ref.clone(),
-                w.name.clone(),
-            ));
+            for kr in &covered_refs {
+                covered_plan_signals.insert((card.provider_id.clone(), kr.clone(), w.name.clone()));
+            }
         }
     }
 
@@ -577,6 +597,30 @@ pub(super) async fn resolve_provider_first_key(
         return None;
     }
     Some((entry, secret))
+}
+
+pub(super) async fn resolve_provider_enabled_keys(
+    state: &GatewayState,
+    provider: &ProviderConfig,
+    max_keys: usize,
+) -> Vec<(ProviderKeyEntry, Zeroizing<String>)> {
+    let entries: Vec<ProviderKeyEntry> = provider
+        .effective_keys()
+        .into_iter()
+        .filter(|k| k.enabled && !k.key_ref.is_empty())
+        .take(max_keys.max(1))
+        .collect();
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let futures = entries.into_iter().map(|entry| async move {
+        let secret = state.secret_get_async(entry.key_ref.clone()).await.ok()??;
+        if secret.trim().is_empty() {
+            return None;
+        }
+        Some((entry, secret))
+    });
+    join_all(futures).await.into_iter().flatten().collect()
 }
 
 pub(super) async fn send_json_request(
@@ -778,6 +822,66 @@ pub(super) fn infer_window_secs(window_name: &str) -> Option<u64> {
     }
 }
 
+/// Infers `window_secs` from `window_name` first, then falls back to detecting calendar-month
+/// reset boundaries (e.g. `2026-12-31T15:59:59Z` = month-end in UTC+8, or `2027-01-01T00:00:00Z`)
+/// so monthly credit pools without an explicit duration still get accurate pace markers & forecasts.
+pub(super) fn infer_window_secs_with_reset(
+    window_name: &str,
+    resets_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<u64> {
+    if let Some(secs) = infer_window_secs(window_name) {
+        return Some(secs);
+    }
+    let lower = window_name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "requests" | "rpm" | "tokens" | "tpm" | "retry_after" | "cooldown"
+    ) {
+        return None;
+    }
+    let reset = resets_at?;
+    let remaining_secs = (reset - now).num_seconds();
+    if remaining_secs <= 0 {
+        return None;
+    }
+    calendar_month_window_secs(reset, remaining_secs as u64)
+}
+
+fn calendar_month_window_secs(reset: DateTime<Utc>, remaining_secs: u64) -> Option<u64> {
+    // Check both exact midnight (`00:00:00`) and end-of-day (`23:59:59`, i.e. +1s = next midnight).
+    let candidates = [reset, reset + chrono::Duration::seconds(1)];
+    const TZ_OFFSETS: [i64; 27] = [
+        0, 8, -5, -8, 9, 1, -4, -7, 2, 3, -3, 4, 5, 6, 7, 10, 11, 12, -1, -2, -6, -9, -10, -11,
+        -12, 13, 14,
+    ];
+    for cand in candidates {
+        if cand.minute() != 0 || cand.second() != 0 {
+            continue;
+        }
+        for offset_h in TZ_OFFSETS {
+            let shifted = cand + chrono::Duration::hours(offset_h);
+            if shifted.day() == 1 && shifted.hour() == 0 {
+                let (prev_y, prev_m) = if shifted.month() == 1 {
+                    (shifted.year() - 1, 12)
+                } else {
+                    (shifted.year(), shifted.month() - 1)
+                };
+                let start = NaiveDate::from_ymd_opt(prev_y, prev_m, 1)?;
+                let end = NaiveDate::from_ymd_opt(shifted.year(), shifted.month(), 1)?;
+                let days = (end - start).num_days();
+                if days >= 28 {
+                    let secs = (days as u64).saturating_mul(86_400);
+                    if remaining_secs <= secs {
+                        return Some(secs);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn known_window_label(window_name: &str) -> Option<String> {
     let lower = window_name.trim().to_ascii_lowercase();
     match lower.as_str() {
@@ -785,6 +889,7 @@ pub(super) fn known_window_label(window_name: &str) -> Option<String> {
         "24h" | "1d" | "daily" | "day" | "24_hour" => Some("24 小时窗口".to_string()),
         "7d" | "weekly" | "week" | "7_day" | "seven_day" => Some("7 天窗口".to_string()),
         "30d" | "monthly" | "month" | "30_day" => Some("30 天窗口".to_string()),
+        "total credits" | "credits" => Some("总积分".to_string()),
         "requests" | "rpm" => Some("请求速率".to_string()),
         "tokens" | "tpm" => Some("Token 速率".to_string()),
         "retry_after" | "cooldown" => Some("退避冷却".to_string()),
@@ -1251,5 +1356,82 @@ mod tests {
             .expect("k1 gw");
         assert_eq!(k1_gw.windows.len(), 1);
         assert_eq!(k1_gw.windows[0].name, "retry_after");
+    }
+
+    #[test]
+    fn infer_window_secs_with_reset_detects_calendar_month_boundaries_only() {
+        let now_dec = Utc
+            .with_ymd_and_hms(2026, 12, 30, 1, 30, 0)
+            .single()
+            .expect("ts");
+        // 2026-12-31 23:59:59 +08:00 == 2026-12-31T15:59:59Z -> 31-day December cycle.
+        let dec_end_cn = Utc
+            .with_ymd_and_hms(2026, 12, 31, 15, 59, 59)
+            .single()
+            .expect("ts");
+        assert_eq!(
+            infer_window_secs_with_reset("Total credits", Some(dec_end_cn), now_dec),
+            Some(31 * 86_400)
+        );
+
+        // UTC Apr 30 23:59:59Z -> 30-day April cycle.
+        let now_apr = Utc
+            .with_ymd_and_hms(2026, 4, 15, 12, 0, 0)
+            .single()
+            .expect("ts");
+        let apr_end_utc = Utc
+            .with_ymd_and_hms(2026, 4, 30, 23, 59, 59)
+            .single()
+            .expect("ts");
+        assert_eq!(
+            infer_window_secs_with_reset("Total credits", Some(apr_end_utc), now_apr),
+            Some(30 * 86_400)
+        );
+
+        // Non-leap February -> 28-day cycle.
+        let now_feb = Utc
+            .with_ymd_and_hms(2027, 2, 10, 0, 0, 0)
+            .single()
+            .expect("ts");
+        let feb_end_cn = Utc
+            .with_ymd_and_hms(2027, 2, 28, 15, 59, 59)
+            .single()
+            .expect("ts");
+        assert_eq!(
+            infer_window_secs_with_reset("Total credits", Some(feb_end_cn), now_feb),
+            Some(28 * 86_400)
+        );
+
+        // Multi-month / quarterly reset (>31d away) is NOT misclassified as monthly.
+        let far_end = Utc
+            .with_ymd_and_hms(2027, 3, 31, 15, 59, 59)
+            .single()
+            .expect("ts");
+        assert_eq!(
+            infer_window_secs_with_reset("Total credits", Some(far_end), now_dec),
+            None
+        );
+
+        // Non-boundary mid-month timestamp returns None.
+        let mid_month = Utc
+            .with_ymd_and_hms(2026, 12, 30, 14, 0, 0)
+            .single()
+            .expect("ts");
+        assert_eq!(
+            infer_window_secs_with_reset("Total credits", Some(mid_month), now_dec),
+            None
+        );
+
+        // Rate-limit windows never infer a monthly duration.
+        assert_eq!(
+            infer_window_secs_with_reset("requests", Some(dec_end_cn), now_dec),
+            None
+        );
+
+        // Explicit window names always win.
+        assert_eq!(
+            infer_window_secs_with_reset("5h", Some(dec_end_cn), now_dec),
+            Some(18_000)
+        );
     }
 }
