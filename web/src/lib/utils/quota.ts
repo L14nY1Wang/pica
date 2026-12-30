@@ -1,5 +1,10 @@
-import type { QuotaWindowCard } from '../types.ts';
-import { formatFullLocalDateTime, formatNumber, formatTokens } from './format.ts';
+import type { QuotaWindowApiValue, QuotaWindowCard } from '../types.ts';
+import {
+  formatCostValue,
+  formatFullLocalDateTime,
+  formatNumber,
+  formatTokens,
+} from './format.ts';
 
 export const MULTI_ACCOUNT_POOL_LABEL = '分账号明细';
 export const MULTI_KEY_POOL_LABEL = '分 Key 明细';
@@ -223,205 +228,74 @@ export function formatQuotaRemainingAmount(
   return `余 ${remStr} / ${limStr}${unitSuffix(unit)}`;
 }
 
-// ---------- Full-Window Quota Forecast ----------
+// ---------- Full-Window Standard API Price Valuation ----------
 
-export type QuotaForecastStatus =
-  | 'exhausted'
-  | 'idle'
-  | 'warming'
-  | 'safe'
-  | 'tight'
-  | 'overrun';
-
-export interface QuotaWindowForecast {
-  status: QuotaForecastStatus;
-  tone: 'ok' | 'warn' | 'danger' | 'muted';
-  elapsedPct: number;
-  remainingSec: number;
-  elapsedSec: number;
-  projectedUsedPct: number;
-  projectedRemainingPct: number;
-  projectedUsedAmount: number | null;
-  projectedRemainingAmount: number | null;
-  secsUntilExhaust: number | null;
-  headline: string;
-  detail: string;
+export interface QuotaWindowApiPriceSummary {
+  primaryText: string;
+  secondaryCurrencyText: string;
+  remainingText: string;
+  metaText: string;
   shortBadge: string;
+  memberBadge: string;
+  isPeerEstimate: boolean;
   title: string;
 }
 
-function formatForecastDuration(secs: number): string {
-  if (!Number.isFinite(secs) || secs <= 0) return '<1 分钟';
-  if (secs < 60) return '<1 分钟';
-  if (secs < 3600) {
-    return `${Math.max(1, Math.round(secs / 60))} 分钟`;
+function formatApiPriceAmount(usd: number, currency: 'USD' | 'CNY'): string {
+  if (!Number.isFinite(usd) || usd <= 0) {
+    return currency === 'CNY' ? '¥0.00' : '$0.00';
   }
-  if (secs < 86_400) {
-    const hrs = Math.floor(secs / 3600);
-    const mins = Math.floor((secs % 3600) / 60);
-    return mins > 0 ? `${hrs} 小时 ${mins} 分钟` : `${hrs} 小时`;
-  }
-  const days = Math.floor(secs / 86_400);
-  const remHrs = Math.floor((secs % 86_400) / 3600);
-  return remHrs > 0 ? `${days} 天 ${remHrs} 小时` : `${days} 天`;
+  return formatCostValue(usd, currency);
 }
 
 /**
- * Projects end-of-window quota consumption and surplus (or time-to-exhaustion)
- * linearly from elapsed window fraction and current consumption.
+ * Formats a backend-computed standard-API window valuation (`QuotaWindowApiValue`)
+ * into concise primary/secondary currency strings and transparent tooltip copy.
  */
-export function computeWindowQuotaForecast(
-  w: Pick<
-    QuotaWindowCard,
-    'used_pct' | 'remaining_pct' | 'window_secs' | 'resets_at' | 'amount_used' | 'amount_limit' | 'unit'
-  >,
-  nowMs: number = Date.now()
-): QuotaWindowForecast | null {
-  if (!w.window_secs || !Number.isFinite(w.window_secs) || w.window_secs <= 0) {
+export function formatWindowApiPriceEstimate(
+  val: QuotaWindowApiValue | undefined | null,
+  currency: 'USD' | 'CNY' = 'USD'
+): QuotaWindowApiPriceSummary | null {
+  if (!val || !Number.isFinite(val.full_window_usd) || val.full_window_usd <= 0) {
     return null;
   }
-  if (!w.resets_at) return null;
-  const targetMs = Date.parse(w.resets_at);
-  if (!Number.isFinite(targetMs)) return null;
+  const otherCurrency: 'USD' | 'CNY' = currency === 'USD' ? 'CNY' : 'USD';
+  const fullPrimary = formatApiPriceAmount(val.full_window_usd, currency);
+  const fullOther = formatApiPriceAmount(val.full_window_usd, otherCurrency);
+  const remPrimary = formatApiPriceAmount(Math.max(0, val.remaining_usd), currency);
+  const usedPrimary = formatApiPriceAmount(Math.max(0, val.observed_used_usd), currency);
 
-  const remainingSec = (targetMs - nowMs) / 1000;
-  if (remainingSec <= 0) return null;
+  const fullUsd = formatApiPriceAmount(val.full_window_usd, 'USD');
+  const fullCny = formatApiPriceAmount(val.full_window_usd, 'CNY');
+  const remUsd = formatApiPriceAmount(Math.max(0, val.remaining_usd), 'USD');
+  const remCny = formatApiPriceAmount(Math.max(0, val.remaining_usd), 'CNY');
+  const usedUsd = formatApiPriceAmount(Math.max(0, val.observed_used_usd), 'USD');
+  const usedCny = formatApiPriceAmount(Math.max(0, val.observed_used_usd), 'CNY');
 
-  const remainingRatio = Math.max(0, Math.min(1, remainingSec / w.window_secs));
-  const elapsedRatio = Math.max(0, Math.min(1, 1 - remainingRatio));
-  const elapsedSec = elapsedRatio * w.window_secs;
-  const elapsedPct = clampPct(elapsedRatio * 100);
+  const isPeerEstimate = val.basis === 'plugin_peer';
+  const modelHint = val.top_model ? `（主力模型 ${val.top_model}）` : '';
 
-  const usedPct = clampPct(
-    Number.isFinite(w.used_pct) ? w.used_pct : 100 - clampPct(w.remaining_pct)
-  );
-  const remPct = clampPct(100 - usedPct);
+  const metaText = isPeerEstimate
+    ? val.basis_provider
+      ? `参考 ${val.basis_provider} 费率`
+      : '参考同插件费率'
+    : val.observed_used_usd > 0
+      ? `已耗 ${usedPrimary} · ${val.sample_requests} 次样本`
+      : `${val.sample_requests} 次样本`;
 
-  const limit =
-    w.amount_limit != null && Number.isFinite(w.amount_limit) && w.amount_limit > 0
-      ? w.amount_limit
-      : null;
-  const unit = (w.unit || '').trim();
-  const fmtAmt = (val: number) =>
-    limit != null ? `${formatScaledAmount(val, limit, unit)}${unitSuffix(unit)}` : '';
-
-  if (usedPct >= 99.95) {
-    return {
-      status: 'exhausted',
-      tone: 'danger',
-      elapsedPct,
-      remainingSec,
-      elapsedSec,
-      projectedUsedPct: 100,
-      projectedRemainingPct: 0,
-      projectedUsedAmount: limit,
-      projectedRemainingAmount: limit != null ? 0 : null,
-      secsUntilExhaust: 0,
-      headline: '本窗口已耗尽',
-      detail: `${formatForecastDuration(remainingSec)}后重置恢复`,
-      shortBadge: '已耗尽',
-      title: `当前窗口额度已用尽，预计 ${formatForecastDuration(remainingSec)} 后重置。`,
-    };
-  }
-
-  if (usedPct <= 0.01) {
-    const surplusAmt = limit != null ? `（${fmtAmt(limit)}）` : '';
-    return {
-      status: 'idle',
-      tone: 'ok',
-      elapsedPct,
-      remainingSec,
-      elapsedSec,
-      projectedUsedPct: 0,
-      projectedRemainingPct: 100,
-      projectedUsedAmount: limit != null ? 0 : null,
-      projectedRemainingAmount: limit,
-      secsUntilExhaust: null,
-      headline: '整窗暂无消耗',
-      detail: `预计结余 100%${surplusAmt}`,
-      shortBadge: '预计结余 100%',
-      title: `窗口已走过 ${formatQuotaPct(elapsedPct)}%，尚无额度消耗，按当前速率重置前预计结余 100%${surplusAmt}。`,
-    };
-  }
-
-  if (elapsedPct < 3) {
-    return {
-      status: 'warming',
-      tone: 'muted',
-      elapsedPct,
-      remainingSec,
-      elapsedSec,
-      projectedUsedPct: usedPct,
-      projectedRemainingPct: remPct,
-      projectedUsedAmount: limit != null ? (limit * usedPct) / 100 : null,
-      projectedRemainingAmount: limit != null ? (limit * remPct) / 100 : null,
-      secsUntilExhaust: null,
-      headline: '窗口初期 · 采样中',
-      detail: `已过 ${elapsedPct.toFixed(1)}%，稍后推算整窗用量`,
-      shortBadge: '采样中',
-      title: `当前窗口仅走过 ${elapsedPct.toFixed(1)}%，样本时间过短，避免线性放大误差。`,
-    };
-  }
-
-  const projectedUsedPct = usedPct / elapsedRatio;
-  if (projectedUsedPct <= 100) {
-    const projectedRemainingPct = clampPct(100 - projectedUsedPct);
-    const projectedUsedAmount = limit != null ? (limit * projectedUsedPct) / 100 : null;
-    const projectedRemainingAmount =
-      limit != null && projectedUsedAmount != null
-        ? Math.max(0, limit - projectedUsedAmount)
-        : null;
-    const status: QuotaForecastStatus = projectedUsedPct >= 85 ? 'tight' : 'safe';
-    const tone: 'ok' | 'warn' = status === 'tight' ? 'warn' : 'ok';
-    const usedAmtText =
-      projectedUsedAmount != null ? `（约 ${fmtAmt(projectedUsedAmount)}）` : '';
-    const remAmtText =
-      projectedRemainingAmount != null ? `（约 ${fmtAmt(projectedRemainingAmount)}）` : '';
-
-    return {
-      status,
-      tone,
-      elapsedPct,
-      remainingSec,
-      elapsedSec,
-      projectedUsedPct,
-      projectedRemainingPct,
-      projectedUsedAmount,
-      projectedRemainingAmount,
-      secsUntilExhaust: null,
-      headline: `预计整窗消耗 ${formatQuotaPct(projectedUsedPct)}%${usedAmtText}`,
-      detail: `预计结余 ${formatQuotaPct(projectedRemainingPct)}%${remAmtText}`,
-      shortBadge: `整窗预计用 ${formatQuotaPct(projectedUsedPct)}%`,
-      title: `窗口已走过 ${formatQuotaPct(elapsedPct)}%（当前已用 ${formatQuotaPct(usedPct)}%），按当前平均速率线性推算：至重置时预计累计消耗 ${formatQuotaPct(projectedUsedPct)}%${usedAmtText}，结余 ${formatQuotaPct(projectedRemainingPct)}%${remAmtText}。`,
-    };
-  }
-
-  // Overrun: current burn pace will exhaust the window before reset.
-  const burnPctPerSec = usedPct / elapsedSec;
-  const secsUntilExhaust = Math.max(1, remPct / burnPctPerSec);
-  const projectedUsedAmount = limit != null ? (limit * projectedUsedPct) / 100 : null;
-  const tone: 'warn' | 'danger' =
-    projectedUsedPct >= 120 || secsUntilExhaust < 6 * 3600 ? 'danger' : 'warn';
-  const durationText = formatForecastDuration(secsUntilExhaust);
-  const demandAmtText =
-    projectedUsedAmount != null ? `（约 ${fmtAmt(projectedUsedAmount)}）` : '';
-  const demandPctInt = Math.round(projectedUsedPct);
+  const title = isPeerEstimate
+    ? `参考同插件${val.basis_provider ? `「${val.basis_provider}」` : ''}的实测单位积分 API 费率（${val.sample_requests} 次调用${modelHint}）：整窗约值 ${fullUsd}（${fullCny}），剩余额度约值 ${remUsd}（${remCny}）。`
+    : `按模型标准 API 价格预估整窗价值：本窗口经 Pica 转发 ${val.sample_requests} 次调用${modelHint}，按标准 API 价折合 ${usedUsd}（${usedCny}），结合当前窗口消耗比例折算：整窗约值 ${fullUsd}（${fullCny}），剩余额度约值 ${remUsd}（${remCny}）。若窗口内有部分额度在 Pica 外消耗，实际整窗价值将高于此估值。`;
 
   return {
-    status: 'overrun',
-    tone,
-    elapsedPct,
-    remainingSec,
-    elapsedSec,
-    projectedUsedPct,
-    projectedRemainingPct: 0,
-    projectedUsedAmount,
-    projectedRemainingAmount: limit != null ? 0 : null,
-    secsUntilExhaust,
-    headline: `预计约 ${durationText} 后耗尽`,
-    detail: `按当前速率整窗需 ${demandPctInt}%${demandAmtText}`,
-    shortBadge: `约 ${durationText} 耗尽`,
-    title: `消耗速率超过时间进度（窗口已走过 ${formatQuotaPct(elapsedPct)}%，已用 ${formatQuotaPct(usedPct)}%），按当前平均速率约 ${durationText} 后将耗尽本窗口，完整周期预计需求 ${demandPctInt}%${demandAmtText}。`,
+    primaryText: `≈ ${fullPrimary}`,
+    secondaryCurrencyText: fullOther,
+    remainingText: `余值 ${remPrimary}`,
+    metaText,
+    shortBadge: `整窗 ≈ ${fullPrimary}`,
+    memberBadge: `≈ ${fullPrimary}`,
+    isPeerEstimate,
+    title,
   };
 }
 

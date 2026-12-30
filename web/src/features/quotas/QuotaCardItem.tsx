@@ -1,11 +1,11 @@
 import type { QuotaCard } from '../../lib/types';
 import {
   clampPct,
-  computeWindowQuotaForecast,
   formatQuotaPct,
   formatQuotaRemainingAmount,
   formatRelativeTime,
   formatSubscriptionDate,
+  formatWindowApiPriceEstimate,
   isMemberBreakdownPool,
   quotaRemainingTone,
 } from '../../lib/utils/index.ts';
@@ -20,9 +20,19 @@ const KIND_LABELS: Record<string, string> = {
   gateway: '网关',
 };
 
+const RATE_LIMIT_WINDOW_NAMES = new Set([
+  'requests',
+  'rpm',
+  'tokens',
+  'tpm',
+  'retry_after',
+  'cooldown',
+]);
+
 export interface QuotaCardItemProps {
   card: QuotaCard;
   nowMs: number;
+  currency: 'USD' | 'CNY';
   isCardRefreshing: boolean;
   refreshingAll: boolean;
   onRefreshCard: (card: QuotaCard) => void;
@@ -31,6 +41,7 @@ export interface QuotaCardItemProps {
 export function QuotaCardItem({
   card,
   nowMs,
+  currency,
   isCardRefreshing,
   refreshingAll,
   onRefreshCard,
@@ -53,19 +64,13 @@ export function QuotaCardItem({
   const primaryRemAmount = primaryWindow
     ? formatQuotaRemainingAmount(primaryWindow)
     : null;
-  const primaryForecast = primaryWindow
-    ? computeWindowQuotaForecast(primaryWindow, nowMs)
+  const primaryApiPrice = primaryWindow
+    ? formatWindowApiPriceEstimate(primaryWindow.api_value, currency)
     : null;
   const isMultiMemberPool = windows.some((w) => isMemberBreakdownPool(w.pool));
-
-  const forecastToneClass =
-    primaryForecast?.tone === 'ok'
-      ? styles.toneOk
-      : primaryForecast?.tone === 'warn'
-        ? styles.toneWarn
-        : primaryForecast?.tone === 'danger'
-          ? styles.toneDanger
-          : styles.toneMuted;
+  const showApiValuationRow =
+    primaryWindow != null &&
+    !RATE_LIMIT_WINDOW_NAMES.has((primaryWindow.name || '').trim().toLowerCase());
 
   const cardCls = [
     styles.quotaCard,
@@ -176,24 +181,48 @@ export function QuotaCardItem({
                 </span>
               )}
             </div>
-            {primaryForecast && (
-              <div
-                class={styles.qcForecastRow}
-                title={primaryForecast.title}
-              >
-                <span class={styles.qcForecastTag}>整窗预估</span>
-                <div class={styles.qcForecastBody}>
-                  <span
-                    class={`${styles.qcForecastHeadline} ${forecastToneClass}`}
-                  >
-                    {primaryForecast.headline}
-                  </span>
-                  <span class={`${styles.qcForecastDetail} mono tabular`}>
-                    {primaryForecast.detail}
-                  </span>
+            {showApiValuationRow &&
+              (primaryApiPrice ? (
+                <div
+                  class={styles.qcForecastRow}
+                  title={primaryApiPrice.title}
+                >
+                  <span class={styles.qcForecastTag}>整窗 API 估值</span>
+                  <div class={styles.qcForecastBody}>
+                    <span
+                      class={`${styles.qcForecastHeadline} mono tabular`}
+                    >
+                      {primaryApiPrice.primaryText}
+                    </span>
+                    <span class={`${styles.qcForecastDetail} mono tabular`}>
+                      ({primaryApiPrice.secondaryCurrencyText})
+                    </span>
+                    <span class={`${styles.qcForecastDetail} mono tabular`}>
+                      · {primaryApiPrice.remainingText}
+                    </span>
+                    <span class={styles.qcForecastDetail}>
+                      · {primaryApiPrice.metaText}
+                    </span>
+                  </div>
                 </div>
-              </div>
-            )}
+              ) : (
+                <div
+                  class={styles.qcForecastRow}
+                  title="经 Pica 网关转发产生调用后，将按模型标准 API 单价结合当前窗口消耗比例自动折算整窗价值。"
+                >
+                  <span class={styles.qcForecastTag}>整窗 API 估值</span>
+                  <div class={styles.qcForecastBody}>
+                    <span
+                      class={`${styles.qcForecastHeadline} ${styles.toneMuted}`}
+                    >
+                      暂无调用样本
+                    </span>
+                    <span class={styles.qcForecastDetail}>
+                      经 Pica 转发请求后按 API 价自动折算
+                    </span>
+                  </div>
+                </div>
+              ))}
           </div>
         )
       )}
@@ -203,6 +232,7 @@ export function QuotaCardItem({
         <QuotaWindowList
           windows={windows}
           nowMs={nowMs}
+          currency={currency}
           primaryResetsAt={primaryWindow?.resets_at}
         />
       )}

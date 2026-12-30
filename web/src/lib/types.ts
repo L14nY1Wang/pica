@@ -739,6 +739,16 @@ export interface DoctorResponse {
 
 export type QuotaCardKind = 'subscription' | 'plugin' | 'plan' | 'balance' | 'gateway';
 
+export interface QuotaWindowApiValue {
+  full_window_usd: number;
+  remaining_usd: number;
+  observed_used_usd: number;
+  sample_requests: number;
+  basis: 'observed' | 'plugin_peer' | string;
+  basis_provider?: string | null;
+  top_model?: string | null;
+}
+
 export interface QuotaWindowCard {
   name: string;
   label: string;
@@ -752,6 +762,7 @@ export interface QuotaWindowCard {
   pool?: string | null;
   display?: string | null;
   aside?: boolean;
+  api_value?: QuotaWindowApiValue | null;
 }
 
 export interface QuotaBalancePart {

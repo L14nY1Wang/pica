@@ -408,6 +408,7 @@ fn windows_from_plugin_accounts(
             pool: None,
             display: None,
             aside: false,
+            api_value: None,
         };
         return (a.plan.clone(), Some(a.label.clone()), vec![win]);
     }
@@ -465,6 +466,7 @@ fn windows_from_plugin_accounts(
         pool: None,
         display: None,
         aside: false,
+        api_value: None,
     });
 
     for a in accounts {
@@ -486,6 +488,7 @@ fn windows_from_plugin_accounts(
             pool: Some(MULTI_ACCOUNT_POOL_LABEL.to_string()),
             display: None,
             aside: true,
+            api_value: None,
         });
     }
 
@@ -620,6 +623,7 @@ pub(super) fn cards_from_plugin_signals_with_auth(
                         pool: None,
                         display: None,
                         aside: false,
+                        api_value: None,
                     });
                 }
             }
@@ -820,6 +824,7 @@ pub(super) fn cards_from_gateway_signals_filtered(
                 pool: None,
                 display: None,
                 aside: false,
+                api_value: None,
             });
         }
 

@@ -25,7 +25,10 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use futures_util::future::join_all;
-use pica_core::{AppConfig, ProviderConfig, ProviderKeyEntry, ProviderKind};
+use pica_core::{
+    estimate_cost_usd, infer_model_defaults, lookup_catalog_model, AppConfig, ModelInfo,
+    ProviderConfig, ProviderKeyEntry, ProviderKind,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -52,6 +55,26 @@ pub(super) const MULTI_KEY_POOL_LABEL: &str = "分 Key 明细";
 
 // ---------- Public Data Structures ----------
 
+/// Estimated standard-API monetary value of a quota window, calibrated from observed
+/// gateway usage priced at configured or offline-catalog model API rates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaWindowApiValue {
+    /// Estimated total standard-API value of 100% of this window (USD).
+    pub full_window_usd: f64,
+    /// Estimated standard-API value of the currently remaining quota in this window (USD).
+    pub remaining_usd: f64,
+    /// Observed standard-API value already spent via Pica in this window (USD).
+    pub observed_used_usd: f64,
+    /// Number of priced successful requests backing this estimate.
+    pub sample_requests: u64,
+    /// Calibration source: `"observed"` or `"plugin_peer"`.
+    pub basis: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_model: Option<String>,
+}
+
 /// A single progress/quota window rendered inside a [`QuotaCard`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaWindowCard {
@@ -75,6 +98,8 @@ pub struct QuotaWindowCard {
     pub display: Option<String>,
     #[serde(default)]
     pub aside: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_value: Option<QuotaWindowApiValue>,
 }
 
 /// Breakdown sub-item for a wallet balance (e.g. topped-up vs. granted credits).
@@ -543,18 +568,348 @@ fn merge_with_live_gateway_cards(
         }
     }
 
+    let now = Utc::now();
     let signals = state.router.snapshot_quotas();
     let gateway_cards = gateway::cards_from_gateway_signals_filtered(
         &signals,
         &config,
         &plugin_providers,
         &covered_plan_signals,
-        Utc::now(),
+        now,
     );
 
     base_cards.extend(gateway_cards);
+    enrich_cards_with_api_value(state, &config, &mut base_cards, now);
     sort_quota_cards(&mut base_cards);
     base_cards
+}
+
+#[derive(Debug, Clone)]
+struct ObservedWindowApiCost {
+    api_usd: f64,
+    priced_requests: u64,
+    top_model: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PluginPeerCreditRate {
+    usd_per_unit: f64,
+    provider_name: String,
+    sample_requests: u64,
+    top_model: Option<String>,
+}
+
+fn has_nonzero_api_price(m: &ModelInfo) -> bool {
+    (m.input_price_per_m.is_finite() && m.input_price_per_m > 0.0)
+        || (m.output_price_per_m.is_finite() && m.output_price_per_m > 0.0)
+}
+
+fn bare_model_key(model_id: &str) -> String {
+    model_id
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or(model_id.trim())
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn resolve_standard_api_model_pricing(
+    config: &AppConfig,
+    provider_id: &str,
+    model_id: &str,
+) -> Option<ModelInfo> {
+    if let Some(provider) = config.find_provider(provider_id) {
+        if let Some(found) = provider
+            .models
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(model_id) && has_nonzero_api_price(m))
+        {
+            return Some(found.clone());
+        }
+    }
+
+    if let Some(cat) = lookup_catalog_model(model_id) {
+        if has_nonzero_api_price(&cat) {
+            return Some(cat);
+        }
+    }
+
+    let bare = bare_model_key(model_id);
+    if !bare.is_empty() {
+        for p in &config.providers {
+            if let Some(found) = p
+                .models
+                .iter()
+                .find(|m| bare_model_key(&m.id) == bare && has_nonzero_api_price(m))
+            {
+                return Some(found.clone());
+            }
+        }
+    }
+
+    if let Some(inferred) = infer_model_defaults(model_id) {
+        if has_nonzero_api_price(&inferred) {
+            return Some(inferred);
+        }
+    }
+
+    None
+}
+
+fn is_currency_unit(unit: Option<&str>) -> bool {
+    matches!(
+        unit.unwrap_or("").trim().to_ascii_uppercase().as_str(),
+        "USD" | "$" | "CNY" | "RMB" | "¥" | "EUR" | "€"
+    )
+}
+
+fn is_rate_limit_window_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "requests" | "rpm" | "tokens" | "tpm" | "retry_after" | "cooldown"
+    )
+}
+
+fn window_usage_since(w: &QuotaWindowCard, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if let (Some(reset), Some(secs)) = (w.resets_at, w.window_secs) {
+        if reset <= now || secs == 0 {
+            return None;
+        }
+        return Some(reset - chrono::Duration::seconds(secs as i64));
+    }
+    if let Some(secs) = w.window_secs.filter(|s| *s > 0) {
+        return Some(now - chrono::Duration::seconds(secs as i64));
+    }
+    Some(now - chrono::Duration::days(30))
+}
+
+fn round4(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 10_000.0).round() / 10_000.0
+    } else {
+        0.0
+    }
+}
+
+fn enrich_cards_with_api_value(
+    state: &GatewayState,
+    config: &AppConfig,
+    cards: &mut [QuotaCard],
+    now: DateTime<Utc>,
+) {
+    let mut usage_cache: HashMap<(String, i64), ObservedWindowApiCost> = HashMap::new();
+    let mut plugin_peer_rates: HashMap<(String, String), PluginPeerCreditRate> = HashMap::new();
+
+    // Pass 1: Calibrate primary windows directly from this provider's observed gateway usage.
+    for card in cards.iter_mut() {
+        if card.kind == "balance" || card.windows.is_empty() {
+            continue;
+        }
+        let plugin_id = config.find_provider(&card.provider_id).and_then(|p| match &p.kind {
+            ProviderKind::Plugin { plugin_id } => Some(plugin_id.clone()),
+            _ => None,
+        });
+
+        for w in card.windows.iter_mut() {
+            w.api_value = None;
+            if w.aside
+                || is_currency_unit(w.unit.as_deref())
+                || is_rate_limit_window_name(&w.name)
+                || !w.used_pct.is_finite()
+                || w.used_pct < 0.5
+            {
+                continue;
+            }
+            let Some(since_utc) = window_usage_since(w, now) else {
+                continue;
+            };
+            let cache_key = (card.provider_id.clone(), since_utc.timestamp());
+            let observed = usage_cache.entry(cache_key).or_insert_with(|| {
+                let rows = state
+                    .db
+                    .provider_model_usage_since(&card.provider_id, since_utc)
+                    .unwrap_or_default();
+                let mut total_usd = 0.0;
+                let mut priced_requests = 0u64;
+                let mut top_model: Option<(String, f64)> = None;
+
+                for row in rows {
+                    let row_usd = if let Some(model) =
+                        resolve_standard_api_model_pricing(config, &card.provider_id, &row.model_id)
+                    {
+                        let computed = estimate_cost_usd(
+                            &model,
+                            row.input_tokens,
+                            row.output_tokens,
+                            row.cache_read_tokens,
+                            row.cache_write_tokens,
+                        );
+                        if computed > 0.0 {
+                            computed
+                        } else {
+                            row.recorded_cost_usd.max(0.0)
+                        }
+                    } else {
+                        row.recorded_cost_usd.max(0.0)
+                    };
+
+                    if row_usd > 0.0 && row.requests > 0 {
+                        total_usd += row_usd;
+                        priced_requests = priced_requests.saturating_add(row.requests);
+                        if top_model.as_ref().is_none_or(|(_, prev)| row_usd > *prev) {
+                            top_model = Some((row.model_id, row_usd));
+                        }
+                    }
+                }
+
+                ObservedWindowApiCost {
+                    api_usd: total_usd,
+                    priced_requests,
+                    top_model: top_model.map(|(m, _)| m),
+                }
+            });
+
+            if observed.api_usd <= 0.0001 || observed.priced_requests == 0 {
+                continue;
+            }
+
+            let used_frac = (w.used_pct / 100.0).clamp(0.005, 1.0);
+            let full_window_usd = observed.api_usd / used_frac;
+            if !full_window_usd.is_finite() || full_window_usd <= 0.0 {
+                continue;
+            }
+            let remaining_usd =
+                full_window_usd * (clamp_pct(w.remaining_pct) / 100.0);
+
+            w.api_value = Some(QuotaWindowApiValue {
+                full_window_usd: round4(full_window_usd),
+                remaining_usd: round4(remaining_usd),
+                observed_used_usd: round4(observed.api_usd),
+                sample_requests: observed.priced_requests,
+                basis: "observed".to_string(),
+                basis_provider: None,
+                top_model: observed.top_model.clone(),
+            });
+
+            if let (Some(pid), Some(limit), Some(unit)) = (
+                plugin_id.as_ref(),
+                w.amount_limit.filter(|l| l.is_finite() && *l > 0.0),
+                w.unit.as_deref().map(str::trim).filter(|u| !u.is_empty()),
+            ) {
+                let peer_key = (pid.clone(), unit.to_ascii_lowercase());
+                let usd_per_unit = full_window_usd / limit;
+                let replace = plugin_peer_rates
+                    .get(&peer_key)
+                    .is_none_or(|prev| observed.priced_requests > prev.sample_requests);
+                if replace && usd_per_unit.is_finite() && usd_per_unit > 0.0 {
+                    plugin_peer_rates.insert(
+                        peer_key,
+                        PluginPeerCreditRate {
+                            usd_per_unit,
+                            provider_name: card.name.clone(),
+                            sample_requests: observed.priced_requests,
+                            top_model: observed.top_model.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // Pass 2: Calibrate sibling providers on the same plugin & credit unit when they lack own samples.
+    if !plugin_peer_rates.is_empty() {
+        for card in cards.iter_mut() {
+            if card.kind != "plugin" {
+                continue;
+            }
+            let Some(plugin_id) = config.find_provider(&card.provider_id).and_then(|p| match &p.kind
+            {
+                ProviderKind::Plugin { plugin_id } => Some(plugin_id.clone()),
+                _ => None,
+            }) else {
+                continue;
+            };
+            for w in card.windows.iter_mut() {
+                if w.aside || w.api_value.is_some() || is_currency_unit(w.unit.as_deref()) {
+                    continue;
+                }
+                let Some(limit) = w.amount_limit.filter(|l| l.is_finite() && *l > 0.0) else {
+                    continue;
+                };
+                let Some(unit) = w.unit.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
+                    continue;
+                };
+                let peer_key = (plugin_id.clone(), unit.to_ascii_lowercase());
+                if let Some(peer) = plugin_peer_rates.get(&peer_key) {
+                    let full_window_usd = limit * peer.usd_per_unit;
+                    let remaining_usd = full_window_usd * (clamp_pct(w.remaining_pct) / 100.0);
+                    w.api_value = Some(QuotaWindowApiValue {
+                        full_window_usd: round4(full_window_usd),
+                        remaining_usd: round4(remaining_usd),
+                        observed_used_usd: 0.0,
+                        sample_requests: peer.sample_requests,
+                        basis: "plugin_peer".to_string(),
+                        basis_provider: Some(peer.provider_name.clone()),
+                        top_model: peer.top_model.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Pass 3: Proportionally project pool API value onto per-account / per-key breakdown rows.
+    for card in cards.iter_mut() {
+        let pool_basis = card
+            .windows
+            .iter()
+            .find(|w| {
+                !w.aside
+                    && w.api_value.is_some()
+                    && w.amount_limit.is_some_and(|l| l.is_finite() && l > 0.0)
+            })
+            .and_then(|w| {
+                let val = w.api_value.clone()?;
+                let limit = w.amount_limit?;
+                Some((val, limit, w.unit.clone()))
+            });
+
+        let Some((pool_val, pool_limit, pool_unit)) = pool_basis else {
+            continue;
+        };
+        let usd_per_unit = pool_val.full_window_usd / pool_limit;
+        if !usd_per_unit.is_finite() || usd_per_unit <= 0.0 {
+            continue;
+        }
+
+        for w in card.windows.iter_mut() {
+            if !w.aside {
+                continue;
+            }
+            let is_member_pool = matches!(
+                w.pool.as_deref(),
+                Some(MULTI_ACCOUNT_POOL_LABEL) | Some(MULTI_KEY_POOL_LABEL)
+            );
+            if !is_member_pool || w.unit != pool_unit {
+                continue;
+            }
+            let Some(member_limit) = w.amount_limit.filter(|l| l.is_finite() && *l > 0.0) else {
+                continue;
+            };
+            let member_full = member_limit * usd_per_unit;
+            let member_rem = member_full * (clamp_pct(w.remaining_pct) / 100.0);
+            let member_used = (member_full - member_rem).max(0.0);
+            w.api_value = Some(QuotaWindowApiValue {
+                full_window_usd: round4(member_full),
+                remaining_usd: round4(member_rem),
+                observed_used_usd: round4(member_used),
+                sample_requests: pool_val.sample_requests,
+                basis: pool_val.basis.clone(),
+                basis_provider: pool_val.basis_provider.clone(),
+                top_model: pool_val.top_model.clone(),
+            });
+        }
+    }
 }
 
 /// Deterministically sorts quota cards:
@@ -1433,5 +1788,204 @@ mod tests {
             infer_window_secs_with_reset("5h", Some(dec_end_cn), now_dec),
             Some(18_000)
         );
+    }
+
+    #[test]
+    fn enrich_cards_with_api_value_uses_catalog_pricing_peer_rate_and_member_split() {
+        let now = Utc
+            .with_ymd_and_hms(2026, 12, 30, 1, 30, 0)
+            .single()
+            .expect("ts");
+        let reset = Utc
+            .with_ymd_and_hms(2026, 12, 31, 15, 59, 59)
+            .single()
+            .expect("ts");
+
+        let mut cfg = AppConfig::default();
+        let mut wb = sample_api_provider("workbuddy", "http://plugin.local");
+        wb.name = "WorkBuddy".to_string();
+        wb.kind = ProviderKind::Plugin {
+            plugin_id: "pica-workbuddy".to_string(),
+        };
+        wb.key_refs.clear();
+        // Model configured with zero prices (typical for free/subscription plugins).
+        wb.models = vec![ModelInfo {
+            id: "deepseek-v4.1-flash".to_string(),
+            display_name: "DeepSeek V4.1 Flash".to_string(),
+            context_window: 1_000_000,
+            max_output_tokens: 384_000,
+            input_price_per_m: 0.0,
+            output_price_per_m: 0.0,
+            cached_input_price_per_m: 0.0,
+            cache_write_price_per_m: 0.0,
+            supports_vision: false,
+            supports_reasoning: true,
+            supports_tools: true,
+            reasoning_levels: Vec::new(),
+            enabled: true,
+            upstream_id: None,
+            user_modified: false,
+        }];
+        cfg.upsert_provider(wb);
+
+        let mut wbai = sample_api_provider("workbuddy-ai", "http://plugin.local");
+        wbai.name = "WorkBuddy AI".to_string();
+        wbai.kind = ProviderKind::Plugin {
+            plugin_id: "pica-workbuddy".to_string(),
+        };
+        wbai.key_refs.clear();
+        cfg.upsert_provider(wbai);
+
+        let (_tmp, state) = test_state_with_config(cfg.clone());
+
+        // Seed 2 requests on workbuddy in this window with cost_usd=0.0 (catalog prices apply!).
+        // deepseek-v4.1-flash catalog: in=$0.2975/M, out=$1.1902/M, cache_r=$0.0149/M
+        // 1M in + 1M out => $1.4877 exact API value across 20% window usage => ~$7.4385 full window.
+        state
+            .db
+            .record_request(&pica_core::UsageRecord {
+                id: "req-wb-1".to_string(),
+                ts: now - chrono::Duration::hours(5),
+                client_key_id: None,
+                provider_id: "workbuddy".to_string(),
+                model_id: "deepseek-v4.1-flash".to_string(),
+                group_id: None,
+                protocol: "openai".to_string(),
+                status_code: 200,
+                input_tokens: 1_000_000,
+                output_tokens: 1_000_000,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                cost_usd: 0.0,
+                latency_ms: 800,
+                ttft_ms: Some(120),
+                redacted_count: 0,
+                streamed: true,
+                error_kind: None,
+                agent_id: None,
+                source: None,
+            })
+            .expect("record wb req");
+
+        let mut cards = vec![
+            QuotaCard {
+                id: "plugin:pica-workbuddy:workbuddy".to_string(),
+                kind: "plugin".to_string(),
+                source: "plugin".to_string(),
+                provider_id: "workbuddy".to_string(),
+                name: "WorkBuddy".to_string(),
+                plan: Some("Free plan".to_string()),
+                account: Some("2 个账号".to_string()),
+                windows: vec![
+                    QuotaWindowCard {
+                        name: "Total credits".to_string(),
+                        label: "总积分 · 2 账号池".to_string(),
+                        used_pct: 20.0,
+                        remaining_pct: 80.0,
+                        resets_at: Some(reset),
+                        window_secs: Some(31 * 86_400),
+                        amount_used: Some(2000.0),
+                        amount_limit: Some(10000.0),
+                        unit: Some("credits".to_string()),
+                        pool: None,
+                        display: None,
+                        aside: false,
+                        api_value: None,
+                    },
+                    QuotaWindowCard {
+                        name: "account:a1".to_string(),
+                        label: "acct1 · 默认".to_string(),
+                        used_pct: 25.0,
+                        remaining_pct: 75.0,
+                        resets_at: Some(reset),
+                        window_secs: Some(31 * 86_400),
+                        amount_used: Some(1500.0),
+                        amount_limit: Some(6000.0),
+                        unit: Some("credits".to_string()),
+                        pool: Some(MULTI_ACCOUNT_POOL_LABEL.to_string()),
+                        display: None,
+                        aside: true,
+                        api_value: None,
+                    },
+                    QuotaWindowCard {
+                        name: "account:a2".to_string(),
+                        label: "acct2".to_string(),
+                        used_pct: 12.5,
+                        remaining_pct: 87.5,
+                        resets_at: Some(reset),
+                        window_secs: Some(31 * 86_400),
+                        amount_used: Some(500.0),
+                        amount_limit: Some(4000.0),
+                        unit: Some("credits".to_string()),
+                        pool: Some(MULTI_ACCOUNT_POOL_LABEL.to_string()),
+                        display: None,
+                        aside: true,
+                        api_value: None,
+                    },
+                ],
+                balance: None,
+                balance_parts: Vec::new(),
+                subscription_until: None,
+                updated_at: Some(now),
+                error: None,
+                stale: false,
+            },
+            QuotaCard {
+                id: "plugin:pica-workbuddy:workbuddy-ai".to_string(),
+                kind: "plugin".to_string(),
+                source: "plugin".to_string(),
+                provider_id: "workbuddy-ai".to_string(),
+                name: "WorkBuddy AI".to_string(),
+                plan: Some("Free plan".to_string()),
+                account: Some("li***@gmail.com".to_string()),
+                windows: vec![QuotaWindowCard {
+                    name: "Total credits".to_string(),
+                    label: "总积分".to_string(),
+                    used_pct: 10.0,
+                    remaining_pct: 90.0,
+                    resets_at: Some(reset),
+                    window_secs: Some(31 * 86_400),
+                    amount_used: Some(100.0),
+                    amount_limit: Some(1000.0),
+                    unit: Some("credits".to_string()),
+                    pool: None,
+                    display: None,
+                    aside: false,
+                    api_value: None,
+                }],
+                balance: None,
+                balance_parts: Vec::new(),
+                subscription_until: None,
+                updated_at: Some(now),
+                error: None,
+                stale: false,
+            },
+        ];
+
+        enrich_cards_with_api_value(&state, &cfg, &mut cards, now);
+
+        let wb_pool = cards[0].windows[0].api_value.as_ref().expect("wb pool value");
+        assert_eq!(wb_pool.basis, "observed");
+        assert_eq!(wb_pool.sample_requests, 1);
+        assert_eq!(wb_pool.top_model.as_deref(), Some("deepseek-v4.1-flash"));
+        assert!((wb_pool.observed_used_usd - 1.4877).abs() < 0.001);
+        assert!((wb_pool.full_window_usd - 7.4385).abs() < 0.002);
+        assert!((wb_pool.remaining_usd - 5.9508).abs() < 0.002);
+
+        // Breakdown accounts sum exactly to pool full_window_usd (60% + 40% = 100%).
+        let m1 = cards[0].windows[1].api_value.as_ref().expect("m1 value");
+        let m2 = cards[0].windows[2].api_value.as_ref().expect("m2 value");
+        assert!((m1.full_window_usd + m2.full_window_usd - wb_pool.full_window_usd).abs() < 0.002);
+
+        // Sibling WorkBuddy AI (1000 credits = 10% of WorkBuddy's 10000 credits) calibrated via plugin_peer!
+        let wbai_val = cards[1].windows[0]
+            .api_value
+            .as_ref()
+            .expect("wbai peer value");
+        assert_eq!(wbai_val.basis, "plugin_peer");
+        assert_eq!(wbai_val.basis_provider.as_deref(), Some("WorkBuddy"));
+        assert!((wbai_val.full_window_usd - 0.7439).abs() < 0.002);
+        assert!((wbai_val.remaining_usd - 0.6695).abs() < 0.002);
     }
 }

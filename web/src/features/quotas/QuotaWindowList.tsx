@@ -3,10 +3,10 @@ import type { QuotaWindowCard } from '../../lib/types';
 import {
   clampPct,
   computeWindowPaceRemainingPct,
-  computeWindowQuotaForecast,
   formatQuotaAmount,
   formatQuotaPct,
   formatResetCountdown,
+  formatWindowApiPriceEstimate,
   groupQuotaWindows,
   isMemberBreakdownPool,
   quotaRemainingTone,
@@ -87,12 +87,14 @@ function getWindowPaceBadge(
 export interface QuotaWindowListProps {
   windows: QuotaWindowCard[];
   nowMs: number;
+  currency: 'USD' | 'CNY';
   primaryResetsAt?: string | null;
 }
 
 export function QuotaWindowList({
   windows,
   nowMs,
+  currency,
   primaryResetsAt,
 }: QuotaWindowListProps) {
   const [expandedPools, setExpandedPools] = useState<Record<string, boolean>>({});
@@ -149,6 +151,10 @@ export function QuotaWindowList({
                     w.label || w.name
                   );
                   const amountText = formatQuotaAmount(w);
+                  const memberApiPrice = formatWindowApiPriceEstimate(
+                    w.api_value,
+                    currency
+                  );
                   const showReset = resetsDifferSignificantly(
                     w.resets_at,
                     primaryResetsAt
@@ -178,6 +184,14 @@ export function QuotaWindowList({
                               title={amountText}
                             >
                               {amountText}
+                            </span>
+                          )}
+                          {memberApiPrice && (
+                            <span
+                              class={`${styles.qcMemberPrice} mono tabular`}
+                              title={`按 API 价折算：整窗 ${memberApiPrice.primaryText}（${memberApiPrice.secondaryCurrencyText}）· ${memberApiPrice.remainingText}`}
+                            >
+                              {memberApiPrice.memberBadge}
                             </span>
                           )}
                           <span class={`${styles.qcMemberPct} mono tabular ${tc}`}>
@@ -222,9 +236,9 @@ export function QuotaWindowList({
               );
               const paceBadge = getWindowPaceBadge(w, remPct, pace);
               const resetInfo = formatResetCountdown(w.resets_at, nowMs);
-              const inlineForecast =
+              const inlineApiPrice =
                 !w.aside && primaryCount > 1
-                  ? computeWindowQuotaForecast(w, nowMs)
+                  ? formatWindowApiPriceEstimate(w.api_value, currency)
                   : null;
 
               return (
@@ -292,12 +306,12 @@ export function QuotaWindowList({
                       >
                         {resetInfo.text}
                       </span>
-                      {inlineForecast && (
+                      {inlineApiPrice && (
                         <span
-                          class={`${styles.qcWinForecastHint} ${toneClass(inlineForecast.tone)}`}
-                          title={inlineForecast.title}
+                          class={`${styles.qcWinForecastHint} mono tabular`}
+                          title={inlineApiPrice.title}
                         >
-                          · {inlineForecast.shortBadge}
+                          · {inlineApiPrice.shortBadge}
                         </span>
                       )}
                     </div>

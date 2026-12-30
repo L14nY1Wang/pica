@@ -206,6 +206,18 @@ pub struct UsageRecord {
     pub source: Option<String>,
 }
 
+/// Per-model aggregated token and recorded-cost totals for a single provider since a timestamp.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderModelTokenTotals {
+    pub model_id: String,
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub recorded_cost_usd: f64,
+}
+
 /// Filter controlling whether combined usage queries include gateway, local, or both sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -780,6 +792,51 @@ impl UsageDb {
         Ok(self
             .usage_combined(since_utc, 24, 0, UsageScope::Gateway, &UsageFilter::default())?
             .summary)
+    }
+
+    /// Aggregates successful (`2xx`) gateway token totals and recorded USD cost per model
+    /// for a single `provider_id` starting at `since_utc` (uses `idx_requests_provider_ts`).
+    pub fn provider_model_usage_since(
+        &self,
+        provider_id: &str,
+        since_utc: DateTime<Utc>,
+    ) -> Result<Vec<ProviderModelTokenTotals>> {
+        let since_str = format_ts(since_utc);
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT model_id,
+                        COUNT(*),
+                        COALESCE(SUM(input_tokens), 0),
+                        COALESCE(SUM(output_tokens), 0),
+                        COALESCE(SUM(cache_read_tokens), 0),
+                        COALESCE(SUM(cache_write_tokens), 0),
+                        COALESCE(SUM(cost_usd), 0.0)
+                 FROM requests
+                 WHERE provider_id = ?1
+                   AND ts >= ?2
+                   AND status_code >= 200 AND status_code < 300
+                 GROUP BY model_id",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![provider_id, &since_str], |row| {
+                Ok(ProviderModelTokenTotals {
+                    model_id: row.get(0)?,
+                    requests: row.get::<_, i64>(1)?.max(0) as u64,
+                    input_tokens: row.get::<_, i64>(2)?.max(0) as u64,
+                    output_tokens: row.get::<_, i64>(3)?.max(0) as u64,
+                    cache_read_tokens: row.get::<_, i64>(4)?.max(0) as u64,
+                    cache_write_tokens: row.get::<_, i64>(5)?.max(0) as u64,
+                    recorded_cost_usd: row.get::<_, f64>(6)?.max(0.0),
+                })
+            })
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(db_err)?);
+        }
+        Ok(out)
     }
 
     /// Builds aggregated redaction event statistics and continuous `days` daily counts via SQL

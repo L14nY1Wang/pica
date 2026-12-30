@@ -438,6 +438,7 @@ fn aggregate_multi_key_plan_cards(
             pool: None,
             display: None,
             aside: false,
+            api_value: None,
         });
     }
 
@@ -470,6 +471,7 @@ fn aggregate_multi_key_plan_cards(
                 pool: Some(MULTI_KEY_POOL_LABEL.to_string()),
                 display: w.display.clone(),
                 aside: true,
+                api_value: None,
             });
         }
     }
@@ -664,6 +666,7 @@ pub fn parse_zhipu_plan(
                     pool: None,
                     display: None,
                     aside: false,
+                    api_value: None,
                 });
             }
             "TIME_LIMIT" => {
@@ -680,6 +683,7 @@ pub fn parse_zhipu_plan(
                     pool: None,
                     display: None,
                     aside: true,
+                    api_value: None,
                 });
             }
             other if !other.is_empty() => {
@@ -696,6 +700,7 @@ pub fn parse_zhipu_plan(
                     pool: None,
                     display: None,
                     aside: false,
+                    api_value: None,
                 });
             }
             _ => {}
@@ -847,6 +852,7 @@ fn parse_kimi_usage_object(
         pool: None,
         display: None,
         aside: false,
+        api_value: None,
     })
 }
 
@@ -932,6 +938,7 @@ pub fn parse_minimax_plan(
                     pool,
                     display: None,
                     aside: false,
+                    api_value: None,
                 });
             }
         }
@@ -962,6 +969,7 @@ pub fn parse_minimax_plan(
                     pool: None,
                     display: None,
                     aside: false,
+                    api_value: None,
                 });
                 added_weekly = true;
             }
@@ -1040,6 +1048,7 @@ pub fn parse_opencode_zen_plan(
             pool: None,
             display: None,
             aside: false,
+            api_value: None,
         });
     }
 
@@ -1124,6 +1133,7 @@ pub fn parse_xiaomi_plan(
         pool: None,
         display: None,
         aside: false,
+        api_value: None,
     }];
 
     Some(QuotaCard {
@@ -1217,6 +1227,7 @@ pub fn parse_synthetic_plan(
             pool: None,
             display: None,
             aside,
+            api_value: None,
         });
     }
 
@@ -1348,6 +1359,7 @@ pub fn parse_tokencake_plan(
             pool: None,
             display: None,
             aside: false,
+            api_value: None,
         });
     }
 

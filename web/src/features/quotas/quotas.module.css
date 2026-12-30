@@ -720,6 +720,17 @@
   white-space: nowrap;
 }
 
+.qc-member-price {
+  font-size: 10.5px;
+  color: var(--text-subtle);
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+  cursor: help;
+}
+
 .qc-member-pct {
   font-size: 11.5px;
   font-weight: 650;

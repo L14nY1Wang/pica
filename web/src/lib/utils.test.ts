@@ -4,7 +4,6 @@ import {
   actionDotTone,
   buildRestartRedirectUrl,
   computeWindowPaceRemainingPct,
-  computeWindowQuotaForecast,
   fmtCount,
   formatClockTime,
   formatContextWindow,
@@ -14,6 +13,7 @@ import {
   formatResetCountdown,
   formatSubscriptionDate,
   formatTokenSize,
+  formatWindowApiPriceEstimate,
   groupQuotaWindows,
   isMemberBreakdownPool,
   isoToLocalDateInput,
@@ -513,129 +513,72 @@ test('quota helpers handle 0%/100%/skewed/expired windows and USD-only amounts',
   assert.equal(formatQuotaAmount({ amount_used: 12.5, unit: 'USD' }), '$12.5');
 });
 
-test('computeWindowQuotaForecast projects safe, tight, overrun, idle, warming, and exhausted windows', () => {
-  const nowMs = Date.parse('2026-12-30T02:00:00Z');
-  const monthSecs = 31 * 86_400; // Dec 2026
-  const decEnd = '2026-12-31T15:59:59Z'; // ~38h remaining -> ~94.9% elapsed
-
-  // Safe multi-account WorkBuddy pool (~40% used at 94.9% elapsed -> ~42.1% projected used)
-  const wbForecast = computeWindowQuotaForecast(
+test('formatWindowApiPriceEstimate formats observed and peer API valuations in USD and CNY', () => {
+  const wbObserved = formatWindowApiPriceEstimate(
     {
-      used_pct: 39.95,
-      remaining_pct: 60.05,
-      window_secs: monthSecs,
-      resets_at: decEnd,
-      amount_used: 4832.2,
-      amount_limit: 12097,
-      unit: 'credits',
+      full_window_usd: 7.15,
+      remaining_usd: 4.29,
+      observed_used_usd: 2.86,
+      sample_requests: 470,
+      basis: 'observed',
+      top_model: 'deepseek-v4.1-flash',
     },
-    nowMs
+    'USD'
   );
-  assert.ok(wbForecast);
-  assert.equal(wbForecast.status, 'safe');
-  assert.equal(wbForecast.tone, 'ok');
-  assert.ok(wbForecast.projectedUsedPct > 41 && wbForecast.projectedUsedPct < 43);
-  assert.ok(wbForecast.projectedRemainingPct > 57 && wbForecast.projectedRemainingPct < 59);
-  assert.match(wbForecast.headline, /预计整窗消耗/);
-  assert.match(wbForecast.headline, /5\.1K credits/);
-  assert.match(wbForecast.detail, /预计结余/);
+  assert.ok(wbObserved);
+  assert.equal(wbObserved.primaryText, '≈ $7.15');
+  assert.equal(wbObserved.secondaryCurrencyText, '¥51.84');
+  assert.equal(wbObserved.remainingText, '余值 $4.29');
+  assert.equal(wbObserved.metaText, '已耗 $2.86 · 470 次样本');
+  assert.equal(wbObserved.shortBadge, '整窗 ≈ $7.15');
+  assert.equal(wbObserved.memberBadge, '≈ $7.15');
+  assert.equal(wbObserved.isPeerEstimate, false);
+  assert.match(wbObserved.title, /deepseek-v4\.1-flash/);
 
-  // Tight window (85%–100% projected usage)
-  const weekSecs = 7 * 86_400;
-  const halfWeekLater = new Date(nowMs + (weekSecs / 2) * 1000).toISOString();
-  const tight = computeWindowQuotaForecast(
+  const wbCny = formatWindowApiPriceEstimate(
     {
-      used_pct: 45,
-      remaining_pct: 55,
-      window_secs: weekSecs,
-      resets_at: halfWeekLater,
+      full_window_usd: 7.15,
+      remaining_usd: 4.29,
+      observed_used_usd: 2.86,
+      sample_requests: 470,
+      basis: 'observed',
     },
-    nowMs
+    'CNY'
   );
-  assert.ok(tight);
-  assert.equal(tight.status, 'tight');
-  assert.equal(tight.tone, 'warn');
-  assert.equal(Math.round(tight.projectedUsedPct), 90);
-  assert.equal(Math.round(tight.projectedRemainingPct), 10);
+  assert.ok(wbCny);
+  assert.equal(wbCny.primaryText, '≈ ¥51.84');
+  assert.equal(wbCny.secondaryCurrencyText, '$7.15');
+  assert.equal(wbCny.remainingText, '余值 ¥31.10');
 
-  // Overrun window (60% used at 40% elapsed -> 150% demand, exhausts before reset)
-  const sixtyPctRemLater = new Date(nowMs + weekSecs * 0.6 * 1000).toISOString();
-  const overrun = computeWindowQuotaForecast(
+  const peer = formatWindowApiPriceEstimate(
     {
-      used_pct: 60,
-      remaining_pct: 40,
-      window_secs: weekSecs,
-      resets_at: sixtyPctRemLater,
-      amount_used: 60_000_000,
-      amount_limit: 100_000_000,
-      unit: 'credits',
+      full_window_usd: 0.526,
+      remaining_usd: 0.465,
+      observed_used_usd: 0,
+      sample_requests: 470,
+      basis: 'plugin_peer',
+      basis_provider: 'WorkBuddy',
+      top_model: 'deepseek-v4.1-flash',
     },
-    nowMs
+    'USD'
   );
-  assert.ok(overrun);
-  assert.equal(overrun.status, 'overrun');
-  assert.equal(overrun.tone, 'danger');
-  assert.equal(Math.round(overrun.projectedUsedPct), 150);
-  assert.ok(overrun.secsUntilExhaust && overrun.secsUntilExhaust < weekSecs * 0.6);
-  assert.match(overrun.headline, /预计约 .* 后耗尽/);
-  assert.match(overrun.detail, /150%/);
+  assert.ok(peer);
+  assert.equal(peer.primaryText, '≈ $0.526');
+  assert.equal(peer.metaText, '参考 WorkBuddy 费率');
+  assert.equal(peer.isPeerEstimate, true);
+  assert.match(peer.title, /参考同插件「WorkBuddy」/);
 
-  // Warming (<3% elapsed) avoids noisy early extrapolation
-  const justStarted = new Date(nowMs + weekSecs * 0.99 * 1000).toISOString();
-  const warming = computeWindowQuotaForecast(
-    {
-      used_pct: 5,
-      remaining_pct: 95,
-      window_secs: weekSecs,
-      resets_at: justStarted,
-    },
-    nowMs
-  );
-  assert.ok(warming);
-  assert.equal(warming.status, 'warming');
-  assert.equal(warming.tone, 'muted');
-
-  // Idle (0% used)
-  const idle = computeWindowQuotaForecast(
-    {
-      used_pct: 0,
-      remaining_pct: 100,
-      window_secs: weekSecs,
-      resets_at: halfWeekLater,
-      amount_used: 0,
-      amount_limit: 1000,
-      unit: 'credits',
-    },
-    nowMs
-  );
-  assert.ok(idle);
-  assert.equal(idle.status, 'idle');
-  assert.equal(idle.tone, 'ok');
-  assert.match(idle.detail, /1,000 credits/);
-
-  // Exhausted (100% used)
-  const exhausted = computeWindowQuotaForecast(
-    {
-      used_pct: 100,
-      remaining_pct: 0,
-      window_secs: weekSecs,
-      resets_at: halfWeekLater,
-    },
-    nowMs
-  );
-  assert.ok(exhausted);
-  assert.equal(exhausted.status, 'exhausted');
-  assert.equal(exhausted.tone, 'danger');
-
-  // Missing window_secs or expired resets_at -> null
+  assert.equal(formatWindowApiPriceEstimate(null, 'USD'), null);
   assert.equal(
-    computeWindowQuotaForecast({ used_pct: 20, remaining_pct: 80, resets_at: halfWeekLater }, nowMs),
-    null
-  );
-  assert.equal(
-    computeWindowQuotaForecast(
-      { used_pct: 20, remaining_pct: 80, window_secs: weekSecs, resets_at: new Date(nowMs - 1000).toISOString() },
-      nowMs
+    formatWindowApiPriceEstimate(
+      {
+        full_window_usd: 0,
+        remaining_usd: 0,
+        observed_used_usd: 0,
+        sample_requests: 0,
+        basis: 'observed',
+      },
+      'USD'
     ),
     null
   );

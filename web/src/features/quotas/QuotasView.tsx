@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { api, isAbortError } from '../../lib/api';
 import { useMountedRef } from '../../lib/hooks';
 import type { QuotaCard, QuotaCardsResponse } from '../../lib/types';
-import { formatRelativeTime } from '../../lib/utils/index.ts';
+import { CNY_RATE, formatRelativeTime } from '../../lib/utils/index.ts';
 import { EmptyState } from '../../ui/EmptyState';
 import { RefreshIcon } from '../../ui/icons';
 import { QuotaCardItem } from './QuotaCardItem';
@@ -75,6 +75,7 @@ export function QuotasView({
   const [refreshingAll, setRefreshingAll] = useState<boolean>(false);
   const [refreshingCardIds, setRefreshingCardIds] = useState<Set<string>>(() => new Set());
   const [category, setCategory] = useState<QuotaCategoryFilter>('all');
+  const [currency, setCurrency] = useState<'USD' | 'CNY'>('USD');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const mountedRef = useMountedRef();
@@ -290,6 +291,24 @@ export function QuotasView({
             );
           })}
         </div>
+
+        <div class="seg-group" role="group" aria-label="估值币种">
+          <button
+            type="button"
+            class={currency === 'USD' ? 'seg-btn active' : 'seg-btn'}
+            onClick={() => setCurrency('USD')}
+          >
+            USD
+          </button>
+          <button
+            type="button"
+            class={currency === 'CNY' ? 'seg-btn active' : 'seg-btn'}
+            title={`CNY · 1 USD ≈ ${CNY_RATE} CNY`}
+            onClick={() => setCurrency('CNY')}
+          >
+            CNY
+          </button>
+        </div>
       </div>
 
       <QuotaKpiStrip cards={cards} nowMs={nowMs} />
@@ -364,6 +383,7 @@ export function QuotasView({
               key={card.id}
               card={card}
               nowMs={nowMs}
+              currency={currency}
               isCardRefreshing={refreshingCardIds.has(card.id)}
               refreshingAll={refreshingAll}
               onRefreshCard={(c) => void handleRefreshCard(c)}
