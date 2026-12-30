@@ -26,7 +26,25 @@
 | `crates/pica-cli` | 最终单二进制 CLI（`pica`） |
 | `web/` | 轻量本地 Web 控制台（Vite + Preact + TypeScript，构建产物 ~33 KB gzipped，零外部 CDN） |
 
-## 构建
+## 安装
+
+### 预编译二进制（推荐，支持 macOS / Linux / Windows）
+
+**macOS / Linux：**
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/L14nY1Wang/pica/releases/latest/download/pica-cli-installer.sh | sh
+```
+
+**Windows (PowerShell)：**
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/L14nY1Wang/pica/releases/latest/download/pica-cli-installer.ps1 | iex"
+```
+
+也可以直接从 [GitHub Releases](https://github.com/L14nY1Wang/pica/releases) 下载对应平台的压缩包并核对 `sha256.sum`。
+
+## 从源码构建
 
 ```sh
 # 1. 构建内嵌 Web 控制台

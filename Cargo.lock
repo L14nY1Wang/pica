@@ -1271,7 +1271,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pica-agents"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "dirs",
@@ -1288,7 +1288,7 @@ dependencies = [
 
 [[package]]
 name = "pica-cli"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1309,7 +1309,7 @@ dependencies = [
 
 [[package]]
 name = "pica-core"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1335,7 +1335,7 @@ dependencies = [
 
 [[package]]
 name = "pica-gateway"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1366,7 +1366,7 @@ dependencies = [
 
 [[package]]
 name = "pica-plugin"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "pica-proto"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "chrono",
@@ -1398,7 +1398,7 @@ dependencies = [
 
 [[package]]
 name = "pica-redact"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "hex",
@@ -1413,7 +1413,7 @@ dependencies = [
 
 [[package]]
 name = "pica-router"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "hex",
@@ -1426,7 +1426,7 @@ dependencies = [
 
 [[package]]
 name = "pica-types"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "dirs",

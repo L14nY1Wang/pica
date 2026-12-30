@@ -34,8 +34,18 @@ jobs:
           name: web-dist
           path: web/dist
 
+  opencode-bridge:
+    name: OpenCode Bridge Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test bridges/pica-opencode-bridge/test/bridge.test.mjs
+
   rust:
-    name: Rust Workspace Tests
+    name: Rust Workspace Tests (Linux)
     needs: web
     runs-on: ubuntu-latest
     steps:
@@ -47,3 +57,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
+
+  cross-os-check:
+    name: Cross-OS Build Check (${{ matrix.os }})
+    needs: web
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p pica-cli --bin pica

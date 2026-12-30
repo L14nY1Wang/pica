@@ -1,0 +1,17 @@
+# Pre-build steps injected by cargo-dist before `dist build` runs `cargo build`.
+# pica-gateway embeds `web/dist` at compile time via `rust-embed`.
+# Note: cargo-dist's step serializer does not forward `working-directory`, so we pass `--dir web`.
+- name: Setup pnpm
+  uses: pnpm/action-setup@v4
+  with:
+    version: 10
+- name: Setup Node.js
+  uses: actions/setup-node@v4
+  with:
+    node-version: 22
+    cache: pnpm
+    cache-dependency-path: web/pnpm-lock.yaml
+- name: Install Web Console dependencies
+  run: pnpm --dir web install --frozen-lockfile
+- name: Build embedded Web Console
+  run: pnpm --dir web run build

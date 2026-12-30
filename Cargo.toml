@@ -13,10 +13,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 license-file = "LICENSE"
 authors = ["pica contributors"]
+description = "Lightweight, security-first local LLM token gateway and coding agent manager"
+repository = "https://github.com/L14nY1Wang/pica"
 
 [workspace.dependencies]
 # Async & HTTP
@@ -81,3 +83,8 @@ pica-gateway = { path = "crates/pica-gateway" }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
