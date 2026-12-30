@@ -4,10 +4,15 @@ import {
   API_DIRECT_SOURCE_ID,
   DIRECT_ROUTE_ID,
   PICA_HUB_ID,
+  buildProviderDiagnostics,
   buildRoutingGraph,
+  buildSourceDiagnostics,
+  computeIdealRemainingPctAt,
   computeRoutingSpotlight,
   curvesEqual,
+  formatCooldownCountdown,
   formatDecisionNote,
+  formatDurationSecsCompact,
   isCooldownActive,
   isMemberPreferred,
   memberKeyOf,
@@ -18,7 +23,10 @@ import {
 } from './routingGraph.ts';
 import type {
   AgentStatus,
+  MemberHealthSnapshot,
   ProviderWithStatus,
+  QuotaSignal,
+  RoutingDecisionRecord,
   RoutingGroup,
   UsageRecord,
 } from '../../lib/types.ts';
@@ -541,4 +549,589 @@ test('omp traffic with :max suffix pulses only omp -> workbuddy, leaving idle ag
   });
   assert.equal(settledGraph.leftEdges.find((e) => e.fromId === 'omp')?.pulsing, false);
   assert.equal(settledGraph.rightEdges.find((e) => e.toId === 'workbuddy')?.pulsing, false);
+});
+
+test('formatCooldownCountdown, formatDurationSecsCompact, and computeIdealRemainingPctAt compute deterministic countdowns and pace', () => {
+  const nowMs = Date.parse('2026-12-29T10:00:00Z');
+  assert.equal(formatDurationSecsCompact(45), '45s');
+  assert.equal(formatDurationSecsCompact(125), '2m 5s');
+  assert.equal(formatDurationSecsCompact(7200), '2h');
+
+  assert.deepEqual(formatCooldownCountdown(null, nowMs), {
+    active: false,
+    remainingSecs: 0,
+    label: '就绪',
+  });
+  assert.deepEqual(formatCooldownCountdown('2026-12-29T09:59:50Z', nowMs), {
+    active: false,
+    remainingSecs: 0,
+    label: '已恢复',
+  });
+  assert.deepEqual(formatCooldownCountdown('2026-12-29T10:02:15Z', nowMs), {
+    active: true,
+    remainingSecs: 135,
+    label: '冷却 2m 15s',
+  });
+
+  // 5h window with 2.5h remaining -> 50% ideal remaining
+  assert.equal(
+    computeIdealRemainingPctAt('5h', '2026-12-29T12:30:00Z', nowMs),
+    50
+  );
+  // Daily window expired -> null
+  assert.equal(
+    computeIdealRemainingPctAt('daily', '2026-12-29T09:00:00Z', nowMs),
+    null
+  );
+  // Exact boundary (t === nowMs) -> null
+  assert.equal(
+    computeIdealRemainingPctAt('daily', '2026-12-29T10:00:00Z', nowMs),
+    null
+  );
+  assert.equal(computeIdealRemainingPctAt('unknown', '2026-12-29T12:00:00Z', nowMs), null);
+});
+
+test('buildProviderDiagnostics aggregates key pool, candidate health, cooldowns, quotas with pace, and provider decisions', () => {
+  const nowMs = Date.parse('2026-12-29T10:00:00Z');
+  const anthropic: ProviderWithStatus = {
+    ...makeProvider('anthropic', ['claude-sonnet-4', 'claude-opus-4']),
+    protocol: 'anthropic',
+    key_count: 2,
+    key_refs: ['provider:anthropic:k1', 'provider:anthropic:k2'],
+    key_statuses: [
+      {
+        key_ref: 'provider:anthropic:k1',
+        label: 'primary',
+        enabled: true,
+        has_secret: true,
+        cooldown_remaining_secs: 90,
+        proxy_mode: { mode: 'inherit' },
+        weight: 2,
+      },
+      {
+        key_ref: 'provider:anthropic:k2',
+        label: 'backup',
+        enabled: true,
+        has_secret: true,
+        cooldown_remaining_secs: null,
+        proxy_mode: { mode: 'inherit' },
+        weight: 1,
+      },
+    ],
+  };
+  const openai = makeProvider('openai', ['gpt-4o']);
+  const group = makeGroup('coding', [
+    { provider_id: 'anthropic', model_id: 'claude-sonnet-4', weight: 2, enabled: true },
+    { provider_id: 'anthropic', model_id: 'claude-opus-4', weight: 1, enabled: true },
+    { provider_id: 'openai', model_id: 'gpt-4o', weight: 1, enabled: true },
+  ]);
+
+  const healthList: MemberHealthSnapshot[] = [
+    {
+      member_key: 'anthropic:claude-sonnet-4',
+      consecutive_failures: 2,
+      total_requests: 20,
+      total_failures: 3,
+      total_tokens: 45_000,
+      cooldown_until: '2026-12-29T10:01:30Z',
+      last_status_code: 429,
+      last_failure_at: '2026-12-29T09:59:55Z',
+    },
+    {
+      member_key: 'anthropic:claude-opus-4',
+      consecutive_failures: 0,
+      total_requests: 10,
+      total_failures: 1,
+      total_tokens: 15_000,
+      last_status_code: 200,
+    },
+    {
+      member_key: 'openai:gpt-4o',
+      consecutive_failures: 0,
+      total_requests: 50,
+      total_failures: 0,
+      total_tokens: 80_000,
+    },
+  ];
+
+  const quotas: QuotaSignal[] = [
+    {
+      member_key: 'anthropic:claude-sonnet-4',
+      window_name: '5h',
+      remaining_pct: 32,
+      resets_at: '2026-12-29T12:30:00Z', // 50% ideal remaining -> paceDelta = +18
+      remaining_usd: 14.5,
+      updated_at: '2026-12-29T09:59:00Z',
+    },
+    {
+      member_key: 'anthropic:claude-opus-4',
+      window_name: 'daily',
+      remaining_pct: 80,
+      resets_at: '2026-12-29T22:00:00Z', // 50% ideal remaining -> paceDelta = -30
+      remaining_usd: null,
+      updated_at: '2026-12-29T09:59:00Z',
+    },
+    {
+      member_key: 'openai:gpt-4o',
+      window_name: 'daily',
+      remaining_pct: 90,
+      updated_at: '2026-12-29T09:59:00Z',
+    },
+  ];
+
+  const decisions: RoutingDecisionRecord[] = [
+    {
+      ts: '2026-12-29T09:59:50Z',
+      target: 'group/coding',
+      chosen_member: 'anthropic:claude-opus-4',
+      strategy: 'smart',
+      reason: 'failover',
+      sticky_hit: false,
+      attempts: 2,
+    },
+    {
+      ts: '2026-12-29T09:58:00Z',
+      target: 'group/coding',
+      chosen_member: 'openai:gpt-4o',
+      strategy: 'smart',
+      reason: 'quota',
+      sticky_hit: false,
+      attempts: 1,
+    },
+  ];
+
+  const graph = buildRoutingGraph({
+    groups: [group],
+    providers: [anthropic, openai],
+    wiredAgents: [],
+    decisions,
+    usageRecent: [],
+    healthList,
+    quotas,
+    scope: 'all',
+    nowMs,
+  });
+  const anthropicNode = graph.providers.find((p) => p.id === 'anthropic');
+  assert.ok(anthropicNode);
+
+  const diag = buildProviderDiagnostics({
+    node: anthropicNode,
+    providers: [anthropic, openai],
+    groups: [group],
+    healthList,
+    quotas,
+    decisions,
+    nowMs,
+  });
+
+  assert.equal(diag.keyCount, 2);
+  assert.equal(diag.enabledKeyCount, 2);
+  assert.equal(diag.coolingKeyCount, 1);
+  assert.equal(diag.healthSummary.healthyCount, 1);
+  assert.equal(diag.healthSummary.coolingCount, 1);
+  assert.equal(diag.healthSummary.failingCount, 0);
+  assert.equal(diag.healthSummary.totalRequests, 30);
+  assert.equal(diag.healthSummary.totalFailures, 4);
+  assert.equal(diag.healthSummary.nextCooldownExpirySecs, 90);
+
+  // Quotas sorted tightest-first with pace delta
+  assert.equal(diag.quotas.length, 2);
+  assert.equal(diag.quotas[0].modelLabel, 'claude-sonnet-4');
+  assert.equal(diag.quotas[0].remainingUsd, 14.5);
+  assert.equal(diag.quotas[0].idealRemainingPct, 50);
+  assert.equal(diag.quotas[0].paceDeltaPct, 18);
+  assert.equal(diag.quotas[1].paceDeltaPct, -30);
+
+  // Decisions filtered strictly to anthropic
+  assert.equal(diag.recentDecisions.length, 1);
+  assert.equal(diag.recentDecisions[0].chosen_member, 'anthropic:claude-opus-4');
+});
+
+test('buildSourceDiagnostics aggregates agent and API-direct gateway traffic while ignoring local records', () => {
+  const nowMs = Date.parse('2026-12-29T10:05:00Z');
+  const providers = [makeProvider('anthropic', ['claude-sonnet-4'])];
+  const group = makeGroup('coding', [
+    { provider_id: 'anthropic', model_id: 'claude-sonnet-4', weight: 1, enabled: true },
+  ]);
+  const wiredAgents: AgentStatus[] = [
+    {
+      id: 'omp',
+      name: 'oh-my-pi',
+      installed: true,
+      wired: true,
+      current_model: 'group/coding',
+      config_paths: ['/Users/alice/.omp/agent/config.yml'],
+      protocol: 'openai_chat',
+      source: 'builtin',
+      wired_gateway_url: 'http://127.0.0.1:3426/v1',
+    },
+  ];
+
+  const usageRecent: UsageRecord[] = [
+    {
+      id: 'gw-omp-1',
+      ts: '2026-12-29T10:04:00Z',
+      source: 'gateway',
+      provider_id: 'anthropic',
+      model_id: 'claude-sonnet-4',
+      group_id: 'coding',
+      agent_id: 'omp',
+      protocol: 'anthropic',
+      status_code: 200,
+      input_tokens: 1000,
+      output_tokens: 500,
+      cache_read_tokens: 200,
+      cache_write_tokens: 0,
+      reasoning_tokens: 0,
+      cost_usd: 0.02,
+      latency_ms: 400,
+      redacted_count: 0,
+      streamed: true,
+    },
+    {
+      id: 'gw-omp-err',
+      ts: '2026-12-29T09:00:00Z', // 65 min ago -> outside 10m live window, still in 24h
+      source: 'gateway',
+      provider_id: 'anthropic',
+      model_id: 'claude-sonnet-4',
+      group_id: 'coding',
+      agent_id: 'omp',
+      protocol: 'anthropic',
+      status_code: 429,
+      input_tokens: 100,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      reasoning_tokens: 0,
+      cost_usd: 0,
+      latency_ms: 200,
+      redacted_count: 0,
+      streamed: false,
+    },
+    {
+      id: 'gw-omp-stale-3d',
+      ts: '2026-12-26T10:00:00Z', // 3 days old -> excluded from 24h source diagnostics
+      source: 'gateway',
+      provider_id: 'anthropic',
+      model_id: 'claude-sonnet-4',
+      group_id: 'coding',
+      agent_id: 'omp',
+      protocol: 'anthropic',
+      status_code: 500,
+      input_tokens: 5000,
+      output_tokens: 2000,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      reasoning_tokens: 0,
+      cost_usd: 1.5,
+      latency_ms: 9999,
+      redacted_count: 0,
+      streamed: false,
+    },
+    {
+      id: 'local-omp-ignored',
+      ts: '2026-12-29T10:04:30Z',
+      source: 'local',
+      provider_id: 'anthropic',
+      model_id: 'claude-sonnet-4',
+      group_id: null,
+      agent_id: 'omp',
+      protocol: 'local',
+      status_code: 200,
+      input_tokens: 9999,
+      output_tokens: 9999,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      reasoning_tokens: 0,
+      cost_usd: 9.99,
+      latency_ms: 100,
+      redacted_count: 0,
+      streamed: false,
+    },
+    {
+      id: 'gw-api-direct',
+      ts: '2026-12-29T10:03:00Z',
+      source: 'gateway',
+      provider_id: 'anthropic',
+      model_id: 'claude-sonnet-4',
+      group_id: null,
+      agent_id: null,
+      protocol: 'anthropic',
+      status_code: 200,
+      input_tokens: 300,
+      output_tokens: 100,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      reasoning_tokens: 0,
+      cost_usd: 0.005,
+      latency_ms: 300,
+      redacted_count: 0,
+      streamed: false,
+    },
+  ];
+
+  const decisions: RoutingDecisionRecord[] = [
+    {
+      ts: '2026-12-29T10:04:00Z',
+      target: 'group/coding',
+      chosen_member: 'anthropic:claude-sonnet-4',
+      strategy: 'smart',
+      reason: 'best',
+      sticky_hit: true,
+      attempts: 1,
+    },
+  ];
+
+  const graph = buildRoutingGraph({
+    groups: [group],
+    providers,
+    wiredAgents,
+    decisions,
+    usageRecent,
+    healthList: [],
+    quotas: [],
+    scope: 'active',
+    nowMs,
+  });
+
+  const ompNode = graph.sources.find((s) => s.id === 'omp');
+  const apiNode = graph.sources.find((s) => s.id === API_DIRECT_SOURCE_ID);
+  assert.ok(ompNode);
+  assert.ok(apiNode);
+
+  const ompDiag = buildSourceDiagnostics({
+    node: ompNode,
+    agents: wiredAgents,
+    groups: [group],
+    usageRecent,
+    decisions,
+    nowMs,
+  });
+  assert.equal(ompDiag.wired, true);
+  assert.equal(ompDiag.targetGroups.map((g) => g.id).includes('coding'), true);
+  assert.equal(ompDiag.trafficSummary.recentHits, 2);
+  assert.equal(ompDiag.trafficSummary.liveHits, 1);
+  assert.equal(ompDiag.trafficSummary.errorHits, 1);
+  assert.equal(ompDiag.trafficSummary.totalTokens, 1800);
+  assert.equal(ompDiag.trafficSummary.avgLatencyMs, 300);
+  assert.equal(ompDiag.recentDecisions.length, 1);
+
+  const apiDiag = buildSourceDiagnostics({
+    node: apiNode,
+    agents: wiredAgents,
+    groups: [group],
+    usageRecent,
+    decisions,
+    nowMs,
+  });
+  assert.equal(apiDiag.trafficSummary.recentHits, 1);
+  assert.equal(apiDiag.trafficSummary.totalTokens, 400);
+});
+
+test('buildRoutingGraph handles colon-bearing model IDs, empty providers with wired agents, and missing quotas', () => {
+  const nowMs = Date.parse('2026-12-29T10:00:00Z');
+  const ollama = makeProvider('ollama', ['qwen2.5:14b']);
+  const openrouter = makeProvider('openrouter', ['deepseek/deepseek-r1:free']);
+  const group = makeGroup('local-mix', [
+    { provider_id: 'ollama', model_id: 'qwen2.5:14b', weight: 1, enabled: true },
+    {
+      provider_id: 'openrouter',
+      model_id: 'deepseek/deepseek-r1:free',
+      key_ref: 'provider:openrouter:k2',
+      weight: 1,
+      enabled: true,
+    },
+  ]);
+
+  const wiredAgents: AgentStatus[] = [
+    {
+      id: 'claude-code',
+      name: 'Claude Code',
+      installed: true,
+      wired: true,
+      current_model: 'pica/ollama/qwen2.5:14b',
+      config_paths: [],
+      protocol: 'anthropic',
+      source: 'builtin',
+    },
+  ];
+
+  // 1. Colon-bearing models with missing quotas
+  const colonGraph = buildRoutingGraph({
+    groups: [group],
+    providers: [ollama, openrouter],
+    wiredAgents,
+    decisions: [],
+    usageRecent: [],
+    healthList: [],
+    quotas: [],
+    scope: 'all',
+    nowMs,
+  });
+  const ollamaNode = colonGraph.providers.find((p) => p.id === 'ollama');
+  const orNode = colonGraph.providers.find((p) => p.id === 'openrouter');
+  assert.ok(ollamaNode);
+  assert.ok(orNode);
+  assert.equal(ollamaNode.candidates[0].modelId, 'qwen2.5:14b');
+  assert.equal(ollamaNode.statusText, '健康');
+  assert.equal(orNode.candidates[0].modelId, 'deepseek/deepseek-r1:free');
+  assert.equal(orNode.candidates[0].keyLabel, 'k2');
+
+  const orDiag = buildProviderDiagnostics({
+    node: orNode,
+    providers: [ollama, openrouter],
+    groups: [group],
+    healthList: [],
+    quotas: [],
+    decisions: [],
+    nowMs,
+  });
+  assert.equal(orDiag.quotas.length, 0);
+  assert.equal(orDiag.candidates[0].modelId, 'deepseek/deepseek-r1:free');
+
+  // 2. Empty providers with wired agents (should not crash; falls back gracefully)
+  const emptyProvGraph = buildRoutingGraph({
+    groups: [],
+    providers: [],
+    wiredAgents,
+    decisions: [],
+    usageRecent: [],
+    healthList: [],
+    quotas: [],
+    scope: 'active',
+    nowMs,
+  });
+  assert.equal(emptyProvGraph.sources.length, 1);
+  assert.equal(emptyProvGraph.hubRoutes[0].id, DIRECT_ROUTE_ID);
+  assert.equal(emptyProvGraph.providers.length, 1);
+  assert.equal(emptyProvGraph.providers[0].id, 'ollama');
+  assert.equal(emptyProvGraph.providers[0].allowWebFetch, false);
+});
+
+test('buildProviderDiagnostics clears expired cooldowns when nowMs advances past cooldown_until', () => {
+  const t0 = Date.parse('2026-12-29T10:00:00Z');
+  const t1 = t0 + 6_000;
+  const openai = makeProvider('openai', ['gpt-4o']);
+  const group = makeGroup('coding', [
+    { provider_id: 'openai', model_id: 'gpt-4o', weight: 1, enabled: true },
+  ]);
+  const healthList: MemberHealthSnapshot[] = [
+    {
+      member_key: 'openai:gpt-4o',
+      consecutive_failures: 0,
+      total_requests: 10,
+      total_failures: 1,
+      total_tokens: 1000,
+      cooldown_until: new Date(t0 + 5_000).toISOString(),
+      last_status_code: 429,
+    },
+  ];
+
+  // Topology snapshot captured while cooldown is still active (5s left)
+  const graphAtT0 = buildRoutingGraph({
+    groups: [group],
+    providers: [openai],
+    wiredAgents: [],
+    decisions: [],
+    usageRecent: [],
+    healthList,
+    quotas: [],
+    scope: 'all',
+    nowMs: t0,
+  });
+  const node = graphAtT0.providers.find((p) => p.id === 'openai');
+  assert.ok(node);
+  assert.equal(node.candidates[0].cooling, true);
+
+  // Diagnostics drawer ticks past cooldown_until before the 5s graph poll refreshes
+  const diagAtT1 = buildProviderDiagnostics({
+    node,
+    providers: [openai],
+    groups: [group],
+    healthList,
+    quotas: [],
+    decisions: [],
+    nowMs: t1,
+  });
+
+  assert.equal(diagAtT1.candidates[0].cooling, false);
+  assert.equal(diagAtT1.candidates[0].cooldownRemainingSecs, null);
+  assert.equal(diagAtT1.healthSummary.coolingCount, 0);
+  assert.equal(diagAtT1.healthSummary.healthyCount, 1);
+});
+
+test('buildProviderDiagnostics decays key cooldowns relative to providersLoadedAtMs and clears once expired', () => {
+  const loadedAt = Date.parse('2026-12-29T10:00:00Z');
+  const anthropic: ProviderWithStatus = {
+    ...makeProvider('anthropic', ['claude-sonnet-4']),
+    key_count: 2,
+    key_refs: ['provider:anthropic:k1', 'provider:anthropic:k2'],
+    key_statuses: [
+      {
+        key_ref: 'provider:anthropic:k1',
+        label: 'primary',
+        enabled: true,
+        has_secret: true,
+        cooldown_remaining_secs: 90,
+        proxy_mode: { mode: 'inherit' },
+        weight: 1,
+      },
+      {
+        key_ref: 'provider:anthropic:k2',
+        label: 'backup',
+        enabled: true,
+        has_secret: true,
+        cooldown_remaining_secs: null,
+        proxy_mode: { mode: 'inherit' },
+        weight: 1,
+      },
+    ],
+  };
+  const group = makeGroup('coding', [
+    { provider_id: 'anthropic', model_id: 'claude-sonnet-4', weight: 1, enabled: true },
+  ]);
+  const graph = buildRoutingGraph({
+    groups: [group],
+    providers: [anthropic],
+    wiredAgents: [],
+    decisions: [],
+    usageRecent: [],
+    healthList: [],
+    quotas: [],
+    scope: 'all',
+    nowMs: loadedAt,
+  });
+  const node = graph.providers.find((p) => p.id === 'anthropic');
+  assert.ok(node);
+
+  // 30.2s after providers loaded -> ceil(90 - 30.2) = 60s remaining
+  const midDiag = buildProviderDiagnostics({
+    node,
+    providers: [anthropic],
+    groups: [group],
+    healthList: [],
+    quotas: [],
+    decisions: [],
+    nowMs: loadedAt + 30_200,
+    providersLoadedAtMs: loadedAt,
+  });
+  assert.equal(midDiag.keyStatuses[0].cooldown_remaining_secs, 60);
+  assert.equal(midDiag.keyStatuses[1].cooldown_remaining_secs, null);
+  assert.equal(midDiag.coolingKeyCount, 1);
+  assert.equal(midDiag.healthSummary.nextCooldownExpirySecs, 60);
+
+  // 95s after providers loaded -> cooldown expired
+  const expiredDiag = buildProviderDiagnostics({
+    node,
+    providers: [anthropic],
+    groups: [group],
+    healthList: [],
+    quotas: [],
+    decisions: [],
+    nowMs: loadedAt + 95_000,
+    providersLoadedAtMs: loadedAt,
+  });
+  assert.equal(expiredDiag.keyStatuses[0].cooldown_remaining_secs, 0);
+  assert.equal(expiredDiag.coolingKeyCount, 0);
+  assert.equal(expiredDiag.healthSummary.nextCooldownExpirySecs, null);
 });

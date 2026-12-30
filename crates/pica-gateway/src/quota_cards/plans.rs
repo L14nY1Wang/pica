@@ -1,25 +1,37 @@
 //! Source 2: API-key coding plans (`plan-api`):
 //! Zhipu/Z.AI, Kimi Coding, MiniMax, OpenCode Zen Go, Xiaomi MiMo, Synthetic, and TokenCake.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
-use pica_core::{resolve_proxy, ProviderConfig, ProviderKind, QuotaSignal};
+use pica_core::{resolve_proxy, ProviderConfig, ProviderKeyEntry, ProviderKind, QuotaSignal};
 use pica_router::format_member_key;
 use serde_json::Value;
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::quota_cards::{
-    clamp_pct, duration_after, format_plan_name, infer_window_secs, key_account_label,
-    name_and_label_from_secs, parse_timestamp_value, resolve_provider_first_key, round2,
-    send_json_request, value_as_f64, value_as_u64, window_label, QuotaCard,
-    QuotaWindowCard,
+    clamp_pct, duration_after, earliest_reset, format_plan_name, infer_window_secs,
+    infer_window_secs_with_reset, key_account_label, name_and_label_from_secs,
+    parse_timestamp_value, resolve_provider_enabled_keys, round2, send_json_request, value_as_f64,
+    value_as_u64, window_label, QuotaCard, QuotaWindowCard, MAX_PLAN_KEYS, MULTI_KEY_POOL_LABEL,
 };
 use crate::state::GatewayState;
 
 const PLAN_API_TIMEOUT: Duration = Duration::from_secs(7);
+
+#[derive(Debug, Clone)]
+enum PlanTarget {
+    Zhipu(String),
+    KimiCoding(String),
+    MiniMax(String),
+    OpenCodeZen,
+    XiaomiMimo(String),
+    Synthetic,
+    TokenCake(String),
+}
 
 pub(super) async fn fetch_plan_cards(
     state: &GatewayState,
@@ -58,16 +70,6 @@ async fn fetch_single_plan_card(
     let host = parsed_url.host_str()?.to_ascii_lowercase();
     let path_lower = parsed_url.path().to_ascii_lowercase();
 
-    enum PlanTarget {
-        Zhipu(String),
-        KimiCoding(String),
-        MiniMax(String),
-        OpenCodeZen,
-        XiaomiMimo(String),
-        Synthetic,
-        TokenCake(String),
-    }
-
     let target = if matches!(host.as_str(), "open.bigmodel.cn" | "api.z.ai") {
         PlanTarget::Zhipu(format!("https://{host}/api/monitor/usage/quota/limit"))
     } else if matches!(host.as_str(), "api.kimi.com" | "api.kimi.ai")
@@ -97,7 +99,74 @@ async fn fetch_single_plan_card(
         return None;
     };
 
-    let (key_entry, secret) = resolve_provider_first_key(state, provider).await?;
+    let keys = resolve_provider_enabled_keys(state, provider, MAX_PLAN_KEYS).await;
+    if keys.is_empty() {
+        return None;
+    }
+    let now = Utc::now();
+
+    if keys.len() == 1 {
+        let (key_entry, secret) = &keys[0];
+        let mut card =
+            fetch_single_key_plan_card(state, provider, &target, key_entry, secret, default_proxy, now)
+                .await?;
+        fill_missing_window_secs(&mut card, now);
+        if card.error.is_none() && !card.windows.is_empty() {
+            sync_plan_card_to_router(state, provider, &key_entry.key_ref, &card, now).await;
+        }
+        return Some(card);
+    }
+
+    let futures = keys.iter().enumerate().map(|(idx, (entry, secret))| {
+        let tgt = target.clone();
+        async move {
+            let mut card =
+                fetch_single_key_plan_card(state, provider, &tgt, entry, secret, default_proxy, now)
+                    .await;
+            if let Some(ref mut c) = card {
+                fill_missing_window_secs(c, now);
+            }
+            (idx, entry, card)
+        }
+    });
+
+    let results = join_all(futures).await;
+    let mut succeeded: Vec<(String, QuotaCard)> = Vec::new();
+    let mut first_error: Option<QuotaCard> = None;
+    let mut failed_count: usize = 0;
+
+    for (idx, entry, card_opt) in results {
+        let Some(card) = card_opt else {
+            continue;
+        };
+        if card.error.is_none() && !card.windows.is_empty() {
+            sync_plan_card_to_router(state, provider, &entry.key_ref, &card, now).await;
+            let key_label = card
+                .account
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("Key #{}", idx + 1));
+            succeeded.push((key_label, card));
+        } else if card.error.is_some() {
+            failed_count += 1;
+            if first_error.is_none() {
+                first_error = Some(card);
+            }
+        }
+    }
+
+    aggregate_multi_key_plan_cards(provider, succeeded, first_error, failed_count, keys.len(), now)
+}
+
+async fn fetch_single_key_plan_card(
+    state: &GatewayState,
+    provider: &ProviderConfig,
+    target: &PlanTarget,
+    key_entry: &ProviderKeyEntry,
+    secret: &Zeroizing<String>,
+    default_proxy: Option<&str>,
+    now: DateTime<Utc>,
+) -> Option<QuotaCard> {
     let secret_str = secret.trim();
 
     // MiniMax pay-as-you-go keys (`sk-api-...`) are not token-plan keys.
@@ -105,7 +174,7 @@ async fn fetch_single_plan_card(
         return None;
     }
 
-    let account = key_account_label(&key_entry);
+    let account = key_account_label(key_entry);
     let resolved_proxy = resolve_proxy(
         &key_entry.proxy_mode,
         &provider.proxy_mode,
@@ -115,13 +184,12 @@ async fn fetch_single_plan_card(
     let client = state
         .http_client(&resolved_proxy, PLAN_API_TIMEOUT.as_secs())
         .ok()?;
-    let now = Utc::now();
 
-    let card = match target {
+    match target {
         PlanTarget::Zhipu(url) => {
             // Zhipu quota monitor expects bare API key (NOT Bearer).
             let req = client
-                .get(&url)
+                .get(url)
                 .timeout(PLAN_API_TIMEOUT)
                 .header("Accept", "application/json")
                 .header("Authorization", secret_str);
@@ -137,7 +205,7 @@ async fn fetch_single_plan_card(
         }
         PlanTarget::KimiCoding(url) => {
             let req = client
-                .get(&url)
+                .get(url)
                 .timeout(PLAN_API_TIMEOUT)
                 .header("Accept", "application/json")
                 .header("Authorization", format!("Bearer {secret_str}"));
@@ -156,7 +224,7 @@ async fn fetch_single_plan_card(
         }
         PlanTarget::MiniMax(url) => {
             let req = client
-                .get(&url)
+                .get(url)
                 .timeout(PLAN_API_TIMEOUT)
                 .header("Accept", "application/json")
                 .header("Authorization", format!("Bearer {secret_str}"));
@@ -191,7 +259,7 @@ async fn fetch_single_plan_card(
         }
         PlanTarget::XiaomiMimo(url) => {
             let req = client
-                .get(&url)
+                .get(url)
                 .timeout(PLAN_API_TIMEOUT)
                 .header("Accept", "application/json")
                 .header("Authorization", format!("Bearer {secret_str}"));
@@ -229,7 +297,7 @@ async fn fetch_single_plan_card(
         }
         PlanTarget::TokenCake(url) => {
             let req = client
-                .get(&url)
+                .get(url)
                 .timeout(PLAN_API_TIMEOUT)
                 .header("Accept", "application/json")
                 .header("Authorization", format!("Bearer {secret_str}"));
@@ -246,15 +314,175 @@ async fn fetch_single_plan_card(
                 Err(err) => Some(plan_error_card(provider, account, err, now)),
             }
         }
-    };
+    }
+}
 
-    if let Some(ref c) = card {
-        if c.error.is_none() && !c.windows.is_empty() {
-            sync_plan_card_to_router(state, provider, &key_entry.key_ref, c, now).await;
+fn fill_missing_window_secs(card: &mut QuotaCard, now: DateTime<Utc>) {
+    for w in &mut card.windows {
+        if w.window_secs.is_none() {
+            w.window_secs = infer_window_secs_with_reset(&w.name, w.resets_at, now);
+        }
+    }
+}
+
+fn aggregate_multi_key_plan_cards(
+    provider: &ProviderConfig,
+    mut succeeded: Vec<(String, QuotaCard)>,
+    first_error: Option<QuotaCard>,
+    failed_count: usize,
+    total_keys: usize,
+    now: DateTime<Utc>,
+) -> Option<QuotaCard> {
+    if succeeded.is_empty() {
+        return first_error.map(|mut err_card| {
+            err_card.account = Some(format!("{total_keys} 把 Key"));
+            err_card
+        });
+    }
+    if succeeded.len() == 1 {
+        let (_, mut single) = succeeded.remove(0);
+        if failed_count > 0 {
+            single.error = Some(format!("另有 {failed_count} 把 Key 额度查询失败"));
+        }
+        return Some(single);
+    }
+
+    let key_count = succeeded.len();
+    let mut window_order: Vec<String> = Vec::new();
+    let mut by_name: HashMap<String, Vec<&QuotaWindowCard>> = HashMap::new();
+
+    for (_, card) in &succeeded {
+        for w in card.windows.iter().filter(|w| !w.aside) {
+            if !by_name.contains_key(&w.name) {
+                window_order.push(w.name.clone());
+            }
+            by_name.entry(w.name.clone()).or_default().push(w);
         }
     }
 
-    card
+    let mut windows: Vec<QuotaWindowCard> = Vec::new();
+    for wname in &window_order {
+        let Some(members) = by_name.get(wname) else {
+            continue;
+        };
+        if members.is_empty() {
+            continue;
+        }
+        let first = members[0];
+        let all_have_limits = members
+            .iter()
+            .all(|m| m.amount_limit.is_some_and(|l| l > 0.0) && m.amount_used.is_some());
+        let unit = first.unit.clone();
+        let compatible_units = members.iter().all(|m| m.unit == unit);
+
+        let (amount_used, amount_limit, remaining_pct, used_pct) =
+            if all_have_limits && compatible_units {
+                let mut total_used = 0.0;
+                let mut total_limit = 0.0;
+                for m in members {
+                    let lim = m.amount_limit.unwrap_or(0.0);
+                    let u = m.amount_used.unwrap_or(0.0).clamp(0.0, lim);
+                    total_limit += lim;
+                    total_used += u;
+                }
+                let rem_pct = if total_limit > 0.0 {
+                    round2(clamp_pct(((total_limit - total_used) / total_limit) * 100.0))
+                } else {
+                    0.0
+                };
+                (
+                    Some(round2(total_used)),
+                    Some(round2(total_limit)),
+                    rem_pct,
+                    round2(100.0 - rem_pct),
+                )
+            } else {
+                let avg_rem = round2(clamp_pct(
+                    members.iter().map(|m| m.remaining_pct).sum::<f64>() / (members.len() as f64),
+                ));
+                (None, None, avg_rem, round2(100.0 - avg_rem))
+            };
+
+        let resets_at = earliest_reset(members.iter().map(|m| m.resets_at), now);
+        let window_secs = members
+            .iter()
+            .find_map(|m| m.window_secs)
+            .or_else(|| infer_window_secs_with_reset(wname, resets_at, now));
+
+        windows.push(QuotaWindowCard {
+            name: wname.clone(),
+            label: format!("{} · {} Key 池", first.label, members.len()),
+            used_pct,
+            remaining_pct,
+            resets_at,
+            window_secs,
+            amount_used,
+            amount_limit,
+            unit,
+            pool: None,
+            display: None,
+            aside: false,
+            api_value: None,
+        });
+    }
+
+    windows.sort_by(|a, b| {
+        a.window_secs
+            .unwrap_or(u64::MAX)
+            .cmp(&b.window_secs.unwrap_or(u64::MAX))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    // Append compact per-key breakdown rows under `"分 Key 明细"`.
+    let multi_primary_windows = window_order.len() > 1;
+    for (idx, (key_label, card)) in succeeded.iter().enumerate() {
+        for w in card.windows.iter().filter(|w| !w.aside) {
+            let row_label = if multi_primary_windows {
+                format!("{key_label} · {}", w.label)
+            } else {
+                key_label.clone()
+            };
+            windows.push(QuotaWindowCard {
+                name: format!("key:{idx}:{}", w.name),
+                label: row_label,
+                used_pct: w.used_pct,
+                remaining_pct: w.remaining_pct,
+                resets_at: w.resets_at,
+                window_secs: w.window_secs,
+                amount_used: w.amount_used,
+                amount_limit: w.amount_limit,
+                unit: w.unit.clone(),
+                pool: Some(MULTI_KEY_POOL_LABEL.to_string()),
+                display: w.display.clone(),
+                aside: true,
+                api_value: None,
+            });
+        }
+    }
+
+    let plan = succeeded.iter().find_map(|(_, c)| c.plan.clone());
+    let subscription_until = succeeded
+        .iter()
+        .filter_map(|(_, c)| c.subscription_until)
+        .min();
+    let error = (failed_count > 0).then(|| format!("另有 {failed_count} 把 Key 额度查询失败"));
+
+    Some(QuotaCard {
+        id: format!("plan:{}", provider.id),
+        kind: "plan".to_string(),
+        source: "plan-api".to_string(),
+        provider_id: provider.id.clone(),
+        name: provider.name.clone(),
+        plan,
+        account: Some(format!("{key_count} 把 Key")),
+        windows,
+        balance: None,
+        balance_parts: Vec::new(),
+        subscription_until,
+        updated_at: Some(now),
+        error,
+        stale: false,
+    })
 }
 
 pub(super) async fn sync_plan_card_to_router(
@@ -270,6 +498,7 @@ pub(super) async fn sync_plan_card_to_router(
         return;
     }
 
+    let mut batch = Vec::new();
     for model in provider.models.iter().filter(|m| m.enabled) {
         let member_key = format_member_key(&provider.id, &model.id, Some(key_ref));
         for w in &primary_windows {
@@ -282,8 +511,12 @@ pub(super) async fn sync_plan_card_to_router(
                 updated_at: now,
             };
             state.router.ingest_quota(sig.clone());
-            let _ = state.upsert_quota_async(sig).await;
+            batch.push(sig);
         }
+    }
+    if !batch.is_empty() {
+        let db = std::sync::Arc::clone(&state.db);
+        let _ = tokio::task::spawn_blocking(move || db.upsert_quotas_batch(&batch)).await;
     }
 }
 
@@ -422,6 +655,7 @@ pub fn parse_zhipu_plan(
                     pool: None,
                     display: None,
                     aside: false,
+                    api_value: None,
                 });
             }
             "TIME_LIMIT" => {
@@ -438,6 +672,7 @@ pub fn parse_zhipu_plan(
                     pool: None,
                     display: None,
                     aside: true,
+                    api_value: None,
                 });
             }
             other if !other.is_empty() => {
@@ -454,6 +689,7 @@ pub fn parse_zhipu_plan(
                     pool: None,
                     display: None,
                     aside: false,
+                    api_value: None,
                 });
             }
             _ => {}
@@ -605,6 +841,7 @@ fn parse_kimi_usage_object(
         pool: None,
         display: None,
         aside: false,
+        api_value: None,
     })
 }
 
@@ -690,6 +927,7 @@ pub fn parse_minimax_plan(
                     pool,
                     display: None,
                     aside: false,
+                    api_value: None,
                 });
             }
         }
@@ -720,6 +958,7 @@ pub fn parse_minimax_plan(
                     pool: None,
                     display: None,
                     aside: false,
+                    api_value: None,
                 });
                 added_weekly = true;
             }
@@ -798,6 +1037,7 @@ pub fn parse_opencode_zen_plan(
             pool: None,
             display: None,
             aside: false,
+            api_value: None,
         });
     }
 
@@ -882,6 +1122,7 @@ pub fn parse_xiaomi_plan(
         pool: None,
         display: None,
         aside: false,
+        api_value: None,
     }];
 
     Some(QuotaCard {
@@ -975,6 +1216,7 @@ pub fn parse_synthetic_plan(
             pool: None,
             display: None,
             aside,
+            api_value: None,
         });
     }
 
@@ -1106,6 +1348,7 @@ pub fn parse_tokencake_plan(
             pool: None,
             display: None,
             aside: false,
+            api_value: None,
         });
     }
 
@@ -1412,5 +1655,89 @@ mod tests {
 
         // Missing windows array returns None.
         assert!(parse_tokencake_plan(&json!({ "error": "bad" }), &tc_provider, None, now).is_none());
+    }
+
+    #[test]
+    fn aggregate_multi_key_plan_cards_sums_credits_and_emits_per_key_breakdown() {
+        let now = fixed_now();
+        let tc = sample_provider("TokenCake", "TokenCake", "https://api.test.tokenca.ke/v1");
+        let reset_early = now + chrono::Duration::hours(48);
+        let reset_late = now + chrono::Duration::hours(96);
+
+        let k1 = parse_tokencake_plan(
+            &json!({
+                "plan": { "name": "party-plan-max" },
+                "unit": "credits",
+                "windows": [{
+                    "window": "7d",
+                    "used": 20_000_000,
+                    "limit": 100_000_000,
+                    "remaining": 80_000_000,
+                    "reset_at": reset_late.to_rfc3339()
+                }]
+            }),
+            &tc,
+            Some("主力 Key".to_string()),
+            now,
+        )
+        .expect("k1");
+        let k2 = parse_tokencake_plan(
+            &json!({
+                "plan": { "name": "party-plan-max" },
+                "unit": "credits",
+                "windows": [{
+                    "window": "7d",
+                    "used": 60_000_000,
+                    "limit": 100_000_000,
+                    "remaining": 40_000_000,
+                    "reset_at": reset_early.to_rfc3339()
+                }]
+            }),
+            &tc,
+            Some("备用 Key".to_string()),
+            now,
+        )
+        .expect("k2");
+
+        let combined = aggregate_multi_key_plan_cards(
+            &tc,
+            vec![("主力 Key".to_string(), k1), ("备用 Key".to_string(), k2)],
+            None,
+            1,
+            3,
+            now,
+        )
+        .expect("combined card");
+
+        assert_eq!(combined.account.as_deref(), Some("2 把 Key"));
+        assert_eq!(combined.plan.as_deref(), Some("party-plan-max"));
+        assert_eq!(
+            combined.error.as_deref(),
+            Some("另有 1 把 Key 额度查询失败")
+        );
+        assert_eq!(combined.windows.len(), 3);
+
+        // Pool summary row
+        assert_eq!(combined.windows[0].name, "7d");
+        assert_eq!(combined.windows[0].label, "7 天窗口 · 2 Key 池");
+        assert!(!combined.windows[0].aside);
+        assert_eq!(combined.windows[0].amount_used, Some(80_000_000.0));
+        assert_eq!(combined.windows[0].amount_limit, Some(200_000_000.0));
+        assert_eq!(combined.windows[0].remaining_pct, 60.0);
+        assert_eq!(combined.windows[0].used_pct, 40.0);
+        assert_eq!(combined.windows[0].resets_at, Some(reset_early));
+
+        // Per-key breakdown rows
+        assert_eq!(combined.windows[1].label, "主力 Key");
+        assert!(combined.windows[1].aside);
+        assert_eq!(
+            combined.windows[1].pool.as_deref(),
+            Some(MULTI_KEY_POOL_LABEL)
+        );
+        assert_eq!(combined.windows[1].remaining_pct, 80.0);
+
+        assert_eq!(combined.windows[2].label, "备用 Key");
+        assert!(combined.windows[2].aside);
+        assert_eq!(combined.windows[2].remaining_pct, 40.0);
     }
 }

@@ -2,6 +2,7 @@ import type {
   AgentStatus,
   GroupMember,
   MemberHealthSnapshot,
+  ProviderKeyStatus,
   ProviderWithStatus,
   QuotaSignal,
   RoutingDecisionRecord,
@@ -9,12 +10,15 @@ import type {
   RoutingStrategy,
   StickyMode,
   UsageRecord,
+  WireProtocol,
 } from '../../lib/types.ts';
 import {
   STRATEGY_META,
+  clampPct,
   describeTargetModel,
   parseMemberKey,
   quotaTone,
+  quotaWindowDurationSecs,
   stripEffortLevelSuffix,
 } from '../../lib/utils/index.ts';
 
@@ -1487,5 +1491,442 @@ export function computeRoutingSpotlight(
     candidateKeys,
     leftEdgeIds,
     rightEdgeIds,
+  };
+}
+
+export type TopologySelectedNode =
+  | { kind: 'source'; sourceId: string }
+  | { kind: 'provider'; providerId: string };
+
+export interface CooldownCountdown {
+  active: boolean;
+  remainingSecs: number;
+  label: string;
+}
+
+export interface CandidateHealthDiagnostic {
+  id: string;
+  candidateKey: string;
+  modelId: string;
+  keyLabel: string | null;
+  enabled: boolean;
+  cooling: boolean;
+  failing: boolean;
+  cooldownUntil: string | null;
+  cooldownRemainingSecs: number | null;
+  consecutiveFailures: number;
+  totalRequests: number;
+  totalFailures: number;
+  totalTokens: number;
+  lastStatusCode: number | null;
+  lastSuccessAt: string | null;
+  lastFailureAt: string | null;
+  recentHits: number;
+  groupNames: string[];
+}
+
+export interface ProviderQuotaDiagnostic {
+  memberKey: string;
+  modelLabel: string;
+  keyLabel: string | null;
+  windowName: string;
+  remainingPct: number;
+  remainingUsd: number | null;
+  resetsAt: string | null;
+  updatedAt: string;
+  idealRemainingPct: number | null;
+  paceDeltaPct: number | null;
+}
+
+export interface ProviderNodeDiagnostics {
+  node: TopoProviderNode;
+  provider: ProviderWithStatus | null;
+  subgroup: RoutingGroup | null;
+  enabled: boolean;
+  protocol: WireProtocol | null;
+  kindLabel: string;
+  baseUrl: string | null;
+  keyCount: number;
+  enabledKeyCount: number;
+  coolingKeyCount: number;
+  keyStatuses: ProviderKeyStatus[];
+  candidates: CandidateHealthDiagnostic[];
+  healthSummary: {
+    healthyCount: number;
+    coolingCount: number;
+    failingCount: number;
+    disabledCount: number;
+    totalRequests: number;
+    totalFailures: number;
+    nextCooldownExpirySecs: number | null;
+  };
+  quotas: ProviderQuotaDiagnostic[];
+  recentDecisions: RoutingDecisionRecord[];
+}
+
+export interface SourceNodeDiagnostics {
+  node: TopoSourceNode;
+  agent: AgentStatus | null;
+  wired: boolean;
+  installed: boolean;
+  portDrifted: boolean;
+  protocol: WireProtocol | null;
+  targetSummary: string;
+  targetGroups: RoutingGroup[];
+  trafficSummary: {
+    recentHits: number;
+    liveHits: number;
+    errorHits: number;
+    totalTokens: number;
+    totalCostUsd: number;
+    avgLatencyMs: number;
+  };
+  recentUsage: UsageRecord[];
+  recentDecisions: RoutingDecisionRecord[];
+}
+
+export function formatDurationSecsCompact(totalSecs: number): string {
+  const secs = Math.max(0, Math.ceil(totalSecs));
+  if (secs < 60) return `${secs}s`;
+  if (secs < 3600) {
+    const mins = Math.floor(secs / 60);
+    const rem = secs % 60;
+    return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+  }
+  const hrs = Math.floor(secs / 3600);
+  const mins = Math.floor((secs % 3600) / 60);
+  return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
+}
+
+export function formatCooldownCountdown(
+  cooldownUntil: string | null | undefined,
+  nowMs: number = Date.now()
+): CooldownCountdown {
+  if (!cooldownUntil) {
+    return { active: false, remainingSecs: 0, label: '就绪' };
+  }
+  const targetMs = Date.parse(cooldownUntil);
+  if (!Number.isFinite(targetMs) || targetMs <= nowMs) {
+    return { active: false, remainingSecs: 0, label: '已恢复' };
+  }
+  const remainingSecs = Math.max(1, Math.ceil((targetMs - nowMs) / 1000));
+  return {
+    active: true,
+    remainingSecs,
+    label: `冷却 ${formatDurationSecsCompact(remainingSecs)}`,
+  };
+}
+
+export function computeIdealRemainingPctAt(
+  windowName: string,
+  resetsAt: string | undefined | null,
+  nowMs: number = Date.now()
+): number | null {
+  if (!resetsAt) return null;
+  const dur = quotaWindowDurationSecs(windowName);
+  if (!dur) return null;
+  const t = Date.parse(resetsAt);
+  if (!Number.isFinite(t) || t <= nowMs) return null;
+  const remainingSec = (t - nowMs) / 1000;
+  return clampPct((remainingSec / dur) * 100);
+}
+
+function providerKindLabel(provider: ProviderWithStatus | null, node: TopoProviderNode): string {
+  if (node.kind === 'subgroup') return '子路由组';
+  if (!provider) return '直连目标';
+  if (provider.kind.type === 'local') return '本地模型';
+  if (provider.kind.type === 'plugin') return `插件 (${provider.kind.plugin_id})`;
+  return 'API Key';
+}
+
+export interface BuildProviderDiagnosticsInput {
+  node: TopoProviderNode;
+  providers: ProviderWithStatus[];
+  groups: RoutingGroup[];
+  healthList: MemberHealthSnapshot[];
+  quotas: QuotaSignal[];
+  decisions: RoutingDecisionRecord[];
+  nowMs?: number;
+  providersLoadedAtMs?: number;
+}
+
+export function buildProviderDiagnostics({
+  node,
+  providers,
+  groups,
+  healthList,
+  quotas,
+  decisions,
+  nowMs = Date.now(),
+  providersLoadedAtMs = nowMs,
+}: BuildProviderDiagnosticsInput): ProviderNodeDiagnostics {
+  const provider =
+    node.kind === 'provider'
+      ? providers.find((p) => p.id === node.id) ?? null
+      : null;
+  const subgroupId =
+    node.kind === 'subgroup'
+      ? node.id.startsWith('subgroup:')
+        ? node.id.slice(9)
+        : node.id
+      : '';
+  const subgroup = subgroupId
+    ? groups.find((g) => g.id === subgroupId) ?? null
+    : null;
+
+  const elapsedSinceProvidersLoadSecs = Math.max(0, nowMs - providersLoadedAtMs) / 1000;
+  const keyStatuses: ProviderKeyStatus[] = (provider?.key_statuses ?? []).map((k) => {
+    if (k.cooldown_remaining_secs == null || k.cooldown_remaining_secs <= 0) return k;
+    return {
+      ...k,
+      cooldown_remaining_secs: Math.max(
+        0,
+        Math.ceil(k.cooldown_remaining_secs - elapsedSinceProvidersLoadSecs)
+      ),
+    };
+  });
+  const keyCount = provider
+    ? keyStatuses.length > 0
+      ? keyStatuses.length
+      : Math.max(provider.key_count ?? 0, provider.key_refs.length)
+    : 0;
+  const enabledKeyCount =
+    keyStatuses.length > 0
+      ? keyStatuses.filter((k) => k.enabled).length
+      : keyCount;
+  const coolingKeyCount = keyStatuses.filter(
+    (k) => (k.cooldown_remaining_secs ?? 0) > 0
+  ).length;
+
+  const candidates: CandidateHealthDiagnostic[] = node.candidates.map((cand) => {
+    const cd = formatCooldownCountdown(cand.health?.cooldown_until, nowMs);
+    const cooling = cand.health?.cooldown_until ? cd.active : cand.cooling;
+    const consecutiveFailures = cand.health?.consecutive_failures ?? 0;
+    const failing = !cooling && (cand.failing || consecutiveFailures > 0);
+    return {
+      id: cand.id,
+      candidateKey: cand.candidateKey,
+      modelId: cand.modelId,
+      keyLabel: cand.keyLabel,
+      enabled: cand.enabled,
+      cooling,
+      failing,
+      cooldownUntil: cand.health?.cooldown_until ?? null,
+      cooldownRemainingSecs: cd.active ? cd.remainingSecs : null,
+      consecutiveFailures,
+      totalRequests: cand.health?.total_requests ?? 0,
+      totalFailures: cand.health?.total_failures ?? 0,
+      totalTokens: cand.health?.total_tokens ?? 0,
+      lastStatusCode: cand.health?.last_status_code ?? null,
+      lastSuccessAt: cand.health?.last_success_at ?? null,
+      lastFailureAt: cand.health?.last_failure_at ?? null,
+      recentHits: cand.recentHits,
+      groupNames: cand.groupNames,
+    };
+  });
+
+  const providerHealthSnapshots = healthList.filter(
+    (h) => parseMemberKey(h.member_key).providerId === node.id
+  );
+  const totalRequests =
+    providerHealthSnapshots.length > 0
+      ? providerHealthSnapshots.reduce((s, h) => s + h.total_requests, 0)
+      : candidates.reduce((s, c) => s + c.totalRequests, 0);
+  const totalFailures =
+    providerHealthSnapshots.length > 0
+      ? providerHealthSnapshots.reduce((s, h) => s + h.total_failures, 0)
+      : candidates.reduce((s, c) => s + c.totalFailures, 0);
+
+  const cooldownCandidates = [
+    ...candidates
+      .map((c) => c.cooldownRemainingSecs)
+      .filter((s): s is number => s != null && s > 0),
+    ...keyStatuses
+      .map((k) => k.cooldown_remaining_secs)
+      .filter((s): s is number => s != null && s > 0),
+  ];
+  const nextCooldownExpirySecs =
+    cooldownCandidates.length > 0 ? Math.min(...cooldownCandidates) : null;
+
+  const healthyCount = candidates.filter(
+    (c) => c.enabled && !c.cooling && !c.failing
+  ).length;
+  const coolingCount = candidates.filter((c) => c.enabled && c.cooling).length;
+  const failingCount = candidates.filter(
+    (c) => c.enabled && !c.cooling && c.failing
+  ).length;
+  const disabledCount = candidates.filter((c) => !c.enabled).length;
+
+  const matchedQuotas: ProviderQuotaDiagnostic[] = quotas
+    .filter((q) => parseMemberKey(q.member_key).providerId === node.id)
+    .map((q) => {
+      const parsed = parseMemberKey(q.member_key);
+      const idealRemainingPct = computeIdealRemainingPctAt(
+        q.window_name,
+        q.resets_at,
+        nowMs
+      );
+      const paceDeltaPct =
+        idealRemainingPct != null
+          ? Math.round((idealRemainingPct - q.remaining_pct) * 10) / 10
+          : null;
+      return {
+        memberKey: q.member_key,
+        modelLabel: parsed.displayModel || q.member_key,
+        keyLabel: parsed.keyLabel,
+        windowName: q.window_name,
+        remainingPct: q.remaining_pct,
+        remainingUsd: q.remaining_usd ?? null,
+        resetsAt: q.resets_at ?? null,
+        updatedAt: q.updated_at,
+        idealRemainingPct,
+        paceDeltaPct,
+      };
+    })
+    .sort((a, b) => a.remainingPct - b.remainingPct);
+
+  const recentDecisions = decisions
+    .filter((rec) => {
+      if (node.kind === 'subgroup' && subgroupId) {
+        return resolveDecisionGroupId(rec.target, groups) === subgroupId;
+      }
+      return parseMemberKey(rec.chosen_member).providerId === node.id;
+    })
+    .slice(0, 10);
+
+  return {
+    node,
+    provider,
+    subgroup,
+    enabled: provider ? provider.enabled : node.enabled,
+    protocol: provider?.protocol ?? null,
+    kindLabel: providerKindLabel(provider, node),
+    baseUrl: provider?.base_url || node.baseUrl || null,
+    keyCount,
+    enabledKeyCount,
+    coolingKeyCount,
+    keyStatuses,
+    candidates,
+    healthSummary: {
+      healthyCount,
+      coolingCount,
+      failingCount,
+      disabledCount,
+      totalRequests,
+      totalFailures,
+      nextCooldownExpirySecs,
+    },
+    quotas: matchedQuotas,
+    recentDecisions,
+  };
+}
+
+export interface BuildSourceDiagnosticsInput {
+  node: TopoSourceNode;
+  agents: AgentStatus[];
+  groups: RoutingGroup[];
+  usageRecent: UsageRecord[];
+  decisions: RoutingDecisionRecord[];
+  wiredAgentIds?: Set<string>;
+  nowMs?: number;
+}
+
+export function buildSourceDiagnostics({
+  node,
+  agents,
+  groups,
+  usageRecent,
+  decisions,
+  wiredAgentIds,
+  nowMs = Date.now(),
+}: BuildSourceDiagnosticsInput): SourceNodeDiagnostics {
+  const agent =
+    node.kind === 'agent'
+      ? agents.find((a) => a.id === node.agentId) ?? null
+      : null;
+
+  const targetGroupIds = new Set(
+    node.routeIds
+      .filter((rid) => rid.startsWith('group:'))
+      .map((rid) => rid.slice(6))
+  );
+  const targetGroups = groups.filter((g) => targetGroupIds.has(g.id));
+
+  const effectiveWiredSet =
+    wiredAgentIds ??
+    new Set(agents.filter((a) => a.wired && !a.port_drifted).map((a) => a.id));
+
+  const WINDOW_24H_MS = 24 * 3_600_000;
+  const matchingUsage = usageRecent.filter((rec) => {
+    if (rec.source === 'local') return false;
+    const ms = Date.parse(rec.ts);
+    if (!Number.isFinite(ms) || nowMs - ms > WINDOW_24H_MS) return false;
+    if (node.kind === 'agent') {
+      return rec.agent_id === node.agentId;
+    }
+    const aid = (rec.agent_id || '').trim();
+    return !aid || !effectiveWiredSet.has(aid);
+  });
+
+  const liveHits = matchingUsage.filter((rec) => {
+    const ms = Date.parse(rec.ts);
+    return Number.isFinite(ms) && nowMs - ms <= LIVE_ACTIVE_WINDOW_MS && ms - nowMs <= 60_000;
+  }).length;
+  const errorHits = matchingUsage.filter(
+    (rec) => rec.status_code >= 400 || Boolean(rec.error_kind)
+  ).length;
+  const totalTokens = matchingUsage.reduce(
+    (sum, rec) =>
+      sum +
+      (rec.input_tokens || 0) +
+      (rec.output_tokens || 0) +
+      (rec.cache_read_tokens || 0) +
+      (rec.cache_write_tokens || 0),
+    0
+  );
+  const totalCostUsd = matchingUsage.reduce((sum, rec) => sum + (rec.cost_usd || 0), 0);
+  const avgLatencyMs =
+    matchingUsage.length > 0
+      ? Math.round(
+          matchingUsage.reduce((sum, rec) => sum + (rec.latency_ms || 0), 0) /
+            matchingUsage.length
+        )
+      : 0;
+
+  const recentDecisions = decisions
+    .filter((rec) => {
+      const gid = resolveDecisionGroupId(rec.target, groups);
+      if (gid && targetGroupIds.has(gid)) return true;
+      if (node.routeIds.includes(DIRECT_ROUTE_ID) && !rec.target.trim().startsWith('group/')) {
+        const parsed = parseMemberKey(rec.chosen_member);
+        const candKey = `${parsed.providerId || 'direct:unknown'}::${parsed.modelId}`;
+        return (
+          node.directCandidateKeys.includes(candKey) ||
+          node.directProviderIds.includes(parsed.providerId)
+        );
+      }
+      return false;
+    })
+    .slice(0, 8);
+
+  return {
+    node,
+    agent,
+    wired: agent ? agent.wired : node.kind === 'api',
+    installed: agent ? agent.installed : true,
+    portDrifted: Boolean(agent?.port_drifted),
+    protocol: agent?.protocol ?? null,
+    targetSummary: node.rawTarget || node.subtitle || '网关默认',
+    targetGroups,
+    trafficSummary: {
+      recentHits: matchingUsage.length,
+      liveHits,
+      errorHits,
+      totalTokens,
+      totalCostUsd,
+      avgLatencyMs,
+    },
+    recentUsage: matchingUsage.slice(0, 8),
+    recentDecisions,
   };
 }

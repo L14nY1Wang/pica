@@ -100,10 +100,83 @@ pub(crate) fn spawn_plugin_warmup(state: Arc<GatewayState>, entry: PluginEntry) 
     });
 }
 
+#[derive(Debug, Serialize)]
+pub struct PluginListItem {
+    #[serde(flatten)]
+    pub entry: PluginEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+const MAX_PACKAGE_JSON_BYTES: u64 = 64 * 1024;
+
+/// Reads `version` and `description` from a plugin's adjacent `package.json`
+/// (`<exe_dir>/package.json` or `<exe_dir>/../package.json`), returning `(None, None)` if absent.
+fn read_plugin_package_meta(executable: &str) -> (Option<String>, Option<String>) {
+    let exe_path = PathBuf::from(executable.trim());
+    if !exe_path.is_absolute() {
+        return (None, None);
+    }
+    let Some(parent) = exe_path.parent() else {
+        return (None, None);
+    };
+    let mut candidates = vec![parent.join("package.json")];
+    if let Some(grandparent) = parent.parent() {
+        candidates.push(grandparent.join("package.json"));
+    }
+    for cand in candidates {
+        let Ok(meta) = std::fs::metadata(&cand) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_PACKAGE_JSON_BYTES {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&cand) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let version = val
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let description = val
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if version.is_some() || description.is_some() {
+            return (version, description);
+        }
+    }
+    (None, None)
+}
+
 /// `GET /api/plugins`
-pub async fn list_plugins(State(state): State<Arc<GatewayState>>) -> Json<Vec<PluginEntry>> {
+pub async fn list_plugins(State(state): State<Arc<GatewayState>>) -> Json<Vec<PluginListItem>> {
     let plugins = state.config_snapshot().plugins.clone();
-    Json(plugins)
+    let items = tokio::task::spawn_blocking(move || {
+        plugins
+            .into_iter()
+            .map(|entry| {
+                let (version, description) = read_plugin_package_meta(&entry.executable);
+                PluginListItem {
+                    entry,
+                    version,
+                    description,
+                }
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    Json(items)
 }
 
 /// `POST /api/plugins`
@@ -320,8 +393,16 @@ pub async fn refresh_plugin_quotas(
             continue;
         }
         state.router.ingest_quota(signal.clone());
-        state.upsert_quota_async(signal.clone()).await?;
         quotas.push(signal);
+    }
+    if !quotas.is_empty() {
+        let db = Arc::clone(&state.db);
+        let batch = quotas.clone();
+        tokio::task::spawn_blocking(move || db.upsert_quotas_batch(&batch))
+            .await
+            .map_err(|e| {
+                GatewayError::ServiceUnavailable(format!("quota batch upsert task failed: {e}"))
+            })??;
     }
     let updated = quotas.len();
     Ok(Json(PluginQuotasResponse { updated, quotas }))
@@ -366,4 +447,54 @@ pub async fn delete_plugin(
         return Err(GatewayError::NotFound(format!("plugin not found: {id}")));
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_plugin_package_meta_checks_sibling_parent_and_rejects_relative_paths() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+
+        // 1. Sibling package.json alongside executable.
+        let sibling_dir = tmp.path().join("sibling-plugin");
+        std::fs::create_dir_all(&sibling_dir).expect("mkdir sibling");
+        let sibling_exe = sibling_dir.join("plugin.mjs");
+        std::fs::write(&sibling_exe, "#!/usr/bin/env node\n").expect("write sibling exe");
+        std::fs::write(
+            sibling_dir.join("package.json"),
+            r#"{"name":"sibling","version":"1.2.3","description":"Sibling plugin"}"#,
+        )
+        .expect("write sibling package.json");
+        assert_eq!(
+            read_plugin_package_meta(sibling_exe.to_str().expect("utf8")),
+            (Some("1.2.3".to_string()), Some("Sibling plugin".to_string()))
+        );
+
+        // 2. Parent package.json (`<pkg>/bin/plugin.mjs` -> `<pkg>/package.json`).
+        let parent_pkg = tmp.path().join("parent-plugin");
+        let parent_bin = parent_pkg.join("bin");
+        std::fs::create_dir_all(&parent_bin).expect("mkdir bin");
+        let parent_exe = parent_bin.join("plugin.mjs");
+        std::fs::write(&parent_exe, "#!/usr/bin/env node\n").expect("write parent exe");
+        std::fs::write(
+            parent_pkg.join("package.json"),
+            r#"{"name":"parent","version":"2.4.0","description":"Parent plugin"}"#,
+        )
+        .expect("write parent package.json");
+        assert_eq!(
+            read_plugin_package_meta(parent_exe.to_str().expect("utf8")),
+            (Some("2.4.0".to_string()), Some("Parent plugin".to_string()))
+        );
+
+        // 3. Relative executable paths must be rejected cleanly (returning `(None, None)`).
+        for rel in ["plugin.mjs", "bin/plugin.mjs", "./package.json", "../web/package.json"] {
+            assert_eq!(
+                read_plugin_package_meta(rel),
+                (None, None),
+                "relative path '{rel}' must return (None, None)"
+            );
+        }
+    }
 }

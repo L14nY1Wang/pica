@@ -69,6 +69,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: PluginCommand,
     },
+    /// Export or import redacted configuration backups
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
     /// Run local security, configuration, health, and agent diagnostics
     Doctor,
 }
@@ -629,6 +634,18 @@ pub enum PluginCommand {
     Login {
         /// Plugin id
         id: String,
+        /// Optional API key passed to auth.login params
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Optional OAuth authorization code passed to auth.login params
+        #[arg(long)]
+        code: Option<String>,
+        /// Optional auth method index passed to auth.login params
+        #[arg(long)]
+        method_index: Option<usize>,
+        /// Optional site identifier passed to auth.login params
+        #[arg(long)]
+        site: Option<String>,
     },
     /// Probe plugin manifest and authentication status
     Probe {
@@ -665,4 +682,25 @@ pub struct PluginAddArgs {
     /// Enable the plugin immediately upon registration
     #[arg(long)]
     pub enable: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Export redacted configuration backup JSON (zero raw secrets)
+    Export(ConfigExportArgs),
+    /// Import and validate a redacted configuration backup JSON
+    Import(ConfigImportArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigExportArgs {
+    /// Write exported JSON to file path (defaults to stdout)
+    #[arg(long, short = 'o')]
+    pub output: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigImportArgs {
+    /// Path to exported configuration JSON file
+    pub path: String,
 }

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'preact/hooks';
 import { api, isAbortError } from '../../lib/api';
 import type { PluginEntry } from '../../lib/types';
+import { CopyButton } from '../../ui/CopyButton';
 import { EmptyState } from '../../ui/EmptyState';
-import { ProviderBrandIcon } from '../../ui/icons';
+import { PluginCard } from './PluginCard';
 import styles from './plugins.module.css';
 
 export interface PluginsViewProps {
@@ -11,6 +12,9 @@ export interface PluginsViewProps {
   onRefreshingChange?: (busy: boolean) => void;
   onCountChange?: (count: number) => void;
 }
+
+const ONBOARDING_CLI_CMD =
+  'pica plugin add opencode-bridge /path/to/pica-opencode-bridge.mjs --provider custom --arg --plugin --arg /path/to/plugin.mjs';
 
 export function PluginsView({
   onNotify,
@@ -34,7 +38,7 @@ export function PluginsView({
         setLoaded(true);
       } catch (err) {
         if (signal?.aborted || isAbortError(err)) return;
-        onNotify(err instanceof Error ? err.message : '加载失败', 'danger');
+        onNotify(err instanceof Error ? err.message : '加载插件失败', 'danger');
       } finally {
         if (!signal?.aborted) {
           setLoading(false);
@@ -59,7 +63,17 @@ export function PluginsView({
     setBusyPlugins((prev) => ({ ...prev, [p.id]: true }));
     try {
       const updated = await api.updatePlugin(p.id, enabled);
-      setPlugins((prev) => prev.map((item) => (item.id === p.id ? updated : item)));
+      setPlugins((prev) =>
+        prev.map((item) =>
+          item.id === p.id
+            ? {
+                ...updated,
+                version: updated.version ?? item.version,
+                description: updated.description ?? item.description,
+              }
+            : item
+        )
+      );
       onNotify(`${p.name} 已${enabled ? '启用' : '停用'}`, 'ok');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '更新失败', 'danger');
@@ -68,52 +82,42 @@ export function PluginsView({
     }
   }
 
+  const enabledCount = plugins.filter((p) => p.enabled).length;
+
   return (
     <div class="page-stack">
       <header class="page-head">
-        <h1 class="page-title">插件</h1>
+        <div class="row-wrap" style={{ gap: '10px' }}>
+          <h1 class="page-title">插件</h1>
+          {plugins.length > 0 && (
+            <span class="page-head-meta tabular">
+              {enabledCount}/{plugins.length} 启用
+            </span>
+          )}
+        </div>
       </header>
 
       {plugins.length === 0 && !loading ? (
-        <EmptyState showEmblem={false} title="暂无插件" />
+        <EmptyState
+          variant="art"
+          title="暂无已安装插件"
+          description="通过独立进程插件扩展认证、配额或协议适配，可使用 CLI 注册插件。"
+        >
+          <div class={`code-box ${styles.onboardingCodeBox}`}>
+            <code>{ONBOARDING_CLI_CMD}</code>
+            <CopyButton text={ONBOARDING_CLI_CMD} iconOnly />
+          </div>
+        </EmptyState>
       ) : (
         <div class={styles.pluginGrid}>
-          {plugins.map((p) => {
-            const busy = Boolean(busyPlugins[p.id]);
-            const firstProvider = p.providers[0] || p.id;
-
-            return (
-              <article
-                key={p.id}
-                class={
-                  p.enabled
-                    ? styles.pluginCard
-                    : `${styles.pluginCard} ${styles.disabled}`
-                }
-              >
-                <div class={styles.pluginCardHead}>
-                  <div class={styles.pluginCardIdent}>
-                    <ProviderBrandIcon id={firstProvider} size={28} />
-                    <span class={styles.pluginCardName}>{p.name}</span>
-                  </div>
-                  <label class="toggle-switch" title={p.enabled ? '停用' : '启用'}>
-                    <input
-                      type="checkbox"
-                      checked={p.enabled}
-                      disabled={busy}
-                      onChange={(e) =>
-                        void handleTogglePlugin(
-                          p,
-                          (e.currentTarget as HTMLInputElement).checked
-                        )
-                      }
-                    />
-                    <span class="switch-track" />
-                  </label>
-                </div>
-              </article>
-            );
-          })}
+          {plugins.map((p) => (
+            <PluginCard
+              key={p.id}
+              plugin={p}
+              busy={Boolean(busyPlugins[p.id])}
+              onToggleEnabled={(item, en) => void handleTogglePlugin(item, en)}
+            />
+          ))}
         </div>
       )}
     </div>

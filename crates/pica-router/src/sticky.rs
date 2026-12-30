@@ -2,10 +2,11 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, Utc};
 use pica_types::{StickyMode, WireProtocol};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const MAX_STICKY_ENTRIES: usize = 10_000;
-const MAX_STICKY_TTL_SECS: u64 = 86_400 * 7;
+pub const MAX_STICKY_ENTRIES: usize = 10_000;
+pub const MAX_STICKY_TTL_SECS: u64 = 86_400 * 7;
 
 /// Minimum cache or input tokens for long-lived prompt-cache affinity in [`StickyMode::Auto`].
 pub const AUTO_CACHE_TOKEN_THRESHOLD: u64 = 1024;
@@ -29,6 +30,25 @@ struct StickyEntry {
     provider_id: Option<String>,
     model_id: Option<String>,
     cache_worth_tokens: Option<u64>,
+}
+
+/// Serializable snapshot record for persisting sticky session affinity across restarts.
+///
+/// Stores only privacy-preserving SHA-256 session fingerprints and routing target metadata
+/// (never raw prompts or secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickySnapshotEntry {
+    pub scope_id: String,
+    pub session_fingerprint: String,
+    pub member_key: String,
+    pub expires_at: DateTime<Utc>,
+    pub last_activity_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_worth_tokens: Option<u64>,
 }
 
 /// Computes a privacy-preserving SHA-256 hex fingerprint for sticky session affinity.
@@ -132,11 +152,24 @@ fn infer_model_from_member_key<'a>(member_key: &'a str, provider_id: &str) -> Op
 #[derive(Debug, Default)]
 pub struct StickyCache {
     entries: HashMap<(String, String), StickyEntry>,
+    dirty: bool,
 }
 
 impl StickyCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn clear_dirty(&mut self) {
+        self.dirty = false;
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
     }
 
     fn ensure_capacity(&mut self, key: &(String, String), now: DateTime<Utc>) {
@@ -151,7 +184,9 @@ impl StickyCache {
                 .min_by(|(ka, a), (kb, b)| a.expires_at.cmp(&b.expires_at).then_with(|| ka.cmp(kb)))
                 .map(|(k, _)| k.clone())
             {
-                self.entries.remove(&oldest_key);
+                if self.entries.remove(&oldest_key).is_some() {
+                    self.dirty = true;
+                }
             }
         }
     }
@@ -167,7 +202,9 @@ impl StickyCache {
         match self.entries.get(&key) {
             Some(entry) if entry.expires_at > now => Some(entry.member_key.clone()),
             Some(_) => {
-                self.entries.remove(&key);
+                if self.entries.remove(&key).is_some() {
+                    self.dirty = true;
+                }
                 None
             }
             None => None,
@@ -239,7 +276,9 @@ impl StickyCache {
         if active {
             Some(entry.member_key.clone())
         } else {
-            self.entries.remove(&key);
+            if self.entries.remove(&key).is_some() {
+                self.dirty = true;
+            }
             None
         }
     }
@@ -295,7 +334,9 @@ impl StickyCache {
     ) {
         let key = (group_id.to_string(), session_fingerprint.to_string());
         if ttl_secs == 0 {
-            self.entries.remove(&key);
+            if self.entries.remove(&key).is_some() {
+                self.dirty = true;
+            }
             return;
         }
 
@@ -323,6 +364,7 @@ impl StickyCache {
                     cache_worth_tokens: prev_cache_worth,
                 },
             );
+            self.dirty = true;
         }
     }
 
@@ -367,6 +409,7 @@ impl StickyCache {
                     // clamping StickyMode::Auto down to the 60s small-prompt window.
                     existing.last_activity_at = now;
                     existing.provider_id = Some(provider_id.to_string());
+                    self.dirty = true;
                     return;
                 }
             }
@@ -388,23 +431,110 @@ impl StickyCache {
         existing.expires_at = existing.expires_at.max(new_expires_at);
         existing.last_activity_at = now;
         existing.provider_id = Some(provider_id.to_string());
+        self.dirty = true;
     }
 
     /// Removes a sticky binding immediately (e.g. when its pinned member degrades or runs out of quota).
     pub fn remove(&mut self, group_id: &str, session_fingerprint: &str) {
         let key = (group_id.to_string(), session_fingerprint.to_string());
-        self.entries.remove(&key);
+        if self.entries.remove(&key).is_some() {
+            self.dirty = true;
+        }
     }
 
     /// Drops all expired entries as of `now`.
     pub fn purge_expired(&mut self, now: DateTime<Utc>) {
+        let before = self.entries.len();
         self.entries.retain(|_, entry| entry.expires_at > now);
+        if self.entries.len() != before {
+            self.dirty = true;
+        }
     }
 
     /// Retains only entries whose `scope_id` satisfies `keep` and are not expired as of `now`.
     pub fn retain_scopes(&mut self, keep: impl Fn(&str) -> bool, now: DateTime<Utc>) {
+        let before = self.entries.len();
         self.entries
             .retain(|(scope_id, _), entry| entry.expires_at > now && keep(scope_id));
+        if self.entries.len() != before {
+            self.dirty = true;
+        }
+    }
+
+    /// Exports all unexpired sticky entries as a deterministic snapshot vector.
+    pub fn export_snapshot(&self, now: DateTime<Utc>) -> Vec<StickySnapshotEntry> {
+        let mut out: Vec<StickySnapshotEntry> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.expires_at > now)
+            .map(|((scope_id, session_fingerprint), entry)| StickySnapshotEntry {
+                scope_id: scope_id.clone(),
+                session_fingerprint: session_fingerprint.clone(),
+                member_key: entry.member_key.clone(),
+                expires_at: entry.expires_at,
+                last_activity_at: entry.last_activity_at,
+                provider_id: entry.provider_id.clone(),
+                model_id: entry.model_id.clone(),
+                cache_worth_tokens: entry.cache_worth_tokens,
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.scope_id
+                .cmp(&b.scope_id)
+                .then_with(|| a.session_fingerprint.cmp(&b.session_fingerprint))
+        });
+        out
+    }
+
+    /// Replaces cache state with entries from a snapshot, dropping expired records, clamping
+    /// future timestamps, capping at `MAX_STICKY_ENTRIES`, and leaving `dirty = false`.
+    pub fn import_snapshot(&mut self, entries: Vec<StickySnapshotEntry>, now: DateTime<Utc>) {
+        self.entries.clear();
+
+        let max_expires_at = now.checked_add_signed(Duration::seconds(MAX_STICKY_TTL_SECS as i64));
+        let mut deduped: HashMap<(String, String), StickyEntry> = HashMap::new();
+        for item in entries {
+            if item.expires_at <= now
+                || item.scope_id.is_empty()
+                || item.session_fingerprint.is_empty()
+                || item.member_key.is_empty()
+            {
+                continue;
+            }
+            let key = (item.scope_id, item.session_fingerprint);
+            let clamped_expires_at =
+                max_expires_at.map_or(item.expires_at, |cap| item.expires_at.min(cap));
+            let candidate = StickyEntry {
+                member_key: item.member_key,
+                expires_at: clamped_expires_at,
+                last_activity_at: item.last_activity_at.min(now),
+                provider_id: item.provider_id,
+                model_id: item.model_id,
+                cache_worth_tokens: item.cache_worth_tokens,
+            };
+            match deduped.get(&key) {
+                Some(existing) if existing.last_activity_at >= candidate.last_activity_at => {}
+                _ => {
+                    deduped.insert(key, candidate);
+                }
+            }
+        }
+
+        if deduped.len() <= MAX_STICKY_ENTRIES {
+            self.entries = deduped;
+        } else {
+            let mut items: Vec<((String, String), StickyEntry)> = deduped.into_iter().collect();
+            items.sort_by(|(ka, a), (kb, b)| {
+                b.expires_at
+                    .cmp(&a.expires_at)
+                    .then_with(|| b.last_activity_at.cmp(&a.last_activity_at))
+                    .then_with(|| ka.cmp(kb))
+            });
+            items.truncate(MAX_STICKY_ENTRIES);
+            self.entries = items.into_iter().collect();
+        }
+
+        self.dirty = false;
     }
 
     pub fn len(&self) -> usize {

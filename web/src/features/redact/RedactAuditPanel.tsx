@@ -5,6 +5,7 @@ import {
   formatDateTime,
   formatRelativeTime,
 } from '../../lib/utils/index.ts';
+import { EmptyState } from '../../ui/EmptyState';
 import { RefreshIcon } from '../../ui/icons';
 import { AUDIT_FILTERS, type AuditFilter, classifyKind } from './helpers';
 import styles from './redact.module.css';
@@ -78,9 +79,13 @@ export function RedactAuditPanel({
 
         <div class="panel-body">
           {dailyCounts.length === 0 ? (
-            <div class="muted-text" style={{ textAlign: 'center', padding: '12px 0' }}>
-              暂无趋势数据
-            </div>
+            <EmptyState
+              variant="compact"
+              showEmblem={false}
+              borderless
+              title="暂无脱敏趋势数据"
+              description="当请求触发密钥、PII、内网 IP 或自定义脱敏规则时，这里会展示每日命中趋势。"
+            />
           ) : (
             <div>
               <svg
@@ -161,9 +166,28 @@ export function RedactAuditPanel({
 
         {filteredEvents.length === 0 ? (
           <div class="panel-body">
-            <div class="muted-text" style={{ textAlign: 'center', padding: '16px 0' }}>
-              暂无记录
-            </div>
+            <EmptyState
+              variant="compact"
+              showEmblem={false}
+              borderless
+              title={auditFilter === 'all' ? '暂无脱敏审计记录' : '当前筛选下暂无审计记录'}
+              description={
+                auditFilter === 'all'
+                  ? '可在右侧沙盒测试脱敏规则，或等待网关流量触发实时脱敏与还原。'
+                  : '切换上方筛选标签或点击刷新以查看全部类型的命中事件。'
+              }
+              action={
+                auditFilter !== 'all' ? (
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-xs"
+                    onClick={() => setAuditFilter('all')}
+                  >
+                    查看全部类型
+                  </button>
+                ) : undefined
+              }
+            />
           </div>
         ) : (
           <div class="ledger-scroll">

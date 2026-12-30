@@ -21,7 +21,8 @@ pub use quota::{
 };
 pub use sticky::{
     compute_session_fingerprint, compute_stable_session_fingerprint, vendor_cache_ttl_secs,
-    vendor_cache_ttl_secs_for_model, StickyCache, AUTO_CACHE_TOKEN_THRESHOLD,
-    AUTO_SHORT_STICKY_TTL_SECS, DEFAULT_AUTO_CACHE_TTL_SECS, VENDOR_LONG_CACHE_TTL_SECS,
+    vendor_cache_ttl_secs_for_model, StickyCache, StickySnapshotEntry, AUTO_CACHE_TOKEN_THRESHOLD,
+    AUTO_SHORT_STICKY_TTL_SECS, DEFAULT_AUTO_CACHE_TTL_SECS, MAX_STICKY_ENTRIES,
+    VENDOR_LONG_CACHE_TTL_SECS,
 };
 pub use target::{format_member_key, ModelTarget, RouteCandidate, RoutePlan};

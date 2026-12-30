@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, Request, State};
@@ -63,7 +63,8 @@ pub fn extract_token(headers: &HeaderMap, uri: &Uri) -> Option<String> {
 ///   matching the configured listener port or the loopback port in the HTTP `Host` header.
 /// - When the gateway is bound to a non-loopback host (`!is_loopback_host(&cfg.host)`) AND
 ///   `cfg.allow_lan_admin` is `true`, allows same-origin `http://<host>:<port>` matching the
-///   HTTP `Host` header when `<host>` is an RFC1918 private IPv4 or loopback address.
+///   HTTP `Host` header when `<host>` is a private LAN, RFC 6598 CGNAT/VPN (`100.64.0.0/10`),
+///   link-local, IPv6 ULA, or loopback IP address.
 pub fn is_origin_allowed(origin: &str, cfg: &GatewayConfig, request_host: Option<&str>) -> bool {
     let trimmed = origin.trim();
     if trimmed.is_empty() {
@@ -124,16 +125,21 @@ pub fn is_origin_allowed(origin: &str, cfg: &GatewayConfig, request_host: Option
     }
 
     if !pica_core::is_loopback_host(&cfg.host) && cfg.allow_lan_admin {
-        let is_private_lan_ipv4 = host_unbracketed
-            .parse::<Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_private() || ip.is_loopback());
-        if is_private_lan_ipv4 {
+        let is_lan_ip = host_unbracketed
+            .parse::<IpAddr>()
+            .is_ok_and(is_lan_or_vpn_ip);
+        if is_lan_ip {
             if let Some(host_hdr) = request_host {
                 if let Some((h_host, h_port)) = parse_host_header(host_hdr) {
                     let effective_port = h_port.unwrap_or(80);
-                    if h_host.eq_ignore_ascii_case(host_unbracketed)
-                        && effective_port == origin_port
-                    {
+                    let same_host = match (
+                        host_unbracketed.parse::<IpAddr>(),
+                        h_host.parse::<IpAddr>(),
+                    ) {
+                        (Ok(a), Ok(b)) => a == b,
+                        _ => h_host.eq_ignore_ascii_case(host_unbracketed),
+                    };
+                    if same_host && effective_port == origin_port {
                         return true;
                     }
                 }
@@ -142,6 +148,26 @@ pub fn is_origin_allowed(origin: &str, cfg: &GatewayConfig, request_host: Option
     }
 
     false
+}
+
+fn is_lan_or_vpn_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            // RFC 6598 shared address space (100.64.0.0/10), widely used by Tailscale/VPN overlays.
+            let is_cgnat = a == 100 && (b & 0b1100_0000) == 64;
+            v4.is_private() || v4.is_loopback() || v4.is_link_local() || is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_lan_or_vpn_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_loopback() || is_ula || is_link_local
+        }
+    }
 }
 
 fn is_loopback_ip(ip: IpAddr) -> bool {
@@ -160,7 +186,14 @@ fn parse_host_header(raw: &str) -> Option<(String, Option<u16>)> {
     }
     if let Some(rest) = trimmed.strip_prefix('[') {
         let (host, after) = rest.split_once(']')?;
-        let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        if host.is_empty() {
+            return None;
+        }
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':')?.parse::<u16>().ok()?)
+        };
         return Some((host.to_string(), port));
     }
     match trimmed.rsplit_once(':') {
@@ -479,5 +512,64 @@ pub fn principal_session_id(principal: &Option<AuthPrincipal>) -> String {
         Some(AuthPrincipal::ClientKey { id }) => format!("ck:{id}"),
         Some(AuthPrincipal::LocalAdmin) => "local-admin".to_string(),
         None => "anonymous".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_host_header_handles_valid_and_rejects_malformed_bracketed_ipv6() {
+        assert_eq!(parse_host_header("[::1]"), Some(("::1".to_string(), None)));
+        assert_eq!(
+            parse_host_header("[::1]:3426"),
+            Some(("::1".to_string(), Some(3426)))
+        );
+        assert_eq!(
+            parse_host_header("[fd00::1]:8080"),
+            Some(("fd00::1".to_string(), Some(8080)))
+        );
+
+        // Fail closed on malformed suffixes / invalid ports / missing brackets / empty host.
+        assert_eq!(parse_host_header("[fd00::1]:99999"), None);
+        assert_eq!(parse_host_header("[fd00::1]garbage"), None);
+        assert_eq!(parse_host_header("[fd00::1]:"), None);
+        assert_eq!(parse_host_header("[fd00::1]:abc"), None);
+        assert_eq!(parse_host_header("[fd00::1"), None);
+        assert_eq!(parse_host_header("[]"), None);
+        assert_eq!(parse_host_header("[] :80"), None);
+
+        // Verify is_origin_allowed rejects malformed bracketed IPv6 Host headers (cannot fall
+        // back to port 80 and match http://[fd00::1]).
+        let mut cfg = GatewayConfig::default();
+        cfg.host = "::".to_string();
+        cfg.port = 3426;
+        cfg.allow_lan_admin = true;
+        assert!(is_origin_allowed(
+            "http://[fd00::1]",
+            &cfg,
+            Some("[fd00::1]")
+        ));
+        assert!(is_origin_allowed(
+            "http://[fd00::1]:3426",
+            &cfg,
+            Some("[fd00::1]:3426")
+        ));
+        assert!(!is_origin_allowed(
+            "http://[fd00::1]",
+            &cfg,
+            Some("[fd00::1]:99999")
+        ));
+        assert!(!is_origin_allowed(
+            "http://[fd00::1]",
+            &cfg,
+            Some("[fd00::1]garbage")
+        ));
+        assert!(!is_origin_allowed(
+            "http://[::1]",
+            &cfg,
+            Some("[::1]:99999")
+        ));
     }
 }

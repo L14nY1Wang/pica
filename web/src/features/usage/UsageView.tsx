@@ -13,12 +13,12 @@ import { formatNumber } from '../../lib/utils/index.ts';
 import { PruneUsageModal } from './PruneUsageModal';
 import { RecentRequestsTable } from './RecentRequestsTable';
 import { RequestDetailModal } from './RequestDetailModal';
-import { UsageBreakdownPanel } from './UsageBreakdownPanel';
-import type { BreakdownDim } from './UsageBreakdownPanel';
+import { UsageBreakdownPanel, type BreakdownDim } from './UsageBreakdownPanel';
 import { UsageChart } from './UsageChart';
 import { UsageFilterBar } from './UsageFilterBar';
 import { UsageHeader } from './UsageHeader';
 import { UsageKpiStrip } from './UsageKpiStrip';
+import { useUsageQuotas } from './useUsageQuotas';
 
 export interface UsageViewProps {
   onNotify: (msg: string, kind?: 'ok' | 'danger' | 'info') => void;
@@ -68,15 +68,10 @@ export function UsageView({
   const [metric, setMetric] = useState<'cost' | 'tokens'>('tokens');
   const [breakdownDim, setBreakdownDim] = useState<BreakdownDim>('provider');
   const [filter, setFilter] = useState<UsageFilterParams>({});
-
   const [usage, setUsage] = useState<UsageResponse | null>(null);
-  const [providersById, setProvidersById] = useState<Map<string, ProviderWithStatus>>(
-    () => new Map()
-  );
+  const [providersById, setProvidersById] = useState<Map<string, ProviderWithStatus>>(() => new Map());
   const [groupsById, setGroupsById] = useState<Map<string, RoutingGroup>>(() => new Map());
-  const [clientKeysById, setClientKeysById] = useState<Map<string, ClientKeyWithUsage>>(
-    () => new Map()
-  );
+  const [clientKeysById, setClientKeysById] = useState<Map<string, ClientKeyWithUsage>>(() => new Map());
   const [knownOptions, setKnownOptions] = useState<FilterOptionsCache>({
     providers: [],
     models: [],
@@ -84,17 +79,20 @@ export function UsageView({
     clientKeys: [],
     agents: [],
   });
-
   const [loading, setLoading] = useState(true);
   const [syncingLocal, setSyncingLocal] = useState(false);
   const [exporting, setExporting] = useState<'csv' | 'json' | null>(null);
-
   const [showPruneModal, setShowPruneModal] = useState(false);
   const [pruneDays, setPruneDays] = useState<number>(90);
   const [pruning, setPruning] = useState(false);
-
   const [selectedRequest, setSelectedRequest] = useState<UsageRecord | null>(null);
   const activeUsageAbortRef = useRef<AbortController | null>(null);
+  const quotas = useUsageQuotas(refreshSignal);
+
+  const openQuotas = useCallback(() => {
+    if (onOpenQuotas) onOpenQuotas();
+    else window.location.hash = '#/quotas';
+  }, [onOpenQuotas]);
 
   const hasActiveFilter = Boolean(
     filter.provider || filter.model || filter.group || filter.client_key || filter.agent
@@ -110,13 +108,10 @@ export function UsageView({
   }, []);
 
   const toggleSourcePill = useCallback(
-    (target: 'gateway' | 'local') => {
-      selectSource(source === target ? 'all' : target);
-    },
+    (target: 'gateway' | 'local') => selectSource(source === target ? 'all' : target),
     [source, selectSource]
   );
 
-  // Load static reference catalogs only on mount / global refresh
   useEffect(() => {
     const ac = new AbortController();
     Promise.all([
@@ -126,21 +121,11 @@ export function UsageView({
     ])
       .then(([provList, grpList, keyList]) => {
         if (ac.signal.aborted) return;
-        const pMap = new Map<string, ProviderWithStatus>();
-        for (const p of provList) pMap.set(p.id, p);
-        setProvidersById(pMap);
-
-        const gMap = new Map<string, RoutingGroup>();
-        for (const g of grpList) gMap.set(g.id, g);
-        setGroupsById(gMap);
-
-        const kMap = new Map<string, ClientKeyWithUsage>();
-        for (const k of keyList) kMap.set(k.id, k);
-        setClientKeysById(kMap);
+        setProvidersById(new Map(provList.map((p) => [p.id, p])));
+        setGroupsById(new Map(grpList.map((g) => [g.id, g])));
+        setClientKeysById(new Map(keyList.map((k) => [k.id, k])));
       })
-      .catch(() => {
-        // ignore catalog errors
-      });
+      .catch(() => {});
     return () => ac.abort();
   }, [refreshSignal]);
 
@@ -161,9 +146,7 @@ export function UsageView({
         effectiveSignal = ownAc.signal;
       }
 
-      if (!silent) {
-        setLoading(true);
-      }
+      if (!silent) setLoading(true);
       onRefreshingChange?.(true);
       try {
         const res = await api.usage(h, activeFilter, activeSource, effectiveSignal);
@@ -178,19 +161,12 @@ export function UsageView({
           activeFilter.client_key ||
           activeFilter.agent
         );
-
-        const sumProviders = s.by_provider.map((x) => x.provider_id);
-        const sumModels = (s.by_model || []).map((x) => x.model_id);
-        const sumGroups = (s.by_group || []).map((x) => x.group_id);
-        const sumKeys = (s.by_client_key || []).map((x) => x.client_key_id);
-        const sumAgents = (s.by_agent || []).map((x) => x.agent_id);
-
         setKnownOptions((prev) => ({
-          providers: mergeUniqueSorted(unfiltered ? [] : prev.providers, sumProviders),
-          models: mergeUniqueSorted(unfiltered ? [] : prev.models, sumModels),
-          groups: mergeUniqueSorted(unfiltered ? [] : prev.groups, sumGroups),
-          clientKeys: mergeUniqueSorted(unfiltered ? [] : prev.clientKeys, sumKeys),
-          agents: mergeUniqueSorted(unfiltered ? [] : prev.agents, sumAgents),
+          providers: mergeUniqueSorted(unfiltered ? [] : prev.providers, s.by_provider.map((x) => x.provider_id)),
+          models: mergeUniqueSorted(unfiltered ? [] : prev.models, (s.by_model || []).map((x) => x.model_id)),
+          groups: mergeUniqueSorted(unfiltered ? [] : prev.groups, (s.by_group || []).map((x) => x.group_id)),
+          clientKeys: mergeUniqueSorted(unfiltered ? [] : prev.clientKeys, (s.by_client_key || []).map((x) => x.client_key_id)),
+          agents: mergeUniqueSorted(unfiltered ? [] : prev.agents, (s.by_agent || []).map((x) => x.agent_id)),
         }));
       } catch (err) {
         if (effectiveSignal.aborted || isAbortError(err)) return;
@@ -200,9 +176,7 @@ export function UsageView({
           setLoading(false);
           onRefreshingChange?.(false);
         }
-        if (ownAc && activeUsageAbortRef.current === ownAc) {
-          activeUsageAbortRef.current = null;
-        }
+        if (ownAc && activeUsageAbortRef.current === ownAc) activeUsageAbortRef.current = null;
       }
     },
     [onNotify, onRefreshingChange]
@@ -215,16 +189,11 @@ export function UsageView({
     void loadUsage(hours, filter, source, refreshSignal > 0, ac.signal);
     return () => {
       ac.abort();
-      if (activeUsageAbortRef.current === ac) {
-        activeUsageAbortRef.current = null;
-      }
+      if (activeUsageAbortRef.current === ac) activeUsageAbortRef.current = null;
     };
   }, [loadUsage, hours, filter, source, refreshSignal]);
 
-  function updateFilter<K extends keyof UsageFilterParams>(
-    key: K,
-    value: string | undefined
-  ) {
+  function updateFilter<K extends keyof UsageFilterParams>(key: K, value: string | undefined) {
     const trimmed = (value || '').trim();
     setFilter((prev) => {
       const next = { ...prev };
@@ -257,8 +226,7 @@ export function UsageView({
           'ok'
         );
       } else {
-        const totalFiles = res.scanned_files || rep.discovered_files;
-        onNotify(`本地会话已是最新（${formatNumber(totalFiles)} 个文件）`, 'info');
+        onNotify(`本地会话已是最新（${formatNumber(res.scanned_files || rep.discovered_files)} 个文件）`, 'info');
       }
       await loadUsage(hours, filter, source, true);
     } catch (err) {
@@ -296,10 +264,7 @@ export function UsageView({
     try {
       const res = await api.pruneUsage(pruneDays);
       const deleted = res?.deleted ?? 0;
-      onNotify(
-        deleted > 0 ? `已清理 ${formatNumber(deleted)} 条历史记录` : '无可清理的历史记录',
-        'ok'
-      );
+      onNotify(deleted > 0 ? `已清理 ${formatNumber(deleted)} 条历史记录` : '无可清理的历史记录', 'ok');
       setShowPruneModal(false);
       await loadUsage(hours, filter, source, true);
     } catch (err) {
@@ -314,11 +279,7 @@ export function UsageView({
   const recent = usage?.recent_requests || [];
 
   const providerOptions = useMemo(
-    () =>
-      mergeUniqueSorted(knownOptions.providers, [
-        ...providersById.keys(),
-        ...(filter.provider ? [filter.provider] : []),
-      ]),
+    () => mergeUniqueSorted(knownOptions.providers, [...providersById.keys(), ...(filter.provider ? [filter.provider] : [])]),
     [knownOptions.providers, providersById, filter.provider]
   );
   const modelOptions = useMemo(
@@ -326,19 +287,11 @@ export function UsageView({
     [knownOptions.models, filter.model]
   );
   const groupOptions = useMemo(
-    () =>
-      mergeUniqueSorted(knownOptions.groups, [
-        ...groupsById.keys(),
-        ...(filter.group ? [filter.group] : []),
-      ]),
+    () => mergeUniqueSorted(knownOptions.groups, [...groupsById.keys(), ...(filter.group ? [filter.group] : [])]),
     [knownOptions.groups, groupsById, filter.group]
   );
   const clientKeyOptions = useMemo(
-    () =>
-      mergeUniqueSorted(knownOptions.clientKeys, [
-        ...clientKeysById.keys(),
-        ...(filter.client_key ? [filter.client_key] : []),
-      ]),
+    () => mergeUniqueSorted(knownOptions.clientKeys, [...clientKeysById.keys(), ...(filter.client_key ? [filter.client_key] : [])]),
     [knownOptions.clientKeys, clientKeysById, filter.client_key]
   );
   const agentOptions = useMemo(
@@ -354,7 +307,7 @@ export function UsageView({
         loading={loading}
         syncingLocal={syncingLocal}
         exporting={exporting}
-        onOpenQuotas={onOpenQuotas}
+        onOpenQuotas={openQuotas}
         onCurrencyChange={setCurrency}
         onHoursChange={setHours}
         onSyncLocal={() => void handleSyncLocal()}
@@ -383,7 +336,7 @@ export function UsageView({
         onResetFilter={() => setFilter({})}
       />
 
-      <UsageKpiStrip summary={summary} currency={currency} />
+      <UsageKpiStrip summary={summary} currency={currency} quotas={quotas} onOpenQuotas={openQuotas} />
 
       <UsageChart
         series={series}
@@ -421,11 +374,7 @@ export function UsageView({
         <RequestDetailModal
           request={selectedRequest}
           currency={currency}
-          clientKeyName={
-            selectedRequest.client_key_id
-              ? clientKeysById.get(selectedRequest.client_key_id)?.name
-              : undefined
-          }
+          clientKeyName={selectedRequest.client_key_id ? clientKeysById.get(selectedRequest.client_key_id)?.name : undefined}
           onClose={() => setSelectedRequest(null)}
         />
       )}

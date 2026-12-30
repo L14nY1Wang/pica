@@ -7,15 +7,16 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::{DateTime, Utc};
 use pica_agents::{CatalogEntry, GatewayEndpoint};
 use pica_core::{
-    open_secret_store, AppConfig, AppPaths, ClientKeyConfig, ClientKeyIndex, ClientKeySpec,
-    CoreError, LocalAuthManager, LocalSessionSyncReport, ModelInfo, QuotaSignal, RedactConfig,
-    RedactMode, RedactionEventRecord, ResolvedProxy, Result, RoutingGroup, SecretStore,
-    TokenVerifyResult, UsageDb, UsageRecord,
+    open_secret_store, write_atomic_secure, AppConfig, AppPaths, ClientKeyConfig, ClientKeyIndex,
+    ClientKeySpec, CoreError, LocalAuthManager, LocalSessionSyncReport, ModelInfo, QuotaSignal,
+    RedactConfig, RedactMode, RedactionEventRecord, ResolvedProxy, Result, RoutingGroup,
+    SecretStore, TokenVerifyResult, UsageDb, UsageRecord,
 };
 use pica_plugin::PluginHost;
 use pica_proto::CatalogModel;
 use pica_redact::RedactionEngine;
-use pica_router::RouterEngine;
+use pica_router::{RouterEngine, StickySnapshotEntry};
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 use zeroize::Zeroizing;
 
@@ -517,6 +518,7 @@ pub struct GatewayState {
     pub home_dir: PathBuf,
     pub local_home_dir: Option<PathBuf>,
     local_sync_lock: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    affinity_flush_lock: tokio::sync::Mutex<()>,
     config: RwLock<ConfigState>,
     config_write_lock: tokio::sync::Mutex<()>,
     config_io_lock: Arc<Mutex<()>>,
@@ -626,6 +628,22 @@ impl GatewayState {
             Err(err) => warn!(error = %err, "failed to load saved quota snapshots from usage db"),
         }
 
+        // Load saved sticky session affinity snapshot if present.
+        let affinity_path = paths.affinity_file();
+        if affinity_path.is_file() {
+            match load_sticky_snapshot_file(&affinity_path) {
+                Ok(entries) if !entries.is_empty() => {
+                    router.import_sticky_snapshot(entries, Utc::now());
+                }
+                Ok(_) => {}
+                Err(err) => warn!(
+                    error = %err,
+                    path = %affinity_path.display(),
+                    "failed to load sticky affinity snapshot; starting with empty sticky cache"
+                ),
+            }
+        }
+
         let redactor = build_redactor_slot(&config.redaction);
         let runtime_host = RwLock::new(config.gateway.host.clone());
         let runtime_port = RwLock::new(config.gateway.port);
@@ -645,6 +663,7 @@ impl GatewayState {
             home_dir,
             local_home_dir,
             local_sync_lock: Arc::new(tokio::sync::Mutex::new(None)),
+            affinity_flush_lock: tokio::sync::Mutex::new(()),
             config: RwLock::new(config_state),
             config_write_lock: tokio::sync::Mutex::new(()),
             config_io_lock: Arc::new(Mutex::new(())),
@@ -1576,6 +1595,67 @@ impl GatewayState {
         };
         (host, port)
     }
+
+    /// Atomically flushes sticky session affinity entries to `affinity.json` (`0600`) when dirty.
+    pub async fn flush_sticky_affinity_async(&self) -> Result<()> {
+        if !self.router.is_sticky_dirty() {
+            return Ok(());
+        }
+        let _guard = self.affinity_flush_lock.lock().await;
+        if !self.router.is_sticky_dirty() {
+            return Ok(());
+        }
+
+        self.router.mark_sticky_clean();
+        let entries = self.router.export_sticky_snapshot(Utc::now());
+        let path = self.paths.affinity_file();
+        let write_res: Result<()> = match tokio::task::spawn_blocking(move || {
+            let payload = StickySnapshotFile {
+                version: STICKY_SNAPSHOT_VERSION,
+                entries,
+            };
+            let bytes = serde_json::to_vec(&payload)?;
+            write_atomic_secure(&path, &bytes)
+        })
+        .await
+        {
+            Ok(inner) => inner,
+            Err(e) => Err(CoreError::Io(std::io::Error::other(format!(
+                "sticky affinity flush task failed: {e}"
+            )))),
+        };
+        if let Err(err) = write_res {
+            self.router.mark_sticky_dirty();
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+const STICKY_SNAPSHOT_VERSION: u32 = 1;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StickySnapshotFile {
+    version: u32,
+    entries: Vec<StickySnapshotEntry>,
+}
+
+fn load_sticky_snapshot_file(path: &Path) -> Result<Vec<StickySnapshotEntry>> {
+    let raw = std::fs::read_to_string(path)?;
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let file: StickySnapshotFile = serde_json::from_str(&raw)?;
+    if file.version != STICKY_SNAPSHOT_VERSION {
+        return Err(CoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "unsupported sticky affinity snapshot version {} (expected {})",
+                file.version, STICKY_SNAPSHOT_VERSION
+            ),
+        )));
+    }
+    Ok(file.entries)
 }
 
 fn next_free_k_ref(
@@ -2286,5 +2366,86 @@ mod tests {
             state.verify_token_fast(raw_v2.as_str()),
             TokenVerifyResult::Valid(AuthPrincipal::ClientKey { id: ck_id })
         );
+    }
+
+    #[test]
+    fn sticky_snapshot_rejects_corrupt_or_bad_version_without_crashing_startup() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let paths = AppPaths::from_root(tmp.path().join("pica-home"));
+        paths.ensure_dirs().expect("dirs");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+
+        for bad_json in [
+            r#"{"corrupt":true}"#,
+            r#"{"version":2,"entries":[]}"#,
+            r#"{"version":0,"entries":[]}"#,
+            r#"[]"#,
+        ] {
+            std::fs::write(paths.affinity_file(), bad_json).expect("write bad affinity");
+            assert!(
+                load_sticky_snapshot_file(&paths.affinity_file()).is_err(),
+                "expected error for invalid affinity snapshot: {bad_json}"
+            );
+
+            let db = Arc::new(UsageDb::open_in_memory().expect("db"));
+            let state = GatewayState::new_custom(
+                paths.clone(),
+                home.clone(),
+                AppConfig::default(),
+                Arc::new(pica_core::MemorySecretStore::new()),
+                Arc::new(
+                    LocalAuthManager::from_key("pica-local-afftest0123456789abcdef")
+                        .expect("auth"),
+                ),
+                db,
+            )
+            .expect("startup must succeed with empty sticky cache on corrupt snapshot");
+            assert!(state.router.export_sticky_snapshot(Utc::now()).is_empty());
+            assert!(!state.router.is_sticky_dirty());
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_sticky_affinity_restores_dirty_flag_on_write_failure() {
+        let (_tmp, _db, state) = make_test_state();
+        let now = Utc::now();
+        state.router.import_sticky_snapshot(
+            vec![StickySnapshotEntry {
+                scope_id: "coding".to_string(),
+                session_fingerprint: "fp-retry".to_string(),
+                member_key: "openai:gpt-4o:k1".to_string(),
+                expires_at: now + chrono::Duration::minutes(10),
+                last_activity_at: now,
+                provider_id: Some("openai".to_string()),
+                model_id: Some("gpt-4o".to_string()),
+                cache_worth_tokens: Some(2048),
+            }],
+            now,
+        );
+        state.router.mark_sticky_dirty();
+        assert!(state.router.is_sticky_dirty());
+
+        // Blocking directory at affinity.json forces atomic rename to fail deterministically.
+        let affinity_path = state.paths.affinity_file();
+        std::fs::create_dir_all(&affinity_path).expect("create blocking dir");
+        let err = state.flush_sticky_affinity_async().await;
+        assert!(err.is_err(), "expected write_atomic_secure to fail onto dir");
+        assert!(
+            state.router.is_sticky_dirty(),
+            "dirty flag must be restored after failed flush so subsequent flushes retry"
+        );
+
+        // Removing the blocking directory lets the next flush succeed and clear dirty.
+        std::fs::remove_dir_all(&affinity_path).expect("remove blocking dir");
+        state
+            .flush_sticky_affinity_async()
+            .await
+            .expect("retry flush succeeds");
+        assert!(!state.router.is_sticky_dirty());
+
+        let loaded = load_sticky_snapshot_file(&affinity_path).expect("reload flushed snapshot");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].session_fingerprint, "fp-retry");
     }
 }

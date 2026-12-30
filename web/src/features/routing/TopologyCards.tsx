@@ -21,13 +21,17 @@ function slotClass(phase: NodePhase): string {
 export interface SourceColumnProps {
   animSources: AnimatedNode<TopoSourceNode>[];
   spotlight: RoutingSpotlight | null;
+  selectedSourceId?: string | null;
   onHoverFocus: (focus: HoverFocus | null) => void;
+  onSelectSource?: (src: TopoSourceNode) => void;
 }
 
 export function SourceColumn({
   animSources,
   spotlight,
+  selectedSourceId = null,
   onHoverFocus,
+  onSelectSource,
 }: SourceColumnProps) {
   return (
     <div class={styles.flowCol}>
@@ -37,12 +41,15 @@ export function SourceColumn({
         </div>
       ) : (
         animSources.map(({ item: src, phase }) => {
+          const isSelected = selectedSourceId === src.id;
           const isDimmed = spotlight !== null && !spotlight.sources.has(src.id);
           const isSpot = spotlight !== null && spotlight.sources.has(src.id);
           const cardCls = [
             styles.flowNode,
             styles.flowSource,
+            styles.topoInteractiveNode,
             src.kind === 'api' ? styles.isVirtualApi : '',
+            isSelected ? styles.isSelected : '',
             isDimmed ? styles.isDimmed : '',
             isSpot ? styles.isSpotlight : '',
           ]
@@ -51,14 +58,23 @@ export function SourceColumn({
           return (
             <div key={src.id} class={slotClass(phase)}>
               <div class={styles.topoSlotInner}>
-                <div
+                <button
+                  type="button"
                   class={cardCls}
                   data-topo-left={src.id}
+                  aria-label={`诊断来源 ${src.title}`}
+                  title={`点击查看 ${src.title} 接线与流量诊断`}
+                  onClick={() => phase !== 'exiting' && onSelectSource?.(src)}
                   onMouseEnter={() =>
                     phase !== 'exiting' &&
                     onHoverFocus({ kind: 'source', sourceId: src.id })
                   }
                   onMouseLeave={() => onHoverFocus(null)}
+                  onFocus={() =>
+                    phase !== 'exiting' &&
+                    onHoverFocus({ kind: 'source', sourceId: src.id })
+                  }
+                  onBlur={() => onHoverFocus(null)}
                 >
                   {src.kind === 'agent' ? (
                     <AgentBrandIcon
@@ -98,6 +114,10 @@ export function SourceColumn({
                       <span
                         class={`status-dot ${src.active ? 'ok' : 'muted'}`}
                       />
+                      <ChevronRightIcon
+                        size={11}
+                        class={styles.topoNodeChev}
+                      />
                     </div>
                     {src.subtitle && (
                       <div
@@ -108,7 +128,7 @@ export function SourceColumn({
                       </div>
                     )}
                   </div>
-                </div>
+                </button>
               </div>
             </div>
           );

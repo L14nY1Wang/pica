@@ -12,8 +12,8 @@ use pica_router::{
     is_transient_failure, pace_score, parse_ratelimit_headers, parse_retry_after_secs,
     should_failover, smart_score, vendor_cache_ttl_secs, vendor_cache_ttl_secs_for_model,
     HealthTracker, ModelTarget, QuotaTracker, RouterEngine, RouterError, StickyCache,
-    AUTO_SHORT_STICKY_TTL_SECS, BASE_COOLDOWN_SECS, MAX_COOLDOWN_SECS, MAX_TRACKED_ENTRIES,
-    RPM_WINDOW_SECS, VENDOR_LONG_CACHE_TTL_SECS,
+    StickySnapshotEntry, AUTO_SHORT_STICKY_TTL_SECS, BASE_COOLDOWN_SECS, MAX_COOLDOWN_SECS,
+    MAX_STICKY_ENTRIES, MAX_TRACKED_ENTRIES, RPM_WINDOW_SECS, VENDOR_LONG_CACHE_TTL_SECS,
 };
 
 fn base_time() -> DateTime<Utc> {
@@ -2232,4 +2232,268 @@ fn record_cache_activity_never_re_inserts_unpinned_and_single_key_direct_skips_s
         .expect("solo2");
     assert_eq!(solo_plan_2.len(), 1);
     assert!(!engine.recent_decisions(1)[0].sticky_hit);
+}
+
+#[test]
+fn sticky_snapshot_roundtrip_drops_expired_caps_entries_and_tracks_dirty() {
+    let now = base_time();
+    let mut cache = StickyCache::new();
+    assert!(!cache.is_dirty());
+
+    // Mutations set dirty = true; clear_dirty resets it.
+    cache.put_target(
+        "coding",
+        "fp_valid",
+        "anthropic",
+        "claude-sonnet",
+        "anthropic:claude-sonnet:key:a1",
+        600,
+        now,
+    );
+    assert!(cache.is_dirty());
+    cache.clear_dirty();
+    assert!(!cache.is_dirty());
+
+    cache.record_cache_activity(
+        "coding",
+        "fp_valid",
+        "anthropic",
+        "anthropic:claude-sonnet:key:a1",
+        2048,
+        1024,
+        now + Duration::seconds(10),
+    );
+    assert!(cache.is_dirty());
+    cache.clear_dirty();
+
+    // No-op remove/purge/retain leave dirty = false.
+    cache.remove("coding", "missing_fp");
+    assert!(!cache.is_dirty());
+    cache.purge_expired(now + Duration::seconds(20));
+    assert!(!cache.is_dirty());
+    cache.retain_scopes(|s| s == "coding", now + Duration::seconds(20));
+    assert!(!cache.is_dirty());
+
+    // Add a short-lived entry, clear dirty, then test eviction paths setting dirty = true.
+    cache.put("coding", "fp_short", "anthropic:claude-sonnet:key:a2", 30, now);
+    assert!(cache.is_dirty());
+    cache.clear_dirty();
+
+    // Lazy expiry in `get` sets dirty = true.
+    assert_eq!(
+        cache.get("coding", "fp_short", now + Duration::seconds(31)),
+        None
+    );
+    assert!(cache.is_dirty());
+    cache.clear_dirty();
+
+    // `get_for_mode` expiry sets dirty = true.
+    cache.put("coding", "fp_mode", "anthropic:claude-sonnet:key:a2", 40, now);
+    cache.clear_dirty();
+    assert_eq!(
+        cache.get_for_mode(
+            "coding",
+            "fp_mode",
+            StickyMode::On,
+            40,
+            |_| Some(WireProtocol::Anthropic),
+            now + Duration::seconds(41)
+        ),
+        None
+    );
+    assert!(cache.is_dirty());
+    cache.clear_dirty();
+
+    // `purge_expired` and `retain_scopes` set dirty = true only when removing entries.
+    cache.put("coding", "fp_exp", "m", 10, now);
+    cache.clear_dirty();
+    cache.purge_expired(now + Duration::seconds(11));
+    assert!(cache.is_dirty());
+    cache.clear_dirty();
+
+    cache.put("other_scope", "fp_other", "m", 500, now);
+    cache.clear_dirty();
+    cache.retain_scopes(|s| s == "coding", now + Duration::seconds(15));
+    assert!(cache.is_dirty());
+    cache.clear_dirty();
+
+    // Export snapshot preserves cache_worth_tokens, provider_id, model_id, last_activity_at.
+    let mut exported = cache.export_snapshot(now + Duration::seconds(15));
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0].scope_id, "coding");
+    assert_eq!(exported[0].session_fingerprint, "fp_valid");
+    assert_eq!(exported[0].member_key, "anthropic:claude-sonnet:key:a1");
+    assert_eq!(exported[0].provider_id.as_deref(), Some("anthropic"));
+    assert_eq!(exported[0].model_id.as_deref(), Some("claude-sonnet"));
+    assert_eq!(exported[0].cache_worth_tokens, Some(3072));
+    assert_eq!(exported[0].last_activity_at, now + Duration::seconds(10));
+
+    // Include an expired entry in imported payload -> must be dropped and dirty must be false.
+    exported.push(StickySnapshotEntry {
+        scope_id: "coding".to_string(),
+        session_fingerprint: "fp_expired".to_string(),
+        member_key: "openai:gpt-4o:key:oai".to_string(),
+        expires_at: now + Duration::seconds(5),
+        last_activity_at: now,
+        provider_id: Some("openai".to_string()),
+        model_id: Some("gpt-4o".to_string()),
+        cache_worth_tokens: None,
+    });
+
+    let mut restored = StickyCache::new();
+    restored.put("dirty_before_import", "fp", "m", 60, now);
+    assert!(restored.is_dirty());
+    restored.import_snapshot(exported, now + Duration::seconds(15));
+    assert!(
+        !restored.is_dirty(),
+        "import_snapshot must leave dirty = false"
+    );
+    assert_eq!(restored.len(), 1);
+    assert_eq!(
+        restored.get("coding", "fp_valid", now + Duration::seconds(15)),
+        Some("anthropic:claude-sonnet:key:a1".to_string())
+    );
+    let re_exported = restored.export_snapshot(now + Duration::seconds(15));
+    assert_eq!(re_exported[0].cache_worth_tokens, Some(3072));
+    assert_eq!(re_exported[0].provider_id.as_deref(), Some("anthropic"));
+    assert_eq!(re_exported[0].model_id.as_deref(), Some("claude-sonnet"));
+
+    // Cap enforcement on import_snapshot (> MAX_STICKY_ENTRIES).
+    let mut overflow = Vec::with_capacity(MAX_STICKY_ENTRIES + 50);
+    for i in 0..(MAX_STICKY_ENTRIES + 50) {
+        overflow.push(StickySnapshotEntry {
+            scope_id: "coding".to_string(),
+            session_fingerprint: format!("fp_{i:05}"),
+            member_key: "anthropic:claude-sonnet:key:a1".to_string(),
+            expires_at: now + Duration::seconds(100 + i as i64),
+            last_activity_at: now + Duration::seconds(i as i64),
+            provider_id: Some("anthropic".to_string()),
+            model_id: Some("claude-sonnet".to_string()),
+            cache_worth_tokens: Some(2048),
+        });
+    }
+    restored.import_snapshot(overflow, now);
+    assert_eq!(restored.len(), MAX_STICKY_ENTRIES);
+    assert!(!restored.is_dirty());
+    // Oldest expiring entries (0..50) were dropped; freshest remain.
+    assert_eq!(restored.get("coding", "fp_00000", now), None);
+    assert!(restored.get("coding", &format!("fp_{:05}", MAX_STICKY_ENTRIES + 49), now).is_some());
+}
+
+#[test]
+fn router_engine_sticky_snapshot_survives_restart() {
+    let now = base_time();
+    let cfg = sample_config();
+    let group = cfg.find_group("coding").unwrap().clone();
+    let fp = "restart-session-fp";
+
+    let engine1 = RouterEngine::new();
+    assert!(!engine1.is_sticky_dirty());
+    let plan1 = engine1
+        .plan_route(&cfg, "coding", Some(fp), now)
+        .expect("plan1");
+    let chosen = plan1[0].clone();
+    engine1.record_success(&chosen, Some(&group), Some(fp), 120, now);
+    engine1.record_cache_activity_at(
+        "coding",
+        fp,
+        &chosen.provider_id,
+        &chosen.member_key,
+        4096,
+        1024,
+        now + Duration::seconds(5),
+    );
+    assert!(engine1.is_sticky_dirty());
+
+    let snapshot = engine1.export_sticky_snapshot(now + Duration::seconds(5));
+    assert_eq!(snapshot.len(), 1);
+    engine1.mark_sticky_clean();
+    assert!(!engine1.is_sticky_dirty());
+
+    // Simulate restart into a brand-new RouterEngine where member 0 is cooling or rotated.
+    let engine2 = RouterEngine::new();
+    engine2.import_sticky_snapshot(snapshot, now + Duration::seconds(10));
+    assert!(!engine2.is_sticky_dirty());
+
+    // Put a second member in coding on Rotate and verify sticky hit survives restart.
+    let mut rotate_cfg = cfg.clone();
+    rotate_cfg.find_group_mut("coding").unwrap().strategy = RoutingStrategy::Rotate;
+    // Advance cursor once without session so member[0] wouldn't naturally be first.
+    let _ = engine2
+        .plan_route(&rotate_cfg, "coding", None, now + Duration::seconds(11))
+        .expect("advance rr");
+
+    let plan2 = engine2
+        .plan_route(&rotate_cfg, "coding", Some(fp), now + Duration::seconds(12))
+        .expect("plan2");
+    assert_eq!(plan2[0].member_key, chosen.member_key);
+    assert!(engine2.recent_decisions(1)[0].sticky_hit);
+}
+
+#[test]
+fn sticky_import_snapshot_clamps_skewed_future_timestamps_and_marks_dirty() {
+    let now = base_time();
+    let max_ttl = Duration::seconds(pica_router::sticky::MAX_STICKY_TTL_SECS as i64);
+
+    let skewed = StickySnapshotEntry {
+        scope_id: "coding".to_string(),
+        session_fingerprint: "fp_skewed".to_string(),
+        member_key: "anthropic:claude-sonnet:key:a1".to_string(),
+        expires_at: now + Duration::days(365),
+        last_activity_at: now + Duration::hours(48),
+        provider_id: Some("anthropic".to_string()),
+        model_id: Some("claude-sonnet".to_string()),
+        cache_worth_tokens: Some(4096),
+    };
+    let normal = StickySnapshotEntry {
+        scope_id: "coding".to_string(),
+        session_fingerprint: "fp_normal".to_string(),
+        member_key: "openai:gpt-4o:key:oai".to_string(),
+        expires_at: now + Duration::minutes(15),
+        last_activity_at: now - Duration::minutes(2),
+        provider_id: Some("openai".to_string()),
+        model_id: Some("gpt-4o".to_string()),
+        cache_worth_tokens: Some(2048),
+    };
+
+    let mut cache = StickyCache::new();
+    cache.import_snapshot(vec![skewed, normal.clone()], now);
+    assert!(!cache.is_dirty());
+
+    let exported = cache.export_snapshot(now);
+    assert_eq!(exported.len(), 2);
+
+    let restored_normal = exported
+        .iter()
+        .find(|e| e.session_fingerprint == "fp_normal")
+        .expect("normal entry");
+    assert_eq!(restored_normal.expires_at, normal.expires_at);
+    assert_eq!(restored_normal.last_activity_at, normal.last_activity_at);
+
+    let restored_skewed = exported
+        .iter()
+        .find(|e| e.session_fingerprint == "fp_skewed")
+        .expect("skewed entry");
+    assert_eq!(
+        restored_skewed.expires_at,
+        now + max_ttl,
+        "expires_at must be clamped to now + MAX_STICKY_TTL_SECS"
+    );
+    assert_eq!(
+        restored_skewed.last_activity_at, now,
+        "future last_activity_at must be clamped to now"
+    );
+
+    // Verify StickyCache::mark_dirty and RouterEngine::mark_sticky_dirty restore dirty flag.
+    cache.mark_dirty();
+    assert!(cache.is_dirty());
+    cache.clear_dirty();
+    assert!(!cache.is_dirty());
+
+    let engine = RouterEngine::new();
+    assert!(!engine.is_sticky_dirty());
+    engine.mark_sticky_dirty();
+    assert!(engine.is_sticky_dirty());
+    engine.mark_sticky_clean();
+    assert!(!engine.is_sticky_dirty());
 }

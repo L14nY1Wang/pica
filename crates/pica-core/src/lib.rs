@@ -19,12 +19,13 @@ pub use catalog::{is_non_chat_model_id, lookup_catalog_model};
 pub use db::{
     render_usage_csv, AgentUsageStat, ClientKeyUsageSnapshot, ClientKeyUsageStat,
     CombinedUsageResult, DailyCount, GroupUsageStat, LocalSessionCallRow, LocalSessionFileRow,
-    ModelUsageStat, ProviderUsageStat, RedactionSummary, SourceTotals, UsageBucket, UsageDb,
-    UsageFilter, UsageRecord, UsageScope, UsageSourceBreakdown, UsageSummary,
+    ModelUsageStat, ProviderModelTokenTotals, ProviderUsageStat, RedactionSummary, SourceTotals,
+    UsageBucket, UsageDb, UsageFilter, UsageRecord, UsageScope, UsageSourceBreakdown,
+    UsageSummary,
 };
 pub use doctor::{
-    run_core_doctor_checks, run_core_doctor_checks_with_verifiers, DoctorCheckItem, DoctorStatus,
-    PluginBinaryVerifier, RegexValidator,
+    run_core_doctor_checks, run_core_doctor_checks_with_verifiers, scan_json_for_secrets,
+    DoctorCheckItem, DoctorStatus, PluginBinaryVerifier, RegexValidator,
 };
 pub use local_sessions::{
     discover_local_session_files, parse_local_session_file, resolve_call_cost,

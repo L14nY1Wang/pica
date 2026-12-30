@@ -18,7 +18,7 @@ use crate::quota::{
     constraining_remaining_pct, constraining_window, pace_hold_trigger, pace_score, smart_score,
     soonest_reset, soonest_window_reset, PaceHoldDetail, QuotaTracker,
 };
-use crate::sticky::{StickyCache, DEFAULT_AUTO_CACHE_TTL_SECS};
+use crate::sticky::{StickyCache, StickySnapshotEntry, DEFAULT_AUTO_CACHE_TTL_SECS};
 use crate::target::{format_member_key, ModelTarget, RouteCandidate, RoutePlan};
 
 /// Default capacity of the in-memory routing decision ring buffer.
@@ -962,6 +962,26 @@ impl RouterEngine {
 
     pub fn snapshot_health(&self) -> Vec<MemberHealthSnapshot> {
         read_lock(&self.health, "health").snapshot()
+    }
+
+    pub fn export_sticky_snapshot(&self, now: DateTime<Utc>) -> Vec<StickySnapshotEntry> {
+        lock_mutex(&self.sticky, "sticky").export_snapshot(now)
+    }
+
+    pub fn import_sticky_snapshot(&self, entries: Vec<StickySnapshotEntry>, now: DateTime<Utc>) {
+        lock_mutex(&self.sticky, "sticky").import_snapshot(entries, now);
+    }
+
+    pub fn is_sticky_dirty(&self) -> bool {
+        lock_mutex(&self.sticky, "sticky").is_dirty()
+    }
+
+    pub fn mark_sticky_clean(&self) {
+        lock_mutex(&self.sticky, "sticky").clear_dirty();
+    }
+
+    pub fn mark_sticky_dirty(&self) {
+        lock_mutex(&self.sticky, "sticky").mark_dirty();
     }
 
     /// Returns up to `limit` most recent routing decisions, newest first.

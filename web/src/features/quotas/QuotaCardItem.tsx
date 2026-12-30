@@ -1,7 +1,13 @@
 import type { QuotaCard } from '../../lib/types';
 import {
+  clampPct,
+  formatQuotaPct,
+  formatQuotaRemainingAmount,
   formatRelativeTime,
   formatSubscriptionDate,
+  formatWindowApiPriceEstimate,
+  isMemberBreakdownPool,
+  quotaRemainingTone,
 } from '../../lib/utils/index.ts';
 import { ProviderBrandIcon, RefreshIcon } from '../../ui/icons';
 import { QuotaWindowList } from './QuotaWindowList';
@@ -14,9 +20,19 @@ const KIND_LABELS: Record<string, string> = {
   gateway: '网关',
 };
 
+const RATE_LIMIT_WINDOW_NAMES = new Set([
+  'requests',
+  'rpm',
+  'tokens',
+  'tpm',
+  'retry_after',
+  'cooldown',
+]);
+
 export interface QuotaCardItemProps {
   card: QuotaCard;
   nowMs: number;
+  currency: 'USD' | 'CNY';
   isCardRefreshing: boolean;
   refreshingAll: boolean;
   onRefreshCard: (card: QuotaCard) => void;
@@ -25,14 +41,36 @@ export interface QuotaCardItemProps {
 export function QuotaCardItem({
   card,
   nowMs,
+  currency,
   isCardRefreshing,
   refreshingAll,
   onRefreshCard,
 }: QuotaCardItemProps) {
   const hasBalance = Boolean(card.balance && card.balance.trim());
-  const hasWindows = (card.windows || []).length > 0;
+  const windows = card.windows || [];
+  const hasWindows = windows.length > 0;
   const hasData = hasBalance || hasWindows;
   const kindText = KIND_LABELS[card.kind] || card.kind;
+
+  // Highlight lowest primary remaining percentage when card has no USD/CNY balance hero
+  const primaryWindows = windows.filter(
+    (w) => !w.aside && Number.isFinite(w.remaining_pct)
+  );
+  const primaryWindow = !hasBalance
+    ? [...primaryWindows].sort((a, b) => a.remaining_pct - b.remaining_pct)[0]
+    : undefined;
+  const primaryRem = primaryWindow ? clampPct(primaryWindow.remaining_pct) : null;
+  const primaryTone = primaryRem !== null ? quotaRemainingTone(primaryRem) : null;
+  const primaryRemAmount = primaryWindow
+    ? formatQuotaRemainingAmount(primaryWindow)
+    : null;
+  const primaryApiPrice = primaryWindow
+    ? formatWindowApiPriceEstimate(primaryWindow.api_value, currency)
+    : null;
+  const isMultiMemberPool = windows.some((w) => isMemberBreakdownPool(w.pool));
+  const showApiValuationRow =
+    primaryWindow != null &&
+    !RATE_LIMIT_WINDOW_NAMES.has((primaryWindow.name || '').trim().toLowerCase());
 
   const cardCls = [
     styles.quotaCard,
@@ -89,9 +127,10 @@ export function QuotaCardItem({
         </div>
       </div>
 
-      {/* Balance Hero Section */}
-      {hasBalance && (
+      {/* Primary Hero: Balance or Tightest Remaining % Summary */}
+      {hasBalance ? (
         <div class={styles.qcBalanceHero}>
+          <div class={styles.qcHeroLabel}>可用余额</div>
           <div class={`${styles.qcBalanceVal} mono tabular`}>{card.balance}</div>
           {card.balance_parts && card.balance_parts.length > 0 && (
             <div class={styles.qcBalanceParts}>
@@ -109,10 +148,94 @@ export function QuotaCardItem({
             </div>
           )}
         </div>
+      ) : (
+        primaryWindow &&
+        primaryRem !== null && (
+          <div class={styles.qcHeroSummary}>
+            <div class={styles.qcHeroLabel}>
+              {isMultiMemberPool ? '整池余量' : '主窗口余量'} ·{' '}
+              {primaryWindow.label || primaryWindow.name}
+            </div>
+            <div class={styles.qcHeroValRow}>
+              <div
+                class={
+                  primaryTone
+                    ? `${styles.qcBalanceVal} mono tabular ${
+                        primaryTone === 'ok'
+                          ? styles.toneOk
+                          : primaryTone === 'warn'
+                            ? styles.toneWarn
+                            : styles.toneDanger
+                      }`
+                    : `${styles.qcBalanceVal} mono tabular`
+                }
+              >
+                {formatQuotaPct(primaryRem)}%
+              </div>
+              {primaryRemAmount && (
+                <span
+                  class={`${styles.qcHeroAmount} mono tabular`}
+                  title={primaryRemAmount}
+                >
+                  {primaryRemAmount}
+                </span>
+              )}
+            </div>
+            {showApiValuationRow &&
+              (primaryApiPrice ? (
+                <div
+                  class={styles.qcForecastRow}
+                  title={primaryApiPrice.title}
+                >
+                  <span class={styles.qcForecastTag}>整窗 API 估值</span>
+                  <div class={styles.qcForecastBody}>
+                    <span
+                      class={`${styles.qcForecastHeadline} mono tabular`}
+                    >
+                      {primaryApiPrice.primaryText}
+                    </span>
+                    <span class={`${styles.qcForecastDetail} mono tabular`}>
+                      ({primaryApiPrice.secondaryCurrencyText})
+                    </span>
+                    <span class={`${styles.qcForecastDetail} mono tabular`}>
+                      · {primaryApiPrice.remainingText}
+                    </span>
+                    <span class={styles.qcForecastDetail}>
+                      · {primaryApiPrice.metaText}
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  class={styles.qcForecastRow}
+                  title="经 Pica 网关转发产生调用后，将按模型标准 API 单价结合当前窗口消耗比例自动折算整窗价值。"
+                >
+                  <span class={styles.qcForecastTag}>整窗 API 估值</span>
+                  <div class={styles.qcForecastBody}>
+                    <span
+                      class={`${styles.qcForecastHeadline} ${styles.toneMuted}`}
+                    >
+                      暂无调用样本
+                    </span>
+                    <span class={styles.qcForecastDetail}>
+                      经 Pica 转发请求后按 API 价自动折算
+                    </span>
+                  </div>
+                </div>
+              ))}
+          </div>
+        )
       )}
 
       {/* Quota Windows */}
-      {hasWindows && <QuotaWindowList windows={card.windows} nowMs={nowMs} />}
+      {hasWindows && (
+        <QuotaWindowList
+          windows={windows}
+          nowMs={nowMs}
+          currency={currency}
+          primaryResetsAt={primaryWindow?.resets_at}
+        />
+      )}
 
       {/* Error Banner */}
       {card.error && (
@@ -127,7 +250,7 @@ export function QuotaCardItem({
         </div>
       )}
 
-      {/* Card Footer */}
+      {/* Card Footer (Secondary Metadata) */}
       <div class={styles.qcFoot}>
         <div class={styles.qcFootLeft}>
           <span class="mono">

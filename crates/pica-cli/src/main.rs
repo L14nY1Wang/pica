@@ -241,12 +241,32 @@ async fn dispatch_non_server(env: &CliEnv, command: Commands) -> anyhow::Result<
                 commands::plugin_cmd::cmd_plugin_set_enabled(env, &id, false)
             }
             cli::PluginCommand::Rm { id } => commands::plugin_cmd::cmd_plugin_rm(env, &id),
-            cli::PluginCommand::Login { id } => commands::plugin_cmd::cmd_plugin_login(env, &id).await,
+            cli::PluginCommand::Login {
+                id,
+                api_key,
+                code,
+                method_index,
+                site,
+            } => {
+                commands::plugin_cmd::cmd_plugin_login(
+                    env,
+                    &id,
+                    api_key.as_deref(),
+                    code.as_deref(),
+                    method_index,
+                    site.as_deref(),
+                )
+                .await
+            }
             cli::PluginCommand::Probe { id } => commands::plugin_cmd::cmd_plugin_probe(env, &id).await,
             cli::PluginCommand::Models { id } => {
                 commands::plugin_cmd::cmd_plugin_models(env, &id).await
             }
             cli::PluginCommand::Quota { id } => commands::plugin_cmd::cmd_plugin_quota(env, &id).await,
+        },
+        Commands::Config { command } => match command {
+            cli::ConfigCommand::Export(args) => commands::config_cmd::cmd_config_export(env, args),
+            cli::ConfigCommand::Import(args) => commands::config_cmd::cmd_config_import(env, args),
         },
         Commands::Doctor => commands::doctor_cmd::cmd_doctor(env).await,
     }

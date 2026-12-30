@@ -7056,17 +7056,40 @@ async fn lan_security_guardrails_peer_ip_cors_and_fail_closed_auth() {
     assert_eq!(ov["gateway"]["allow_lan_admin"], true);
     assert!(ov["gateway"]["lan_addresses"].is_array());
 
-    // Foreign Origin & Origin: null still rejected (403)!
-    for bad in ["https://evil.example", "null", "http://192.168.1.99:3426"] {
+    // Same-origin RFC 6598 CGNAT/VPN (100.64.0.0/10, e.g. Tailscale) and IPv6 ULA also work!
+    for (host, origin) in [
+        ("100.64.0.2:3426", "http://100.64.0.2:3426"),
+        ("[fd00::1]:3426", "http://[fd00::1]:3426"),
+    ] {
         let res = client
             .get(format!("{base}/api/overview"))
             .header(header::AUTHORIZATION, &admin_auth)
-            .header(header::HOST, "192.168.1.10:3426")
+            .header(header::HOST, host)
+            .header(header::ORIGIN, origin)
+            .send()
+            .await
+            .expect("cgnat/ula same-origin ok");
+        assert_eq!(res.status(), 200, "same-origin {origin} must be allowed");
+    }
+
+    // Foreign Origin, Origin: null, and non-private public IPs (including 100.128.0.1 outside /10) still rejected (403)!
+    for (host, bad) in [
+        ("192.168.1.10:3426", "https://evil.example"),
+        ("192.168.1.10:3426", "null"),
+        ("192.168.1.10:3426", "http://192.168.1.99:3426"),
+        ("100.64.0.2:3426", "http://100.64.0.99:3426"),
+        ("100.128.0.1:3426", "http://100.128.0.1:3426"),
+        ("8.8.8.8:3426", "http://8.8.8.8:3426"),
+    ] {
+        let res = client
+            .get(format!("{base}/api/overview"))
+            .header(header::AUTHORIZATION, &admin_auth)
+            .header(header::HOST, host)
             .header(header::ORIGIN, bad)
             .send()
             .await
             .expect("bad origin");
-        assert_eq!(res.status(), 403, "origin {bad} must be rejected");
+        assert_eq!(res.status(), 403, "origin {bad} against {host} must be rejected");
     }
 
     // 6. PUT /api/gateway rejects setting require_local_auth=false on non-loopback host (400).
@@ -9095,5 +9118,1073 @@ files:
         count >= 2,
         "wiring declarative agent should warm up enabled companion plugin"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugin_http_fetch_passthrough_streaming_non_streaming_failover_and_redaction() {
+    use base64::Engine as _;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let captured_req_path = tmp.path().join("captured_http_fetch.ndjson");
+    let pid_log_path = tmp.path().join("plugin_pids.log");
+    let script_path = tmp.path().join("http-fetch-plugin.sh");
+
+    let script = format!(
+        r#"#!/bin/sh
+echo "$$" >> '{pid_log}'
+b64dec() {{
+  base64 -d 2>/dev/null || base64 -D 2>/dev/null
+}}
+b64enc() {{
+  base64 | tr -d '\n'
+}}
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *plugin.manifest*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"id":"hf-plug","name":"HF Plugin","version":"1.0.0","providers":["hf-prov","hf-nonempty"],"supports_quota":false,"supports_login":false,"supports_http_fetch":true}}}}\n' "$id"
+      ;;
+    *http.fetch*)
+      printf '%s\n' "$line" >> '{captured}'
+      b64=$(printf '%s\n' "$line" | sed -n 's/.*"body_base64":"\([^"]*\)".*/\1/p')
+      decoded=$(printf '%s' "$b64" | b64dec)
+      ph=$(printf '%s' "$decoded" | sed -n 's/.*\({{{{PICA_[A-Za-z0-9_]*}}}}.*\).*/\1/p' | sed -n 's/\({{{{PICA_[A-Za-z0-9_]*}}}}\).*/\1/p')
+      if [ -z "$ph" ]; then
+        ph="NO_PLACEHOLDER"
+      fi
+      case "$line" in
+        *'"provider_id":"hf-prov"'*)
+          case "$decoded" in
+            *trigger-400*)
+              err_json='{{"error":{{"message":"Bad request on primary","type":"invalid_request_error"}}}}'
+              err_b64=$(printf '%s' "$err_json" | b64enc)
+              printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"head","status":400,"headers":{{"content-type":"application/json"}}}}}}\n'
+              printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"body_chunk","data_base64":"%s"}}}}\n' "$err_b64"
+              printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"end"}}}}\n'
+              printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "$id"
+              continue
+              ;;
+            *trigger-429*)
+              err_json=$(printf '{{"error":{{"message":"Upstream rate limit for %s","type":"rate_limit_error","code":"rate_limit"}}}}' "$ph")
+              err_b64=$(printf '%s' "$err_json" | b64enc)
+              printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"head","status":429,"headers":{{"content-type":"application/json","retry-after":"30","anthropic-ratelimit-requests-remaining":"0","anthropic-ratelimit-requests-limit":"100"}}}}}}\n'
+              printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"body_chunk","data_base64":"%s"}}}}\n' "$err_b64"
+              printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"end"}}}}\n'
+              printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "$id"
+              continue
+              ;;
+          esac
+          ;;
+      esac
+      case "$decoded" in
+        *"\"stream\":true"*)
+          c1=$(printf 'event: message_start\ndata: {{"type":"message_start","message":{{"id":"msg_s1","type":"message","role":"assistant","model":"claude-sonnet-4-20250514","content":[],"usage":{{"input_tokens":15,"output_tokens":0}}}}}}\n\n' | b64enc)
+          c2=$(printf 'event: content_block_start\ndata: {{"type":"content_block_start","index":0,"content_block":{{"type":"thinking","thinking":""}}}}\n\nevent: content_block_delta\ndata: {{"type":"content_block_delta","index":0,"delta":{{"type":"thinking_delta","thinking":"think %s"}}}}\n\nevent: content_block_stop\ndata: {{"type":"content_block_stop","index":0}}\n\n' "$ph" | b64enc)
+          c3=$(printf 'event: content_block_start\ndata: {{"type":"content_block_start","index":1,"content_block":{{"type":"text","text":""}}}}\n\nevent: content_block_delta\ndata: {{"type":"content_block_delta","index":1,"delta":{{"type":"text_delta","text":"done %s"}}}}\n\nevent: content_block_stop\ndata: {{"type":"content_block_stop","index":1}}\n\nevent: message_delta\ndata: {{"type":"message_delta","delta":{{"stop_reason":"end_turn"}},"usage":{{"output_tokens":12}}}}\n\nevent: message_stop\ndata: {{"type":"message_stop"}}\n\n' "$ph" | b64enc)
+          printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"head","status":200,"headers":{{"content-type":"text/event-stream","anthropic-ratelimit-requests-remaining":"42","anthropic-ratelimit-requests-limit":"100"}}}}}}\n'
+          printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"body_chunk","data_base64":"%s"}}}}\n' "$c1"
+          printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"body_chunk","data_base64":"%s"}}}}\n' "$c2"
+          printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"body_chunk","data_base64":"%s"}}}}\n' "$c3"
+          printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"end"}}}}\n'
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "$id"
+          ;;
+        *)
+          ok_json=$(printf '{{"id":"msg_hf_1","type":"message","role":"assistant","model":"claude-sonnet-4-20250514","content":[{{"type":"text","text":"Plugin saw %s"}}],"stop_reason":"end_turn","usage":{{"input_tokens":21,"output_tokens":9,"cache_read_input_tokens":100,"cache_creation_input_tokens":20}}}}' "$ph")
+          ok_b64=$(printf '%s' "$ok_json" | b64enc)
+          printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"head","status":200,"headers":{{"content-type":"application/json","anthropic-ratelimit-requests-remaining":"43","anthropic-ratelimit-requests-limit":"100"}}}}}}\n'
+          printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"body_chunk","data_base64":"%s"}}}}\n' "$ok_b64"
+          printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"end"}}}}\n'
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "$id"
+          ;;
+      esac
+      ;;
+    *)
+      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"unsupported"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        captured = captured_req_path.display(),
+        pid_log = pid_log_path.display(),
+    );
+    std::fs::write(&script_path, script).expect("write script");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let sha = pica_plugin::compute_file_sha256(&script_path).expect("sha256");
+
+    let mut cfg = AppConfig::default();
+    cfg.upsert_plugin(PluginEntry {
+        id: "hf-plug".to_string(),
+        name: "HF Plugin".to_string(),
+        executable: script_path.to_string_lossy().to_string(),
+        sha256: sha,
+        enabled: true,
+        providers: vec!["hf-prov".to_string(), "hf-nonempty".to_string()],
+        args: Vec::new(),
+    });
+    // Non-empty base_url plugin provider
+    cfg.upsert_provider(ProviderConfig {
+        id: "hf-nonempty".to_string(),
+        name: "HF NonEmpty".to_string(),
+        kind: ProviderKind::Plugin {
+            plugin_id: "hf-plug".to_string(),
+        },
+        protocol: WireProtocol::Anthropic,
+        base_url: "https://custom-plugin.example.test/v1".to_string(),
+        models: vec![model_info("claude-sonnet-4-20250514", 3.0, 15.0)],
+        key_refs: Vec::new(),
+        keys: Vec::new(),
+        enabled: true,
+        proxy: None,
+        proxy_mode: ProxyMode::default(),
+        key_strategy: RoutingStrategy::default(),
+        timeout_secs: None,
+        extra_headers: BTreeMap::new(),
+        extra_query_params: BTreeMap::new(),
+        skip_redaction: None,
+        icon_url: None,
+    });
+
+    let vault_secret = "sk-vault-secret-must-not-leak-0123456789";
+    let env = start_test_env(cfg, &[("provider:hf-prov:default", vault_secret)]).await;
+    let auth = format!("Bearer {LOCAL_KEY}");
+
+    // 1. POST /api/providers allows empty base_url for ProviderKind::Plugin, still rejects ApiKey.
+    let bad_api_prov = env
+        .client
+        .post(env.url("/api/providers"))
+        .header(header::AUTHORIZATION, &auth)
+        .json(&json!({
+            "provider": {
+                "id": "bad-empty-url",
+                "name": "Bad",
+                "kind": { "type": "api_key" },
+                "protocol": "openai_chat",
+                "base_url": ""
+            }
+        }))
+        .send()
+        .await
+        .expect("bad api provider");
+    assert_eq!(bad_api_prov.status(), 400);
+
+    let create_plugin_prov = env
+        .client
+        .post(env.url("/api/providers"))
+        .header(header::AUTHORIZATION, &auth)
+        .json(&json!({
+            "provider": {
+                "id": "hf-prov",
+                "name": "HF Provider",
+                "kind": { "type": "plugin", "plugin_id": "hf-plug" },
+                "protocol": "anthropic",
+                "base_url": "",
+                "key_refs": ["provider:hf-prov:default"],
+                "extra_query_params": { "beta": "true" },
+                "models": [model_info("claude-sonnet-4-20250514", 3.0, 15.0)]
+            }
+        }))
+        .send()
+        .await
+        .expect("create plugin prov");
+    assert_eq!(create_plugin_prov.status(), 200);
+
+    // 2. Non-streaming request through empty base_url Plugin -> sentinel URL + cache_control +
+    //    redaction restore + zero vault secret in headers + X-Pica-* telemetry headers.
+    let prompt_secret = "sk-ant-api03-secretpromptkeyvalue1234567890abcd";
+    let res = env
+        .client
+        .post(env.url("/v1/messages"))
+        .header("x-api-key", LOCAL_KEY)
+        .json(&json!({
+            "model": "hf-prov/claude-sonnet-4-20250514",
+            "max_tokens": 128,
+            "stream": false,
+            "system": [{ "type": "text", "text": "Be careful", "cache_control": { "type": "ephemeral" } }],
+            "messages": [{ "role": "user", "content": format!("Check {prompt_secret}") }]
+        }))
+        .send()
+        .await
+        .expect("non-stream plugin http.fetch");
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        res.headers().get("x-pica-provider").and_then(|v| v.to_str().ok()),
+        Some("hf-prov")
+    );
+    assert!(res.headers().get("x-pica-request-id").is_some());
+    let body: Value = res.json().await.expect("resp json");
+    let text = body["content"][0]["text"].as_str().expect("text");
+    assert!(
+        text.contains(prompt_secret),
+        "expected redacted secret restored in response: {text}"
+    );
+    assert_eq!(body["usage"]["input_tokens"], 21);
+    assert_eq!(body["usage"]["cache_read_input_tokens"], 100);
+
+    // Verify captured PluginHttpFetchRequest: sentinel URL, preserved cache_control, NO vault secret!
+    let captured_raw = std::fs::read_to_string(&captured_req_path).expect("captured");
+    assert!(
+        !captured_raw.contains(vault_secret),
+        "Vault secret MUST never enter PluginHttpFetchRequest"
+    );
+    assert!(
+        !captured_raw.contains(prompt_secret),
+        "Redacted prompt secret must not enter PluginHttpFetchRequest"
+    );
+    let first_line = captured_raw.lines().next().expect("line 1");
+    let rpc: Value = serde_json::from_str(first_line).expect("parse rpc");
+    let req_params = &rpc["params"];
+    assert_eq!(req_params["url"], "https://plugin.local/v1/messages?beta=true");
+    assert!(req_params["headers"].get("x-api-key").is_none());
+    assert!(req_params["headers"].get("authorization").is_none());
+    let body_bytes = base64::engine::general_purpose::STANDARD
+        .decode(req_params["body_base64"].as_str().expect("b64"))
+        .expect("decode body");
+    let upstream_json: Value = serde_json::from_slice(&body_bytes).expect("upstream body json");
+    assert_eq!(
+        upstream_json["system"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+
+    // Verify ratelimit headers were ingested into RouterEngine.
+    let quotas = env.state.router.snapshot_quotas();
+    assert!(
+        quotas.iter().any(|q| q.member_key == "hf-prov:claude-sonnet-4-20250514:provider:hf-prov:default" && q.window_name == "requests"),
+        "expected ratelimit quota ingested from Head.headers: {quotas:?}"
+    );
+
+    // 3. Streaming request through non-empty base_url plugin -> SSE thinking + text + redaction restore.
+    let stream_res = env
+        .client
+        .post(env.url("/v1/messages"))
+        .header("x-api-key", LOCAL_KEY)
+        .json(&json!({
+            "model": "hf-nonempty/claude-sonnet-4-20250514",
+            "max_tokens": 128,
+            "stream": true,
+            "messages": [{ "role": "user", "content": format!("Stream {prompt_secret}") }]
+        }))
+        .send()
+        .await
+        .expect("stream plugin http.fetch");
+    assert_eq!(stream_res.status(), 200);
+    let sse_text = stream_res.text().await.expect("sse text");
+    assert!(sse_text.contains("thinking_delta"), "sse: {sse_text}");
+    assert!(sse_text.contains(&format!("think {prompt_secret}")), "sse: {sse_text}");
+    assert!(sse_text.contains(&format!("done {prompt_secret}")), "sse: {sse_text}");
+
+    let captured_raw2 = std::fs::read_to_string(&captured_req_path).expect("captured2");
+    let line2: Value = serde_json::from_str(captured_raw2.lines().nth(1).expect("line 2")).expect("rpc2");
+    assert_eq!(
+        line2["params"]["url"],
+        "https://custom-plugin.example.test/v1/messages"
+    );
+
+    // 4. POST /api/providers/hf-prov/test with model_id must drain stream to End and keep pooled worker alive.
+    let pids_before: Vec<String> = std::fs::read_to_string(&pid_log_path)
+        .expect("pid log")
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    let probe_res = env
+        .client
+        .post(env.url("/api/providers/hf-prov/test"))
+        .header(header::AUTHORIZATION, format!("Bearer {LOCAL_KEY}"))
+        .json(&json!({ "model_id": "claude-sonnet-4-20250514" }))
+        .send()
+        .await
+        .expect("test plugin provider");
+    assert_eq!(probe_res.status(), 200);
+    let probe_json: Value = probe_res.json().await.expect("probe json");
+    assert_eq!(probe_json["ok"], true, "probe_json={probe_json}");
+    assert_eq!(probe_json["status"], 200);
+
+    // 5. RoutingGroup failover (while hf-prov is healthy, before retry-after cooldown):
+    //    400 is Fatal (no fallback), 429 fails over from hf-prov -> hf-nonempty.
+    env.state
+        .mutate_config_async(|c| {
+            c.upsert_group(RoutingGroup {
+                id: "hf-group".to_string(),
+                name: "HF Group".to_string(),
+                strategy: RoutingStrategy::Order,
+                members: vec![
+                    GroupMember {
+                        provider_id: "hf-prov".to_string(),
+                        model_id: "claude-sonnet-4-20250514".to_string(),
+                        weight: 1,
+                        enabled: true,
+                        key_ref: None,
+                        target_group: None,
+                        max_rpm: None,
+                    },
+                    GroupMember {
+                        provider_id: "hf-nonempty".to_string(),
+                        model_id: "claude-sonnet-4-20250514".to_string(),
+                        weight: 1,
+                        enabled: true,
+                        key_ref: None,
+                        target_group: None,
+                        max_rpm: None,
+                    },
+                ],
+                sticky_ttl_secs: 0,
+                sticky_mode: StickyMode::Off,
+                max_retries: 2,
+                failover_on_statuses: vec![429, 500, 502, 503, 504],
+                quota_reserve_pct: 0.0,
+                ..RoutingGroup::default()
+            });
+            Ok(())
+        })
+        .await
+        .expect("add hf-group");
+
+    // 400 on primary must NOT fail over to hf-nonempty.
+    let fatal_res = env
+        .client
+        .post(env.url("/v1/messages"))
+        .header("x-api-key", LOCAL_KEY)
+        .json(&json!({
+            "model": "hf-group",
+            "max_tokens": 64,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "trigger-400" }]
+        }))
+        .send()
+        .await
+        .expect("400 fatal");
+    assert_eq!(fatal_res.status(), 400);
+
+    // 429 on primary MUST fail over to hf-nonempty (200 OK).
+    let failover_res = env
+        .client
+        .post(env.url("/v1/messages"))
+        .header("x-api-key", LOCAL_KEY)
+        .json(&json!({
+            "model": "hf-group",
+            "max_tokens": 64,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "trigger-429" }]
+        }))
+        .send()
+        .await
+        .expect("429 failover");
+    assert_eq!(failover_res.status(), 200);
+    assert_eq!(
+        failover_res
+            .headers()
+            .get("x-pica-provider")
+            .and_then(|v| v.to_str().ok()),
+        Some("hf-nonempty"),
+        "429 on primary http.fetch member must fail over to hf-nonempty"
+    );
+
+    // 6. Direct non-2xx Head { status: 429 } -> bounded error snippet restored + protocol-native Anthropic error envelope.
+    let err_res = env
+        .client
+        .post(env.url("/v1/messages"))
+        .header("x-api-key", LOCAL_KEY)
+        .json(&json!({
+            "model": "hf-prov/claude-sonnet-4-20250514",
+            "max_tokens": 64,
+            "stream": true,
+            "messages": [{ "role": "user", "content": format!("trigger-429 {prompt_secret}") }]
+        }))
+        .send()
+        .await
+        .expect("429 plugin http.fetch");
+    assert_eq!(err_res.status(), 429);
+    let err_body: Value = err_res.json().await.expect("err json");
+    assert_eq!(err_body["type"], "error");
+    assert_eq!(err_body["error"]["type"], "rate_limit_error");
+    assert!(
+        err_body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains(prompt_secret),
+        "err body: {err_body}"
+    );
+
+    // Confirm pooled worker was NOT killed/respawned during test_plugin_provider or failover!
+    let pids_after: Vec<String> = std::fs::read_to_string(&pid_log_path)
+        .expect("pid log after")
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        pids_before.len(),
+        pids_after.len(),
+        "pooled http.fetch worker must stay alive across test_plugin_provider and requests: before={pids_before:?} after={pids_after:?}"
+    );
+}
+
+#[tokio::test]
+async fn multi_key_fetch_models_and_test_provider_failover() {
+    let mock = Router::new()
+        .route(
+            "/v1/models",
+            get(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth == "Bearer sk-good-key-2" {
+                    Json(json!({
+                        "object": "list",
+                        "data": [
+                            { "id": "gpt-4o" },
+                            { "id": "gpt-4o-mini" }
+                        ]
+                    }))
+                    .into_response()
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "error": { "message": "invalid key 1" } })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+    let (mock_url, _h) = start_mock_upstream(mock).await;
+
+    let mut cfg = AppConfig::default();
+    cfg.upsert_provider(ProviderConfig {
+        id: "multi".to_string(),
+        name: "Multi".to_string(),
+        kind: ProviderKind::ApiKey,
+        protocol: WireProtocol::OpenAiChat,
+        base_url: format!("{mock_url}/v1"),
+        models: Vec::new(),
+        key_refs: vec![
+            "provider:multi:k1".to_string(),
+            "provider:multi:k2".to_string(),
+        ],
+        keys: vec![
+            ProviderKeyEntry {
+                key_ref: "provider:multi:k1".to_string(),
+                ..ProviderKeyEntry::default()
+            },
+            ProviderKeyEntry {
+                key_ref: "provider:multi:k2".to_string(),
+                ..ProviderKeyEntry::default()
+            },
+        ],
+        enabled: true,
+        proxy: None,
+        proxy_mode: ProxyMode::default(),
+        key_strategy: RoutingStrategy::default(),
+        timeout_secs: None,
+        extra_headers: BTreeMap::new(),
+        extra_query_params: BTreeMap::new(),
+        skip_redaction: None,
+        icon_url: None,
+    });
+
+    let env = start_test_env(
+        cfg,
+        &[
+            ("provider:multi:k1", "sk-bad-key-1"),
+            ("provider:multi:k2", "sk-good-key-2"),
+        ],
+    )
+    .await;
+    let auth = format!("Bearer {LOCAL_KEY}");
+
+    // 1. fetch-models fails over from k1 (401) to k2 (200) automatically.
+    let fetch_res = env
+        .client
+        .post(env.url("/api/providers/multi/fetch-models"))
+        .header(header::AUTHORIZATION, &auth)
+        .send()
+        .await
+        .expect("fetch models");
+    assert_eq!(fetch_res.status(), 200);
+    let fetch_json: Value = fetch_res.json().await.expect("fetch json");
+    assert_eq!(fetch_json["added"], 2);
+    assert_eq!(fetch_json["total"], 2);
+
+    // 2. test without explicit key_ref fails over from k1 (401) to k2 (200).
+    let test_auto = env
+        .client
+        .post(env.url("/api/providers/multi/test"))
+        .header(header::AUTHORIZATION, &auth)
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("test auto");
+    assert_eq!(test_auto.status(), 200);
+    let auto_json: Value = test_auto.json().await.expect("auto json");
+    assert_eq!(auto_json["ok"], true);
+    assert_eq!(auto_json["status"], 200);
+
+    // 3. test WITH explicit key_ref=k1 tests ONLY k1 and reports 401 failure.
+    let test_explicit = env
+        .client
+        .post(env.url("/api/providers/multi/test"))
+        .header(header::AUTHORIZATION, &auth)
+        .json(&json!({ "key_ref": "provider:multi:k1" }))
+        .send()
+        .await
+        .expect("test explicit");
+    assert_eq!(test_explicit.status(), 200);
+    let exp_json: Value = test_explicit.json().await.expect("exp json");
+    assert_eq!(exp_json["ok"], false);
+    assert_eq!(exp_json["status"], 401);
+}
+
+#[tokio::test]
+async fn sticky_affinity_json_persistence_across_gateway_restart() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = AppPaths::from_root(tmp.path().join("pica-home"));
+    paths.ensure_dirs().expect("dirs");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("home");
+
+    let p1_fail = Arc::new(AtomicUsize::new(1));
+    let p1_fail_clone = Arc::clone(&p1_fail);
+    let p1_mock = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let f = Arc::clone(&p1_fail_clone);
+            async move {
+                if f.load(Ordering::SeqCst) > 0 {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "error": "p1 down" })),
+                    )
+                        .into_response();
+                }
+                Json(json!({
+                    "id": "p1-ok",
+                    "model": "gpt-4o",
+                    "choices": [{ "index": 0, "message": { "role": "assistant", "content": "from p1" }, "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+                }))
+                .into_response()
+            }
+        }),
+    );
+    let (p1_url, _h1) = start_mock_upstream(p1_mock).await;
+
+    let p2_mock = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async move {
+            Json(json!({
+                "id": "p2-ok",
+                "model": "gpt-4o",
+                "choices": [{ "index": 0, "message": { "role": "assistant", "content": "from p2" }, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 1500, "completion_tokens": 20, "cache_read_tokens": 500, "total_tokens": 2020 }
+            }))
+            .into_response()
+        }),
+    );
+    let (p2_url, _h2) = start_mock_upstream(p2_mock).await;
+
+    let mut cfg = AppConfig::default();
+    cfg.upsert_provider(http_provider(
+        "p1",
+        WireProtocol::OpenAiChat,
+        &p1_url,
+        vec![model_info("gpt-4o", 1.0, 2.0)],
+    ));
+    cfg.upsert_provider(http_provider(
+        "p2",
+        WireProtocol::OpenAiChat,
+        &p2_url,
+        vec![model_info("gpt-4o", 1.0, 2.0)],
+    ));
+    cfg.upsert_group(RoutingGroup {
+        id: "sticky-grp".to_string(),
+        name: "Sticky Group".to_string(),
+        strategy: RoutingStrategy::Order,
+        sticky_mode: StickyMode::Auto,
+        sticky_ttl_secs: 600,
+        members: vec![
+            GroupMember {
+                provider_id: "p1".to_string(),
+                model_id: "gpt-4o".to_string(),
+                key_ref: Some("provider:p1:default".to_string()),
+                weight: 1,
+                enabled: true,
+                max_rpm: None,
+                target_group: None,
+            },
+            GroupMember {
+                provider_id: "p2".to_string(),
+                model_id: "gpt-4o".to_string(),
+                key_ref: Some("provider:p2:default".to_string()),
+                weight: 1,
+                enabled: true,
+                max_rpm: None,
+                target_group: None,
+            },
+        ],
+        enabled: true,
+        ..RoutingGroup::default()
+    });
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    secrets.set("provider:p1:default", "sk-p1").expect("s1");
+    secrets.set("provider:p2:default", "sk-p2").expect("s2");
+
+    // Instance 1: p1 returns 503, so session pins to p2.
+    let state1 = GatewayState::new_custom(
+        paths.clone(),
+        home.clone(),
+        cfg.clone(),
+        Arc::clone(&secrets) as Arc<dyn SecretStore>,
+        Arc::new(LocalAuthManager::from_key(LOCAL_KEY).expect("auth")),
+        Arc::new(UsageDb::open_in_memory().expect("db")),
+    )
+    .expect("state1");
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.expect("bind1");
+    let addr1 = listener1.local_addr().expect("addr1");
+    let app1 = build_router(Arc::clone(&state1));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener1, app1).await;
+    });
+
+    let client = reqwest::Client::new();
+    let res1 = client
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", addr1.port()))
+        .header(header::AUTHORIZATION, format!("Bearer {LOCAL_KEY}"))
+        .header("x-session-affinity", "sess-persist-1")
+        .json(&json!({
+            "model": "sticky-grp",
+            "messages": [{ "role": "user", "content": "UNIQUE_RAW_PROMPT_MUST_NOT_BE_ON_DISK" }]
+        }))
+        .send()
+        .await
+        .expect("req1");
+    assert_eq!(res1.status(), 200);
+    assert_eq!(
+        res1.headers().get("x-pica-provider").and_then(|v| v.to_str().ok()),
+        Some("p2")
+    );
+    assert!(state1.router.is_sticky_dirty());
+    state1.flush_sticky_affinity_async().await.expect("flush");
+    assert!(!state1.router.is_sticky_dirty());
+
+    let affinity_raw = std::fs::read_to_string(paths.affinity_file()).expect("read affinity.json");
+    assert!(!affinity_raw.contains("UNIQUE_RAW_PROMPT_MUST_NOT_BE_ON_DISK"));
+    assert!(!affinity_raw.contains("sess-persist-1"));
+    assert!(affinity_raw.contains("p2:gpt-4o:provider:p2:default"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(paths.affinity_file())
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Bring p1 back online, then start a fresh GatewayState reading the same `paths`.
+    p1_fail.store(0, Ordering::SeqCst);
+    let state2 = GatewayState::new_custom(
+        paths,
+        home,
+        cfg,
+        secrets,
+        Arc::new(LocalAuthManager::from_key(LOCAL_KEY).expect("auth2")),
+        Arc::new(UsageDb::open_in_memory().expect("db2")),
+    )
+    .expect("state2");
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+    let addr2 = listener2.local_addr().expect("addr2");
+    let app2 = build_router(Arc::clone(&state2));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener2, app2).await;
+    });
+
+    // Under Order strategy, without persisted affinity this would hit p1; with affinity.json loaded it sticks to p2!
+    let res2 = client
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", addr2.port()))
+        .header(header::AUTHORIZATION, format!("Bearer {LOCAL_KEY}"))
+        .header("x-session-affinity", "sess-persist-1")
+        .json(&json!({
+            "model": "sticky-grp",
+            "messages": [{ "role": "user", "content": "follow-up turn" }]
+        }))
+        .send()
+        .await
+        .expect("req2");
+    assert_eq!(res2.status(), 200);
+    assert_eq!(
+        res2.headers().get("x-pica-provider").and_then(|v| v.to_str().ok()),
+        Some("p2"),
+        "expected sticky session affinity to survive gateway restart via affinity.json"
+    );
+    let decisions = state2.router.recent_decisions(5);
+    assert!(decisions.first().is_some_and(|d| d.sticky_hit));
+}
+
+#[tokio::test]
+async fn config_export_and_import_redacted_and_validated() {
+    let mut cfg = AppConfig::default();
+    cfg.gateway.default_proxy = Some("http://alice:SecretProxyPass@proxy.example:8080".to_string());
+    let (raw_ck, ck) = {
+        let auth = LocalAuthManager::from_key(LOCAL_KEY).expect("auth");
+        auth.issue_client_key("export-client", None, None, None)
+    };
+    cfg.upsert_client_key(ck);
+    cfg.upsert_provider(http_provider(
+        "openai",
+        WireProtocol::OpenAiChat,
+        "https://api.openai.com/v1",
+        vec![model_info("gpt-4o", 2.5, 10.0)],
+    ));
+
+    let env = start_test_env(cfg, &[("provider:openai:default", "sk-secret-value-never-exported")]).await;
+    let admin_auth = format!("Bearer {LOCAL_KEY}");
+
+    // 1. ClientKey cannot access /api/config/export or /api/config/import (403).
+    let ck_res = env
+        .client
+        .get(env.url("/api/config/export"))
+        .header(header::AUTHORIZATION, format!("Bearer {}", raw_ck.as_str()))
+        .send()
+        .await
+        .expect("ck export");
+    assert_eq!(ck_res.status(), 403);
+
+    // 2. LocalAdmin /api/config/export returns version=1 and zero raw secrets (including proxy creds).
+    let exp_res = env
+        .client
+        .get(env.url("/api/config/export"))
+        .header(header::AUTHORIZATION, &admin_auth)
+        .send()
+        .await
+        .expect("export");
+    assert_eq!(exp_res.status(), 200);
+    let exp_text = exp_res.text().await.expect("export text");
+    assert!(!exp_text.contains("sk-secret-value-never-exported"));
+    assert!(!exp_text.contains("SecretProxyPass"));
+    assert!(!exp_text.contains(LOCAL_KEY));
+    let mut exported: Value = serde_json::from_str(&exp_text).expect("export json");
+    assert_eq!(exported["version"], 1);
+    assert_eq!(exported["config"]["providers"][0]["id"], "openai");
+    assert_eq!(
+        exported["config"]["gateway"]["default_proxy"],
+        "http://proxy.example:8080"
+    );
+
+    // 2b. Reject empty {}, unrelated package.json, missing-version wrapper, and proxy password on import.
+    for bogus in [
+        json!({}),
+        json!({ "name": "unrelated-pkg", "version": "1.0.0" }),
+        json!({ "config": {} }),
+        json!({ "version": 1, "config": {} }),
+    ] {
+        let res = env
+            .client
+            .post(env.url("/api/config/import"))
+            .header(header::AUTHORIZATION, &admin_auth)
+            .json(&bogus)
+            .send()
+            .await
+            .expect("bogus import");
+        assert_eq!(res.status(), 400, "bogus payload must be rejected: {bogus}");
+    }
+    let mut bad_proxy = exported.clone();
+    bad_proxy["config"]["gateway"]["default_proxy"] =
+        json!("http://bob:LeakedPass@proxy.example:8080");
+    let res = env
+        .client
+        .post(env.url("/api/config/import"))
+        .header(header::AUTHORIZATION, &admin_auth)
+        .json(&bad_proxy)
+        .send()
+        .await
+        .expect("bad proxy");
+    assert_eq!(res.status(), 400);
+
+    // 3. Reject raw secret injection.
+    let mut bad_secret = exported.clone();
+    bad_secret["config"]["providers"][0]["key_refs"] = json!(["sk-ant-api03-injected-raw-secret-123456"]);
+    let res = env
+        .client
+        .post(env.url("/api/config/import"))
+        .header(header::AUTHORIZATION, &admin_auth)
+        .json(&bad_secret)
+        .send()
+        .await
+        .expect("bad secret");
+    assert_eq!(res.status(), 400);
+
+    // 4. Reject duplicate provider IDs.
+    let mut dup_prov = exported.clone();
+    let first_prov = dup_prov["config"]["providers"][0].clone();
+    dup_prov["config"]["providers"] = json!([first_prov.clone(), first_prov]);
+    let res = env
+        .client
+        .post(env.url("/api/config/import"))
+        .header(header::AUTHORIZATION, &admin_auth)
+        .json(&dup_prov)
+        .send()
+        .await
+        .expect("dup prov");
+    assert_eq!(res.status(), 400);
+
+    // 5. Reject empty base_url for non-plugin provider.
+    let mut empty_url = exported.clone();
+    empty_url["config"]["providers"][0]["base_url"] = json!("");
+    let res = env
+        .client
+        .post(env.url("/api/config/import"))
+        .header(header::AUTHORIZATION, &admin_auth)
+        .json(&empty_url)
+        .send()
+        .await
+        .expect("empty url");
+    assert_eq!(res.status(), 400);
+
+    // 6. Reject group cycles.
+    let mut cyclic = exported.clone();
+    cyclic["config"]["groups"] = json!([
+        {
+            "id": "g1",
+            "name": "G1",
+            "members": [{ "provider_id": "group", "model_id": "g1", "target_group": "g1" }]
+        }
+    ]);
+    let res = env
+        .client
+        .post(env.url("/api/config/import"))
+        .header(header::AUTHORIZATION, &admin_auth)
+        .json(&cyclic)
+        .send()
+        .await
+        .expect("cyclic");
+    assert_eq!(res.status(), 400);
+
+    // 7. Reject non-loopback host with require_local_auth=false.
+    let mut unsafe_lan = exported.clone();
+    unsafe_lan["config"]["gateway"]["host"] = json!("0.0.0.0");
+    unsafe_lan["config"]["gateway"]["require_local_auth"] = json!(false);
+    let res = env
+        .client
+        .post(env.url("/api/config/import"))
+        .header(header::AUTHORIZATION, &admin_auth)
+        .json(&unsafe_lan)
+        .send()
+        .await
+        .expect("unsafe lan");
+    assert_eq!(res.status(), 400);
+
+    // 8. Valid import updates providers and redaction rules atomically.
+    exported["config"]["providers"][0]["name"] = json!("Imported OpenAI");
+    let ok_res = env
+        .client
+        .post(env.url("/api/config/import"))
+        .header(header::AUTHORIZATION, &admin_auth)
+        .json(&exported)
+        .send()
+        .await
+        .expect("valid import");
+    assert_eq!(ok_res.status(), 200);
+    let ok_json: Value = ok_res.json().await.expect("ok json");
+    assert_eq!(ok_json["imported"], true);
+    assert_eq!(
+        env.state
+            .config_snapshot()
+            .find_provider("openai")
+            .expect("openai")
+            .name,
+        "Imported OpenAI"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn opencode_bridge_node_integration_when_node_available() {
+    use std::path::PathBuf;
+
+    let node_ok = std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            s.trim()
+                .trim_start_matches('v')
+                .split('.')
+                .next()
+                .and_then(|m| m.parse::<u32>().ok())
+                .map(|major| major >= 20)
+        })
+        .unwrap_or(false);
+    if !node_ok {
+        return;
+    }
+
+    let bridge_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../bridges/pica-opencode-bridge/bin/pica-opencode-bridge.mjs")
+        .canonicalize()
+        .expect("bridge bin exists");
+
+    let upstream_mock = Router::new().route(
+        "/v1/messages",
+        post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+            assert_eq!(
+                headers.get("x-opencode-token").and_then(|v| v.to_str().ok()),
+                Some("oc-secret-key-999")
+            );
+            assert_eq!(body["model"], "claude-sonnet-4-20250514");
+            Json(json!({
+                "id": "msg_oc_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-20250514",
+                "content": [{ "type": "text", "text": "OpenCode Bridge OK" }],
+                "stop_reason": "end_turn",
+                "usage": { "input_tokens": 11, "output_tokens": 4 }
+            }))
+        }),
+    );
+    let (upstream_url, _uh) = start_mock_upstream(upstream_mock).await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let state_dir = tmp.path().join("bridge-state");
+    let plugin_fixture = tmp.path().join("mock-oc-plugin.mjs");
+    let plugin_src = format!(
+        r#"
+export default async function MockOpenCodePlugin() {{
+  return {{
+    auth: {{
+      provider: "oc-mock",
+      methods: [{{ type: "api", label: "API Key" }}],
+      async loader(getAuth) {{
+        const auth = await getAuth();
+        return {{
+          baseURL: "{upstream_url}/v1",
+          async fetch(url, init) {{
+            const headers = new Headers(init?.headers || {{}});
+            headers.set("x-opencode-token", auth?.key || "");
+            return globalThis.fetch(url, {{ ...init, headers }});
+          }}
+        }};
+      }}
+    }}
+  }};
+}}
+"#
+    );
+    std::fs::write(&plugin_fixture, plugin_src).expect("write fixture");
+
+    let sha = pica_plugin::compute_file_sha256(&bridge_bin).expect("bridge sha256");
+    let mut cfg = AppConfig::default();
+    cfg.upsert_plugin(PluginEntry {
+        id: "oc-bridge".to_string(),
+        name: "OpenCode Bridge".to_string(),
+        executable: bridge_bin.to_string_lossy().to_string(),
+        sha256: sha,
+        enabled: true,
+        providers: vec!["oc-mock".to_string()],
+        args: vec![
+            "--id".to_string(),
+            "oc-bridge".to_string(),
+            "--plugin".to_string(),
+            plugin_fixture.to_string_lossy().to_string(),
+            "--state-dir".to_string(),
+            state_dir.to_string_lossy().to_string(),
+        ],
+    });
+    cfg.upsert_provider(ProviderConfig {
+        id: "oc-mock".to_string(),
+        name: "OC Mock".to_string(),
+        kind: ProviderKind::Plugin {
+            plugin_id: "oc-bridge".to_string(),
+        },
+        protocol: WireProtocol::Anthropic,
+        base_url: String::new(),
+        models: vec![model_info("claude-sonnet-4-20250514", 3.0, 15.0)],
+        key_refs: Vec::new(),
+        keys: Vec::new(),
+        enabled: true,
+        proxy: None,
+        proxy_mode: ProxyMode::default(),
+        key_strategy: RoutingStrategy::default(),
+        timeout_secs: None,
+        extra_headers: BTreeMap::new(),
+        extra_query_params: BTreeMap::new(),
+        skip_redaction: None,
+        icon_url: None,
+    });
+
+    let env = start_test_env(cfg, &[]).await;
+    let auth = format!("Bearer {LOCAL_KEY}");
+
+    // Login with API key through Gateway API -> isolated 0600 store.
+    let login_res = env
+        .client
+        .post(env.url("/api/plugins/oc-bridge/login"))
+        .header(header::AUTHORIZATION, &auth)
+        .json(&json!({ "api_key": "oc-secret-key-999" }))
+        .send()
+        .await
+        .expect("login");
+    assert_eq!(login_res.status(), 200);
+    let login_json: Value = login_res.json().await.expect("login json");
+    assert_eq!(login_json["ok"], true);
+    assert_eq!(login_json["manifest"]["supports_http_fetch"], true);
+
+    // Route Anthropic message through empty base_url Plugin -> bridge -> mock upstream!
+    let msg_res = env
+        .client
+        .post(env.url("/v1/messages"))
+        .header("x-api-key", LOCAL_KEY)
+        .json(&json!({
+            "model": "oc-mock/claude-sonnet-4-20250514",
+            "max_tokens": 64,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "Hello OpenCode bridge" }]
+        }))
+        .send()
+        .await
+        .expect("bridge message");
+    assert_eq!(msg_res.status(), 200);
+    let msg_json: Value = msg_res.json().await.expect("msg json");
+    assert_eq!(msg_json["content"][0]["text"], "OpenCode Bridge OK");
+}
+
+#[tokio::test]
+async fn config_import_rejects_non_integer_or_unsupported_version_types() {
+    let env = start_test_env(AppConfig::default(), &[]).await;
+    let admin_auth = format!("Bearer {LOCAL_KEY}");
+
+    let exported: Value = env
+        .client
+        .get(env.url("/api/config/export"))
+        .header(header::AUTHORIZATION, &admin_auth)
+        .send()
+        .await
+        .expect("export")
+        .json()
+        .await
+        .expect("export json");
+
+    for bad_ver in [json!("2"), json!("1"), json!(true), json!(1.5)] {
+        let mut payload = exported.clone();
+        payload["version"] = bad_ver.clone();
+        let res = env
+            .client
+            .post(env.url("/api/config/import"))
+            .header(header::AUTHORIZATION, &admin_auth)
+            .json(&payload)
+            .send()
+            .await
+            .expect("import");
+        assert_eq!(
+            res.status(),
+            400,
+            "expected 400 BadRequest for non-integer/unsupported version {bad_ver}, got {}",
+            res.status()
+        );
+    }
 }
 

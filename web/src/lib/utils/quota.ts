@@ -1,5 +1,18 @@
-import type { QuotaWindowCard } from '../types.ts';
-import { formatFullLocalDateTime, formatNumber, formatTokens } from './format.ts';
+import type { QuotaWindowApiValue, QuotaWindowCard } from '../types.ts';
+import {
+  formatCostValue,
+  formatFullLocalDateTime,
+  formatNumber,
+  formatTokens,
+} from './format.ts';
+
+export const MULTI_ACCOUNT_POOL_LABEL = '分账号明细';
+export const MULTI_KEY_POOL_LABEL = '分 Key 明细';
+
+export function isMemberBreakdownPool(pool: string | undefined | null): boolean {
+  const trimmed = (pool || '').trim();
+  return trimmed === MULTI_ACCOUNT_POOL_LABEL || trimmed === MULTI_KEY_POOL_LABEL;
+}
 
 /**
  * Semantic quota tone aligned with design spec:
@@ -94,6 +107,63 @@ export function computeWindowPaceRemainingPct(
   return { remainingPacePct, elapsedPct };
 }
 
+export type QuotaPaceKind = 'ahead' | 'steady' | 'tail';
+export type QuotaPaceTone = 'ok' | 'warn' | 'danger' | 'tail';
+
+export interface QuotaPaceSummary {
+  kind: QuotaPaceKind;
+  tone: QuotaPaceTone;
+  remainingPacePct: number;
+  deltaPct: number;
+  elapsedPct: number;
+  label: string;
+  shortLabel: string;
+}
+
+export function classifyQuotaPace(
+  remainingPct: number,
+  windowSecs: number | undefined | null,
+  resetsAt: string | undefined | null,
+  nowMs: number = Date.now()
+): QuotaPaceSummary | null {
+  const pace = computeWindowPaceRemainingPct(windowSecs, resetsAt, nowMs);
+  if (!pace) return null;
+  const rem = clampPct(remainingPct);
+  const deltaPct = pace.remainingPacePct - rem;
+  if (pace.elapsedPct >= 95) {
+    return {
+      kind: 'tail',
+      tone: 'tail',
+      remainingPacePct: pace.remainingPacePct,
+      deltaPct,
+      elapsedPct: pace.elapsedPct,
+      label: '末段释放',
+      shortLabel: '末段释放',
+    };
+  }
+  if (deltaPct > 2) {
+    const deltaRounded = Math.round(deltaPct);
+    return {
+      kind: 'ahead',
+      tone: deltaPct > 15 ? 'danger' : 'warn',
+      remainingPacePct: pace.remainingPacePct,
+      deltaPct,
+      elapsedPct: pace.elapsedPct,
+      label: `节奏超前 +${deltaRounded}%`,
+      shortLabel: `超前 +${deltaRounded}%`,
+    };
+  }
+  return {
+    kind: 'steady',
+    tone: 'ok',
+    remainingPacePct: pace.remainingPacePct,
+    deltaPct,
+    elapsedPct: pace.elapsedPct,
+    label: '节拍稳健',
+    shortLabel: '节拍稳健',
+  };
+}
+
 export function formatResetCountdown(
   resetsAt: string | undefined | null,
   nowMs: number = Date.now()
@@ -164,29 +234,126 @@ function formatCompactAmountValue(v: number): string {
   return Number(v.toFixed(2)).toString();
 }
 
+function formatScaledAmount(v: number, scaleRef: number, unit: string): string {
+  const safe = Number.isFinite(v) ? Math.max(0, v) : 0;
+  if (unit === 'USD' || unit === '$') return `$${formatCompactAmountValue(safe)}`;
+  if (unit === 'CNY' || unit === '¥') return `¥${formatCompactAmountValue(safe)}`;
+  if (scaleRef >= 10_000) return formatTokens(safe);
+  return formatCompactAmountValue(safe);
+}
+
+function unitSuffix(unit: string): string {
+  if (!unit || unit === 'USD' || unit === '$' || unit === 'CNY' || unit === '¥') {
+    return '';
+  }
+  return ` ${unit}`;
+}
+
 export function formatQuotaAmount(
   w: Pick<QuotaWindowCard, 'display' | 'amount_used' | 'amount_limit' | 'unit'>
 ): string | null {
   if (w.display && w.display.trim()) return w.display.trim();
   const unit = (w.unit || '').trim();
   if (w.amount_used != null && w.amount_limit != null) {
-    if (unit === 'USD' || unit === '$') {
-      return `$${formatCompactAmountValue(w.amount_used)} / $${formatCompactAmountValue(w.amount_limit)}`;
-    }
-    if (unit === 'CNY' || unit === '¥') {
-      return `¥${formatCompactAmountValue(w.amount_used)} / ¥${formatCompactAmountValue(w.amount_limit)}`;
-    }
-    if (w.amount_limit >= 10_000) {
-      return `${formatTokens(w.amount_used)} / ${formatTokens(w.amount_limit)}${unit ? ` ${unit}` : ''}`;
-    }
-    return `${formatCompactAmountValue(w.amount_used)} / ${formatCompactAmountValue(w.amount_limit)}${unit ? ` ${unit}` : ''}`;
+    const usedStr = formatScaledAmount(w.amount_used, w.amount_limit, unit);
+    const limitStr = formatScaledAmount(w.amount_limit, w.amount_limit, unit);
+    return `${usedStr} / ${limitStr}${unitSuffix(unit)}`;
   }
   if (w.amount_used != null) {
-    if (unit === 'USD' || unit === '$') return `$${formatCompactAmountValue(w.amount_used)}`;
-    if (unit === 'CNY' || unit === '¥') return `¥${formatCompactAmountValue(w.amount_used)}`;
-    return `${formatCompactAmountValue(w.amount_used)}${unit ? ` ${unit}` : ''}`;
+    const usedStr = formatScaledAmount(w.amount_used, w.amount_used, unit);
+    return `${usedStr}${unitSuffix(unit)}`;
   }
   return null;
+}
+
+export function formatQuotaRemainingAmount(
+  w: Pick<QuotaWindowCard, 'amount_used' | 'amount_limit' | 'unit'>
+): string | null {
+  if (
+    w.amount_used == null ||
+    w.amount_limit == null ||
+    !Number.isFinite(w.amount_used) ||
+    !Number.isFinite(w.amount_limit) ||
+    w.amount_limit <= 0
+  ) {
+    return null;
+  }
+  const unit = (w.unit || '').trim();
+  const remaining = Math.max(0, w.amount_limit - w.amount_used);
+  const remStr = formatScaledAmount(remaining, w.amount_limit, unit);
+  const limStr = formatScaledAmount(w.amount_limit, w.amount_limit, unit);
+  return `余 ${remStr} / ${limStr}${unitSuffix(unit)}`;
+}
+
+// ---------- Full-Window Standard API Price Valuation ----------
+
+export interface QuotaWindowApiPriceSummary {
+  primaryText: string;
+  secondaryCurrencyText: string;
+  remainingText: string;
+  metaText: string;
+  shortBadge: string;
+  memberBadge: string;
+  isPeerEstimate: boolean;
+  title: string;
+}
+
+function formatApiPriceAmount(usd: number, currency: 'USD' | 'CNY'): string {
+  if (!Number.isFinite(usd) || usd <= 0) {
+    return currency === 'CNY' ? '¥0.00' : '$0.00';
+  }
+  return formatCostValue(usd, currency);
+}
+
+/**
+ * Formats a backend-computed standard-API window valuation (`QuotaWindowApiValue`)
+ * into concise primary/secondary currency strings and transparent tooltip copy.
+ */
+export function formatWindowApiPriceEstimate(
+  val: QuotaWindowApiValue | undefined | null,
+  currency: 'USD' | 'CNY' = 'USD'
+): QuotaWindowApiPriceSummary | null {
+  if (!val || !Number.isFinite(val.full_window_usd) || val.full_window_usd <= 0) {
+    return null;
+  }
+  const otherCurrency: 'USD' | 'CNY' = currency === 'USD' ? 'CNY' : 'USD';
+  const fullPrimary = formatApiPriceAmount(val.full_window_usd, currency);
+  const fullOther = formatApiPriceAmount(val.full_window_usd, otherCurrency);
+  const remPrimary = formatApiPriceAmount(Math.max(0, val.remaining_usd), currency);
+  const usedPrimary = formatApiPriceAmount(Math.max(0, val.observed_used_usd), currency);
+
+  const fullUsd = formatApiPriceAmount(val.full_window_usd, 'USD');
+  const fullCny = formatApiPriceAmount(val.full_window_usd, 'CNY');
+  const remUsd = formatApiPriceAmount(Math.max(0, val.remaining_usd), 'USD');
+  const remCny = formatApiPriceAmount(Math.max(0, val.remaining_usd), 'CNY');
+  const usedUsd = formatApiPriceAmount(Math.max(0, val.observed_used_usd), 'USD');
+  const usedCny = formatApiPriceAmount(Math.max(0, val.observed_used_usd), 'CNY');
+
+  const isPeerEstimate = val.basis === 'plugin_peer';
+  const modelHint = val.top_model ? `（主力模型 ${val.top_model}）` : '';
+
+  const metaText = isPeerEstimate
+    ? val.basis_provider
+      ? `参考 ${val.basis_provider} 费率`
+      : '参考同插件费率'
+    : val.observed_used_usd > 0
+      ? `已耗 ${usedPrimary} · ${val.sample_requests} 次样本`
+      : `${val.sample_requests} 次样本`;
+
+  const title = isPeerEstimate
+    ? `参考同插件${val.basis_provider ? `「${val.basis_provider}」` : ''}的实测单位积分 API 费率（${val.sample_requests} 次调用${modelHint}）：整窗约值 ${fullUsd}（${fullCny}），剩余额度约值 ${remUsd}（${remCny}）。`
+    : `按模型标准 API 价格预估整窗价值：本窗口经 Pica 转发 ${val.sample_requests} 次调用${modelHint}，按标准 API 价折合 ${usedUsd}（${usedCny}），结合当前窗口消耗比例折算：整窗约值 ${fullUsd}（${fullCny}），剩余额度约值 ${remUsd}（${remCny}）。若窗口内有部分额度在 Pica 外消耗，实际整窗价值将高于此估值。`;
+
+  return {
+    primaryText: `≈ ${fullPrimary}`,
+    secondaryCurrencyText: fullOther,
+    remainingText: `余值 ${remPrimary}`,
+    metaText,
+    shortBadge: `整窗 ≈ ${fullPrimary}`,
+    memberBadge: `≈ ${fullPrimary}`,
+    isPeerEstimate,
+    title,
+  };
 }
 
 export function groupQuotaWindows(

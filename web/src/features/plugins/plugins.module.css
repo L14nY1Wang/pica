@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Plugins View & Plugin Auth Panel (CSS Module)
+   Plugins View, Plugin Cards & Plugin Auth Panel (CSS Module)
    ========================================================================== */
 
 .plugin-grid {
@@ -16,19 +16,24 @@
   padding: 18px 20px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, opacity 0.16s ease;
+}
+
+.plugin-card:hover {
+  border-color: var(--border-strong);
 }
 
 .plugin-card.disabled {
-  opacity: 0.58;
+  opacity: 0.62;
 }
 
 .plugin-card-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 12px;
 }
 
 .plugin-card-ident {
@@ -36,18 +41,66 @@
   align-items: center;
   gap: 11px;
   min-width: 0;
+  flex: 1;
+}
+
+.plugin-ident-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.plugin-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .plugin-card-name {
-  font-weight: 550;
+  font-weight: 600;
   font-size: 14px;
   letter-spacing: -0.015em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  max-width: 260px;
 }
 
-/* ---------- Plugin Auth Panel (Add / Edit Provider Modals) ---------- */
+.plugin-id-line {
+  font-size: 11.5px;
+  color: var(--text-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plugin-description {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.plugin-pills-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: auto;
+  padding-top: 2px;
+}
+
+.onboarding-code-box {
+  max-width: 100%;
+  margin: 4px 0;
+}
+
+/* ---------- Plugin Auth Panel (Add / Edit Provider & Plugin Cards) ---------- */
 
 .plugin-auth-panel {
   display: flex;
@@ -63,7 +116,7 @@
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 10px;
+  gap: 10px 12px;
   flex-wrap: wrap;
 }
 
@@ -72,7 +125,7 @@
   align-items: flex-start;
   gap: 8px;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 240px;
 }
 
 .plugin-auth-status :global(.status-dot) {
@@ -105,7 +158,44 @@
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+
+.plugin-cred-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+
+.plugin-cred-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.plugin-method-input {
+  width: 88px;
+  padding: 5px 8px;
+  font-size: 11.5px;
+}
+
+.plugin-cred-input {
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
+.plugin-auth-url-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  word-break: break-all;
 }
 
 .plugin-auth-hint {
@@ -228,7 +318,7 @@
 
 /* ---------- Responsive Breakpoints ---------- */
 
-@media (max-width: 860px) {
+@media (max-width: 960px) {
   .plugin-grid {
     grid-template-columns: 1fr;
   }

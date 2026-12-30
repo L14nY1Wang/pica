@@ -99,24 +99,44 @@ export function UsageChart({
           variant="art"
           borderless
           emblemSize={38}
-          title={source === 'local' ? '暂无本地直连会话记录' : '暂无用量数据'}
+          title={source === 'local' ? '暂无本地直连会话记录' : '尚未记录到模型用量'}
           description={
             source === 'local'
-              ? '点击同步本地会话以扫描各编程 Agent 历史日志。'
-              : '发起代理请求或同步本地会话后，趋势与费用统计将自动呈现在此。'
+              ? '扫描本机编码 Agent（如 Claude Code、Codex、OpenCode）历史会话日志，或通过网关接入 Agent。'
+              : '添加供应商并接入编码 Agent 发起首条请求，或立即同步本地已有会话日志。'
           }
           action={
-            source === 'local' ? (
+            <div class={styles.usageEmptyActions}>
+              {source !== 'local' && (
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  onClick={() => {
+                    window.location.hash = '#/providers';
+                  }}
+                >
+                  添加供应商
+                </button>
+              )}
               <button
                 type="button"
-                class="btn btn-primary btn-sm"
+                class={source === 'local' ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
+                onClick={() => {
+                  window.location.hash = '#/agent';
+                }}
+              >
+                接入 Agent
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
                 disabled={syncingLocal}
                 onClick={onSyncLocal}
               >
                 <RefreshIcon size={12} class={syncingLocal ? 'spin' : ''} />
                 <span>{syncingLocal ? '同步中…' : '同步本地会话'}</span>
               </button>
-            ) : undefined
+            </div>
           }
         />
       ) : (

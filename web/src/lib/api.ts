@@ -17,7 +17,6 @@ import type {
   PluginLoginRequest,
   PluginLoginResponse,
   PluginProbeResponse,
-  PluginUpdateRequest,
   Profile,
   ProviderConfig,
   ProviderIconResponse,
@@ -440,10 +439,10 @@ export const api = {
     apiFetch<unknown>(`/api/client-keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   plugins: (signal?: AbortSignal) => apiFetch<PluginEntry[]>('/api/plugins', { signal }),
-  updatePlugin: (id: string, payload: boolean | PluginUpdateRequest) =>
+  updatePlugin: (id: string, enabled: boolean) =>
     apiFetch<PluginEntry>(`/api/plugins/${encodeURIComponent(id)}`, {
       method: 'PATCH',
-      body: typeof payload === 'boolean' ? { enabled: payload } : payload,
+      body: { enabled },
     }),
   probePlugin: (id: string) =>
     apiFetch<PluginProbeResponse>(`/api/plugins/${encodeURIComponent(id)}/probe`, {

@@ -585,15 +585,6 @@ export interface ClientKeyCreated {
   config: ClientKeyConfig;
 }
 
-export interface PluginUpdateRequest {
-  name?: string;
-  executable?: string;
-  args?: string[];
-  providers?: string[];
-  sha256?: string;
-  enabled?: boolean;
-}
-
 export interface PluginEntry {
   id: string;
   name: string;
@@ -602,6 +593,8 @@ export interface PluginEntry {
   enabled: boolean;
   providers: string[];
   args: string[];
+  version?: string | null;
+  description?: string | null;
 }
 
 export interface PluginAccountQuota {
@@ -649,6 +642,17 @@ export interface PluginAuthStatus {
   accounts?: PluginAccountSummary[] | null;
 }
 
+export interface PluginManifest {
+  id: string;
+  name: string;
+  version: string;
+  protocol_version: number;
+  providers: string[];
+  supports_quota: boolean;
+  supports_login: boolean;
+  supports_http_fetch?: boolean;
+}
+
 export interface PluginLoginRequest {
   mode?: 'add' | 'default';
   action?: 'add' | 'use' | 'remove' | 'checkin';
@@ -657,16 +661,19 @@ export interface PluginLoginRequest {
   force?: boolean;
   force_new?: boolean;
   make_active?: boolean;
+  api_key?: string;
+  code?: string;
+  method_index?: number;
 }
 
 export interface PluginProbeResponse {
-  manifest: Record<string, unknown>;
+  manifest: PluginManifest;
   auth_status: PluginAuthStatus | string;
 }
 
 export interface PluginLoginResponse {
   ok: boolean;
-  manifest: Record<string, unknown>;
+  manifest: PluginManifest;
   auth_status: PluginAuthStatus;
   latency_ms: number;
 }
@@ -686,6 +693,16 @@ export interface DoctorResponse {
 
 export type QuotaCardKind = 'subscription' | 'plugin' | 'plan' | 'balance' | 'gateway';
 
+export interface QuotaWindowApiValue {
+  full_window_usd: number;
+  remaining_usd: number;
+  observed_used_usd: number;
+  sample_requests: number;
+  basis: 'observed' | 'plugin_peer' | string;
+  basis_provider?: string | null;
+  top_model?: string | null;
+}
+
 export interface QuotaWindowCard {
   name: string;
   label: string;
@@ -699,6 +716,7 @@ export interface QuotaWindowCard {
   pool?: string | null;
   display?: string | null;
   aside?: boolean;
+  api_value?: QuotaWindowApiValue | null;
 }
 
 export interface QuotaBalancePart {

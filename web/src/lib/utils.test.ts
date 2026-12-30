@@ -3,16 +3,20 @@ import { test } from 'node:test';
 import {
   actionDotTone,
   buildRestartRedirectUrl,
+  classifyQuotaPace,
   computeWindowPaceRemainingPct,
   fmtCount,
   formatClockTime,
   formatContextWindow,
   formatQuotaAmount,
   formatQuotaPct,
+  formatQuotaRemainingAmount,
   formatResetCountdown,
   formatSubscriptionDate,
   formatTokenSize,
+  formatWindowApiPriceEstimate,
   groupQuotaWindows,
+  isMemberBreakdownPool,
   isoToLocalDateInput,
   localDateEndOfDayIso,
   normalizeProviderKeys,
@@ -482,4 +486,170 @@ test('buildRestartRedirectUrl returns null on same port and carries route+token 
     token: 'pica-local-xyz',
     remainingHash: '',
   });
+});
+
+test('quota helpers handle 0%/100%/skewed/expired windows and USD-only amounts', () => {
+  const nowMs = Date.parse('2026-12-29T10:00:00Z');
+  // 0% and 100% boundary tones & formatting
+  assert.equal(quotaRemainingTone(0), 'danger');
+  assert.equal(quotaRemainingTone(100), 'ok');
+  assert.equal(formatQuotaPct(0), '0');
+  assert.equal(formatQuotaPct(100), '100');
+
+  // Clock skew / resets_at farther than window_secs clamps elapsedPct to 0%
+  assert.deepEqual(
+    computeWindowPaceRemainingPct(3600, '2026-12-29T13:00:00Z', nowMs),
+    { remainingPacePct: 100, elapsedPct: 0 }
+  );
+
+  // Near-end window (99% elapsed)
+  const nearEnd = computeWindowPaceRemainingPct(18000, '2026-12-29T10:03:00Z', nowMs);
+  assert.deepEqual(nearEnd, { remainingPacePct: 1, elapsedPct: 99 });
+
+  // Expired window
+  assert.equal(computeWindowPaceRemainingPct(18000, '2026-12-29T10:00:00Z', nowMs), null);
+  assert.equal(formatResetCountdown('2026-12-29T10:00:00Z', nowMs).expired, true);
+
+  // USD-only without limit
+  assert.equal(formatQuotaAmount({ amount_used: 12.5, unit: 'USD' }), '$12.5');
+});
+
+test('formatWindowApiPriceEstimate formats observed and peer API valuations in USD and CNY', () => {
+  const wbObserved = formatWindowApiPriceEstimate(
+    {
+      full_window_usd: 7.15,
+      remaining_usd: 4.29,
+      observed_used_usd: 2.86,
+      sample_requests: 470,
+      basis: 'observed',
+      top_model: 'deepseek-v4.1-flash',
+    },
+    'USD'
+  );
+  assert.ok(wbObserved);
+  assert.equal(wbObserved.primaryText, '≈ $7.15');
+  assert.equal(wbObserved.secondaryCurrencyText, '¥51.84');
+  assert.equal(wbObserved.remainingText, '余值 $4.29');
+  assert.equal(wbObserved.metaText, '已耗 $2.86 · 470 次样本');
+  assert.equal(wbObserved.shortBadge, '整窗 ≈ $7.15');
+  assert.equal(wbObserved.memberBadge, '≈ $7.15');
+  assert.equal(wbObserved.isPeerEstimate, false);
+  assert.match(wbObserved.title, /deepseek-v4\.1-flash/);
+
+  const wbCny = formatWindowApiPriceEstimate(
+    {
+      full_window_usd: 7.15,
+      remaining_usd: 4.29,
+      observed_used_usd: 2.86,
+      sample_requests: 470,
+      basis: 'observed',
+    },
+    'CNY'
+  );
+  assert.ok(wbCny);
+  assert.equal(wbCny.primaryText, '≈ ¥51.84');
+  assert.equal(wbCny.secondaryCurrencyText, '$7.15');
+  assert.equal(wbCny.remainingText, '余值 ¥31.10');
+
+  const peer = formatWindowApiPriceEstimate(
+    {
+      full_window_usd: 0.526,
+      remaining_usd: 0.465,
+      observed_used_usd: 0,
+      sample_requests: 470,
+      basis: 'plugin_peer',
+      basis_provider: 'WorkBuddy',
+      top_model: 'deepseek-v4.1-flash',
+    },
+    'USD'
+  );
+  assert.ok(peer);
+  assert.equal(peer.primaryText, '≈ $0.526');
+  assert.equal(peer.metaText, '参考 WorkBuddy 费率');
+  assert.equal(peer.isPeerEstimate, true);
+  assert.match(peer.title, /参考同插件「WorkBuddy」/);
+
+  assert.equal(formatWindowApiPriceEstimate(null, 'USD'), null);
+  assert.equal(
+    formatWindowApiPriceEstimate(
+      {
+        full_window_usd: 0,
+        remaining_usd: 0,
+        observed_used_usd: 0,
+        sample_requests: 0,
+        basis: 'observed',
+      },
+      'USD'
+    ),
+    null
+  );
+
+  // Remaining amount & breakdown pool helpers
+  assert.equal(
+    formatQuotaRemainingAmount({ amount_used: 4832.2, amount_limit: 12097, unit: 'credits' }),
+    '余 7.3K / 12.1K credits'
+  );
+  assert.equal(
+    formatQuotaRemainingAmount({ amount_used: 103.16, amount_limit: 890, unit: 'credits' }),
+    '余 786.84 / 890 credits'
+  );
+  assert.equal(
+    formatQuotaRemainingAmount({ amount_used: 6_390_000, amount_limit: 100_000_000, unit: 'credits' }),
+    '余 93.61M / 100.00M credits'
+  );
+  assert.equal(isMemberBreakdownPool('分账号明细'), true);
+  assert.equal(isMemberBreakdownPool('分 Key 明细'), true);
+  assert.equal(isMemberBreakdownPool('Gemini Models'), false);
+});
+
+test('classifyQuotaPace handles tail (95%), steady (+2%), warn (+2.1%), danger (+15.1%), and expired/missing windows', () => {
+  const nowMs = Date.parse('2026-12-29T10:00:00Z');
+  const windowSecs = 10_000;
+  // Halfway through window -> 50% elapsed, 50% ideal remaining
+  const halfwayReset = new Date(nowMs + 5_000 * 1000).toISOString();
+
+  // +2.0% delta (remaining = 48%) -> steady / ok
+  const steadyBoundary = classifyQuotaPace(48, windowSecs, halfwayReset, nowMs);
+  assert.ok(steadyBoundary);
+  assert.equal(steadyBoundary.kind, 'steady');
+  assert.equal(steadyBoundary.tone, 'ok');
+  assert.equal(steadyBoundary.label, '节拍稳健');
+  assert.equal(steadyBoundary.shortLabel, '节拍稳健');
+
+  // +2.1% delta (remaining = 47.9%) -> ahead / warn
+  const warnBoundary = classifyQuotaPace(47.9, windowSecs, halfwayReset, nowMs);
+  assert.ok(warnBoundary);
+  assert.equal(warnBoundary.kind, 'ahead');
+  assert.equal(warnBoundary.tone, 'warn');
+  assert.equal(warnBoundary.label, '节奏超前 +2%');
+  assert.equal(warnBoundary.shortLabel, '超前 +2%');
+
+  // +15.0% delta (remaining = 35%) -> still warn
+  const warnUpper = classifyQuotaPace(35, windowSecs, halfwayReset, nowMs);
+  assert.ok(warnUpper);
+  assert.equal(warnUpper.kind, 'ahead');
+  assert.equal(warnUpper.tone, 'warn');
+
+  // +15.1% delta (remaining = 34.9%) -> ahead / danger
+  const dangerBoundary = classifyQuotaPace(34.9, windowSecs, halfwayReset, nowMs);
+  assert.ok(dangerBoundary);
+  assert.equal(dangerBoundary.kind, 'ahead');
+  assert.equal(dangerBoundary.tone, 'danger');
+  assert.equal(dangerBoundary.label, '节奏超前 +15%');
+  assert.equal(dangerBoundary.shortLabel, '超前 +15%');
+
+  // 95% elapsed (5% remaining time = 500s) -> tail regardless of high delta
+  const tailReset = new Date(nowMs + 500 * 1000).toISOString();
+  const tail = classifyQuotaPace(0, windowSecs, tailReset, nowMs);
+  assert.ok(tail);
+  assert.equal(tail.kind, 'tail');
+  assert.equal(tail.tone, 'tail');
+  assert.equal(tail.label, '末段释放');
+  assert.equal(tail.shortLabel, '末段释放');
+
+  // Expired or missing inputs -> null
+  assert.equal(classifyQuotaPace(50, windowSecs, new Date(nowMs).toISOString(), nowMs), null);
+  assert.equal(classifyQuotaPace(50, windowSecs, new Date(nowMs - 1000).toISOString(), nowMs), null);
+  assert.equal(classifyQuotaPace(50, null, halfwayReset, nowMs), null);
+  assert.equal(classifyQuotaPace(50, windowSecs, null, nowMs), null);
 });

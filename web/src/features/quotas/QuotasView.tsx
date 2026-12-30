@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { api, isAbortError } from '../../lib/api';
 import { useMountedRef } from '../../lib/hooks';
 import type { QuotaCard, QuotaCardsResponse } from '../../lib/types';
-import { formatRelativeTime } from '../../lib/utils/index.ts';
+import { CNY_RATE, formatRelativeTime } from '../../lib/utils/index.ts';
 import { EmptyState } from '../../ui/EmptyState';
 import { RefreshIcon } from '../../ui/icons';
 import { QuotaCardItem } from './QuotaCardItem';
@@ -75,6 +75,7 @@ export function QuotasView({
   const [refreshingAll, setRefreshingAll] = useState<boolean>(false);
   const [refreshingCardIds, setRefreshingCardIds] = useState<Set<string>>(() => new Set());
   const [category, setCategory] = useState<QuotaCategoryFilter>('all');
+  const [currency, setCurrency] = useState<'USD' | 'CNY'>('USD');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const mountedRef = useMountedRef();
@@ -290,6 +291,24 @@ export function QuotasView({
             );
           })}
         </div>
+
+        <div class="seg-group" role="group" aria-label="估值币种">
+          <button
+            type="button"
+            class={currency === 'USD' ? 'seg-btn active' : 'seg-btn'}
+            onClick={() => setCurrency('USD')}
+          >
+            USD
+          </button>
+          <button
+            type="button"
+            class={currency === 'CNY' ? 'seg-btn active' : 'seg-btn'}
+            title={`CNY · 1 USD ≈ ${CNY_RATE} CNY`}
+            onClick={() => setCurrency('CNY')}
+          >
+            CNY
+          </button>
+        </div>
       </div>
 
       <QuotaKpiStrip cards={cards} nowMs={nowMs} />
@@ -302,19 +321,40 @@ export function QuotasView({
         </div>
       ) : cards.length === 0 ? (
         <EmptyState
-          title="当前已配置供应商暂无额度信息"
+          title="尚未检测到供应商额度信息"
+          description="配置支持额度上报的供应商或配额插件后，即可在此统一追踪剩余余量、窗口重置倒计时与消耗节奏。"
           emblemSize={38}
           class={styles.quotasEmptyState}
           action={
-            <button
-              type="button"
-              class="btn btn-primary btn-sm"
-              disabled={refreshingAll}
-              onClick={() => void handleRefreshAll(false)}
-            >
-              <RefreshIcon size={13} class={refreshingAll ? 'spin' : ''} />
-              <span>刷新额度</span>
-            </button>
+            <div class={styles.quotasEmptyActions}>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                disabled={refreshingAll}
+                onClick={() => void handleRefreshAll(false)}
+              >
+                <RefreshIcon size={13} class={refreshingAll ? 'spin' : ''} />
+                <span>刷新额度</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                onClick={() => {
+                  window.location.hash = '#/providers';
+                }}
+              >
+                配置供应商
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                onClick={() => {
+                  window.location.hash = '#/plugins';
+                }}
+              >
+                管理插件
+              </button>
+            </div>
           }
         >
           <div class={styles.quotasEmptySources}>
@@ -343,6 +383,7 @@ export function QuotasView({
               key={card.id}
               card={card}
               nowMs={nowMs}
+              currency={currency}
               isCardRefreshing={refreshingCardIds.has(card.id)}
               refreshingAll={refreshingAll}
               onRefreshCard={(c) => void handleRefreshCard(c)}

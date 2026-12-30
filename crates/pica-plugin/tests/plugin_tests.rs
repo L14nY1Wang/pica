@@ -1,14 +1,17 @@
 #![cfg(unix)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use base64::Engine as _;
 use pica_types::PluginEntry;
 use pica_plugin::{
     compute_file_sha256, verify_plugin_binary, PluginChatMessage, PluginChatRequest, PluginError,
-    PluginHost, PluginStreamEvent, PLUGIN_PROTOCOL_VERSION,
+    PluginHost, PluginHttpFetchRequest, PluginHttpStreamEvent, PluginStreamEvent,
+    PLUGIN_PROTOCOL_VERSION,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -1077,5 +1080,688 @@ done
             );
         }
         other => panic!("expected ProtocolError for malformed event item, got: {other:?}"),
+    }
+}
+
+fn sample_http_fetch_req(model: &str) -> PluginHttpFetchRequest {
+    PluginHttpFetchRequest {
+        provider_id: "opencode-bridge".to_string(),
+        model: model.to_string(),
+        method: "POST".to_string(),
+        url: "https://plugin.local/v1/messages".to_string(),
+        headers: BTreeMap::from([("content-type".to_string(), "application/json".to_string())]),
+        body_base64: base64::engine::general_purpose::STANDARD.encode(br#"{"hello":"world"}"#),
+        stream: true,
+        timeout_ms: Some(5_000),
+    }
+}
+
+#[tokio::test]
+async fn http_fetch_manifest_flag_and_streaming_roundtrip_with_idle_reset() {
+    let tmp = TempDir::new().expect("tempdir");
+    let script = write_executable_script(
+        &tmp,
+        "http-fetch-stream.sh",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && id=1
+  case "$line" in
+    *'"method":"plugin.manifest"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"id":"http-plug","name":"HTTP Plugin","version":"0.1.0","providers":["opencode-bridge"],"supports_quota":false,"supports_login":true,"supports_http_fetch":true}}\n' "$id"
+      ;;
+    *'"method":"http.fetch"'*)
+      printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"head","status":200,"headers":{"content-type":"text/event-stream","x-ratelimit-remaining-requests":"42"}}}\n'
+      i=0
+      while [ "$i" -lt 8 ]; do
+        b64=$(printf 'chunk_%s\n' "$i" | base64 | tr -d '\n')
+        printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"body_chunk","data_base64":"%s"}}\n' "$b64"
+        sleep 0.14
+        i=$((i + 1))
+      done
+      printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"end"}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"not found"}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+    );
+    let mut entry = make_entry(&script);
+    entry.id = "http-plug".to_string();
+
+    let host = PluginHost::default();
+    let manifest = host.manifest(&entry).await.expect("manifest");
+    assert!(manifest.supports_http_fetch);
+
+    // Total stream (~1.12s) exceeds 750ms idle timeout, but each chunk arrives well within 750ms.
+    let mut rx = host
+        .http_fetch_stream_with_timeout(
+            &entry,
+            &sample_http_fetch_req("claude-sonnet"),
+            Duration::from_millis(750),
+        )
+        .await
+        .expect("start http.fetch");
+
+    let mut events = Vec::new();
+    while let Some(item) = rx.recv().await {
+        events.push(item.expect("http stream event"));
+    }
+
+    assert_eq!(events.len(), 10);
+    assert_eq!(
+        events[0],
+        PluginHttpStreamEvent::Head {
+            status: 200,
+            headers: BTreeMap::from([
+                ("content-type".to_string(), "text/event-stream".to_string()),
+                (
+                    "x-ratelimit-remaining-requests".to_string(),
+                    "42".to_string()
+                ),
+            ]),
+        }
+    );
+    for (idx, ev) in events[1..9].iter().enumerate() {
+        let PluginHttpStreamEvent::BodyChunk { data_base64 } = ev else {
+            panic!("expected BodyChunk at index {idx}, got: {ev:?}");
+        };
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(data_base64)
+            .expect("valid base64");
+        assert_eq!(String::from_utf8(decoded).unwrap(), format!("chunk_{idx}\n"));
+    }
+    assert_eq!(events[9], PluginHttpStreamEvent::End);
+}
+
+#[tokio::test]
+async fn http_fetch_concurrent_streams_isolate_workers_and_drop_kills_grandchild() {
+    let tmp = TempDir::new().expect("tempdir");
+    let pid_file = tmp.path().join("http_gc.pid");
+    let body = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && id=1
+  case "$line" in
+    *'"model":"hang-and-drop"'*)
+      sleep 30 &
+      echo $! > "{pid}"
+      printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"head","status":200,"headers":{{}}}}}}\n'
+      sleep 30
+      ;;
+    *)
+      b64=$(printf 'pid=%s' "$$" | base64 | tr -d '\n')
+      printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"head","status":200,"headers":{{"x-worker-pid":"%s"}}}}}}\n' "$$"
+      sleep 0.2
+      printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"body_chunk","data_base64":"%s"}}}}\n' "$b64"
+      printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"end"}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        pid = pid_file.display()
+    );
+    let script = write_executable_script(&tmp, "http-concurrent.sh", &body);
+    let mut entry = make_entry(&script);
+    entry.id = "http-concurrent".to_string();
+
+    let host = PluginHost::new(Duration::from_secs(10)).with_stream_timeout(Duration::from_secs(10));
+
+    // Launch two overlapping http.fetch streams; they must isolate onto distinct worker PIDs
+    // without interleaving `http.chunk` frames.
+    let mut rx1 = host
+        .http_fetch_stream(&entry, &sample_http_fetch_req("m1"))
+        .await
+        .expect("stream 1");
+    let mut rx2 = host
+        .http_fetch_stream(&entry, &sample_http_fetch_req("m2"))
+        .await
+        .expect("stream 2");
+
+    let head1 = rx1.recv().await.unwrap().unwrap();
+    let head2 = rx2.recv().await.unwrap().unwrap();
+    let pid1 = match head1 {
+        PluginHttpStreamEvent::Head { headers, .. } => headers["x-worker-pid"].clone(),
+        other => panic!("expected Head, got {other:?}"),
+    };
+    let pid2 = match head2 {
+        PluginHttpStreamEvent::Head { headers, .. } => headers["x-worker-pid"].clone(),
+        other => panic!("expected Head, got {other:?}"),
+    };
+    assert_ne!(pid1, pid2, "overlapping http.fetch streams must use isolated workers");
+
+    let body1 = rx1.recv().await.unwrap().unwrap();
+    let body2 = rx2.recv().await.unwrap().unwrap();
+    assert_eq!(
+        body1,
+        PluginHttpStreamEvent::BodyChunk {
+            data_base64: base64::engine::general_purpose::STANDARD.encode(format!("pid={pid1}")),
+        }
+    );
+    assert_eq!(
+        body2,
+        PluginHttpStreamEvent::BodyChunk {
+            data_base64: base64::engine::general_purpose::STANDARD.encode(format!("pid={pid2}")),
+        }
+    );
+    assert_eq!(rx1.recv().await.unwrap().unwrap(), PluginHttpStreamEvent::End);
+    assert_eq!(rx2.recv().await.unwrap().unwrap(), PluginHttpStreamEvent::End);
+
+    // Early receiver drop terminates the worker and its background grandchild process group.
+    let mut rx_drop = host
+        .http_fetch_stream(&entry, &sample_http_fetch_req("hang-and-drop"))
+        .await
+        .expect("hang stream");
+    let first = rx_drop.recv().await.unwrap().unwrap();
+    assert!(matches!(first, PluginHttpStreamEvent::Head { status: 200, .. }));
+    drop(rx_drop);
+
+    let gc_pid = wait_for_pid_file(&pid_file)
+        .await
+        .expect("grandchild pid should be recorded");
+    assert_process_gone(gc_pid).await;
+}
+
+#[tokio::test]
+async fn http_fetch_unary_fallback_and_error_events() {
+    let tmp = TempDir::new().expect("tempdir");
+    let body_b64 = base64::engine::general_purpose::STANDARD.encode(br#"{"id":"msg_1"}"#);
+    let script_body = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && id=1
+  case "$line" in
+    *'"model":"unary-body"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"status":201,"headers":{{"content-type":"application/json"}},"body_base64":"{body_b64}"}}}}\n' "$id"
+      ;;
+    *'"model":"unary-empty"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"status":204,"headers":{{}}}}}}\n' "$id"
+      ;;
+    *'"model":"early-error"'*)
+      printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"error","message":"ssrf blocked","status_code":400}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":false}}}}\n' "$id"
+      ;;
+    *)
+      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"not found"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#
+    );
+    let script = write_executable_script(&tmp, "http-unary.sh", &script_body);
+    let entry = make_entry(&script);
+    let host = PluginHost::default();
+
+    // 1. Unary with non-empty body normalizes to Head -> BodyChunk -> End.
+    let mut rx = host
+        .http_fetch_stream(&entry, &sample_http_fetch_req("unary-body"))
+        .await
+        .expect("unary body");
+    let mut evs = Vec::new();
+    while let Some(item) = rx.recv().await {
+        evs.push(item.expect("event"));
+    }
+    assert_eq!(
+        evs,
+        vec![
+            PluginHttpStreamEvent::Head {
+                status: 201,
+                headers: BTreeMap::from([("content-type".to_string(), "application/json".to_string())]),
+            },
+            PluginHttpStreamEvent::BodyChunk {
+                data_base64: body_b64,
+            },
+            PluginHttpStreamEvent::End,
+        ]
+    );
+
+    // 2. Unary with empty body normalizes to Head -> End (no empty BodyChunk).
+    let mut rx_empty = host
+        .http_fetch_stream(&entry, &sample_http_fetch_req("unary-empty"))
+        .await
+        .expect("unary empty");
+    let mut evs_empty = Vec::new();
+    while let Some(item) = rx_empty.recv().await {
+        evs_empty.push(item.expect("event"));
+    }
+    assert_eq!(
+        evs_empty,
+        vec![
+            PluginHttpStreamEvent::Head {
+                status: 204,
+                headers: BTreeMap::new(),
+            },
+            PluginHttpStreamEvent::End,
+        ]
+    );
+
+    // 3. Error event before Head is allowed and forwarded cleanly.
+    let mut rx_err = host
+        .http_fetch_stream(&entry, &sample_http_fetch_req("early-error"))
+        .await
+        .expect("early error");
+    let err_ev = rx_err.recv().await.unwrap().expect("error event");
+    assert_eq!(
+        err_ev,
+        PluginHttpStreamEvent::Error {
+            message: "ssrf blocked".to_string(),
+            status_code: Some(400),
+        }
+    );
+    assert!(rx_err.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn http_fetch_rejects_out_of_order_frames_invalid_base64_and_oversized_payloads() {
+    let tmp = TempDir::new().expect("tempdir");
+    let script = write_executable_script(
+        &tmp,
+        "http-bad-frames.sh",
+        r#"#!/bin/sh
+IFS= read -r line || exit 1
+id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+[ -z "$id" ] && id=1
+case "$line" in
+  *'"model":"body-before-head"'*)
+    printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"body_chunk","data_base64":"aGk="}}\n'
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+    ;;
+  *'"model":"end-before-head"'*)
+    printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"end"}}\n'
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+    ;;
+  *'"model":"duplicate-head"'*)
+    printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"head","status":200,"headers":{}}}\n'
+    printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"head","status":200,"headers":{}}}\n'
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+    ;;
+  *'"model":"eof-without-head"'*)
+    exit 0
+    ;;
+  *'"model":"ok-without-head"'*)
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+    ;;
+  *'"model":"bad-b64-chunk"'*)
+    printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"head","status":200,"headers":{}}}\n'
+    printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"body_chunk","data_base64":"not!valid!base64"}}\n'
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+    ;;
+  *'"model":"bad-b64-unary"'*)
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"status":200,"headers":{},"body_base64":"%%%"}}\n' "$id"
+    ;;
+  *'"model":"body-after-end"'*)
+    printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"head","status":200,"headers":{}}}\n'
+    printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"end"}}\n'
+    printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"body_chunk","data_base64":"aGk="}}\n'
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+    ;;
+esac
+"#,
+    );
+    let entry = make_entry(&script);
+    let host = PluginHost::default();
+
+    for model in [
+        "body-before-head",
+        "end-before-head",
+        "eof-without-head",
+        "ok-without-head",
+        "bad-b64-unary",
+    ] {
+        let mut rx = host
+            .http_fetch_stream(&entry, &sample_http_fetch_req(model))
+            .await
+            .expect("start stream");
+        let first = rx.recv().await.expect("error item");
+        assert!(
+            matches!(first, Err(PluginError::ProtocolError(_))),
+            "expected ProtocolError for case '{model}', got: {first:?}"
+        );
+    }
+
+    // duplicate-head fails on second frame after Head.
+    {
+        let mut rx = host
+            .http_fetch_stream(&entry, &sample_http_fetch_req("duplicate-head"))
+            .await
+            .expect("start duplicate-head");
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            Ok(PluginHttpStreamEvent::Head { status: 200, .. })
+        ));
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            Err(PluginError::ProtocolError(_))
+        ));
+    }
+
+    // bad-b64-chunk fails on BodyChunk after Head.
+    {
+        let mut rx = host
+            .http_fetch_stream(&entry, &sample_http_fetch_req("bad-b64-chunk"))
+            .await
+            .expect("start bad-b64-chunk");
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            Ok(PluginHttpStreamEvent::Head { status: 200, .. })
+        ));
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            Err(PluginError::ProtocolError(_))
+        ));
+    }
+
+    // body-after-end fails on BodyChunk after End.
+    {
+        let mut rx = host
+            .http_fetch_stream(&entry, &sample_http_fetch_req("body-after-end"))
+            .await
+            .expect("start body-after-end");
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            Ok(PluginHttpStreamEvent::Head { status: 200, .. })
+        ));
+        assert_eq!(rx.recv().await.unwrap().unwrap(), PluginHttpStreamEvent::End);
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            Err(PluginError::ProtocolError(_))
+        ));
+    }
+
+    // Request with invalid base64 or oversized body_base64 (> 16 MiB) is rejected before spawn.
+    let mut invalid_req = sample_http_fetch_req("valid");
+    invalid_req.body_base64 = "not!base64".to_string();
+    assert!(matches!(
+        host.http_fetch_stream(&entry, &invalid_req).await,
+        Err(PluginError::ProtocolError(_))
+    ));
+
+    let mut oversized_req = sample_http_fetch_req("valid");
+    oversized_req.body_base64 = "A".repeat(16 * 1024 * 1024 + 4);
+    assert!(matches!(
+        host.http_fetch_stream(&entry, &oversized_req).await,
+        Err(PluginError::ProtocolError(_))
+    ));
+}
+
+#[tokio::test]
+async fn http_fetch_drop_receiver_after_end_keeps_pooled_worker_alive_and_reused() {
+    let tmp = TempDir::new().expect("tempdir");
+    let manifest_log = tmp.path().join("http_manifest_hits.log");
+    let script_body = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && id=1
+  case "$line" in
+    *'"method":"plugin.manifest"'*)
+      printf 'hit\n' >> "{log}"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"id":"http-reuse-plug","name":"HTTP Reuse","version":"pid-%s","providers":["opencode-bridge"],"supports_http_fetch":true}}}}\n' "$id" "$$"
+      ;;
+    *'"method":"http.fetch"'*)
+      case "$line" in
+        *'"model":"delayed-final"'*)
+          printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"head","status":200,"headers":{{"x-worker-pid":"%s"}}}}}}\n' "$$"
+          printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"body_chunk","data_base64":"aGk="}}}}\n'
+          printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"end"}}}}\n'
+          sleep 0.12
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "$id"
+          ;;
+        *'"model":"delayed-error"'*)
+          printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"error","message":"upstream 429","status_code":429}}}}\n'
+          sleep 0.08
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":false}}}}\n' "$id"
+          ;;
+        *)
+          printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"head","status":200,"headers":{{"x-worker-pid":"%s"}}}}}}\n' "$$"
+          printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"body_chunk","data_base64":"b2s="}}}}\n'
+          printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"end"}}}}\n'
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "$id"
+          ;;
+      esac
+      ;;
+    *)
+      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"not found"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        log = manifest_log.display()
+    );
+    let script = write_executable_script(&tmp, "http-reuse.sh", &script_body);
+    let mut entry = make_entry(&script);
+    entry.id = "http-reuse-plug".to_string();
+
+    let host = PluginHost::new(Duration::from_secs(5)).with_stream_timeout(Duration::from_secs(5));
+
+    // Initial manifest probe spawns the pooled worker.
+    let manifest1 = host.manifest(&entry).await.expect("manifest 1");
+    let pooled_pid = manifest1
+        .version
+        .strip_prefix("pid-")
+        .expect("pid prefix")
+        .to_string();
+    assert_eq!(
+        fs::read_to_string(&manifest_log)
+            .expect("read manifest log")
+            .lines()
+            .count(),
+        1
+    );
+
+    // 1. Stream End, then drop rx IMMEDIATELY before delayed FinalResponse arrives.
+    let mut rx1 = host
+        .http_fetch_stream(&entry, &sample_http_fetch_req("delayed-final"))
+        .await
+        .expect("stream 1");
+    match rx1.recv().await.unwrap().unwrap() {
+        PluginHttpStreamEvent::Head { headers, .. } => {
+            assert_eq!(headers["x-worker-pid"], pooled_pid);
+        }
+        other => panic!("expected Head, got {other:?}"),
+    }
+    assert!(matches!(
+        rx1.recv().await.unwrap().unwrap(),
+        PluginHttpStreamEvent::BodyChunk { .. }
+    ));
+    assert_eq!(
+        rx1.recv().await.unwrap().unwrap(),
+        PluginHttpStreamEvent::End
+    );
+    drop(rx1);
+
+    // 2. Immediately issue an overlapping request while stream 1 is still draining FinalResponse:
+    //    must isolate onto a separate worker without terminating stream 1's pooled worker.
+    let mut rx2 = host
+        .http_fetch_stream(&entry, &sample_http_fetch_req("fast"))
+        .await
+        .expect("stream 2");
+    let pid2 = match rx2.recv().await.unwrap().unwrap() {
+        PluginHttpStreamEvent::Head { headers, .. } => headers["x-worker-pid"].clone(),
+        other => panic!("expected Head on stream 2, got {other:?}"),
+    };
+    assert_ne!(pid2, pooled_pid);
+    while let Some(item) = rx2.recv().await {
+        item.expect("stream 2 event");
+    }
+
+    // Wait past stream 1's 120ms FinalResponse delay so active_stream_id is cleared.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // 3. Next http.fetch MUST reuse the exact same pooled worker PID and keep manifest cached.
+    let mut rx3 = host
+        .http_fetch_stream(&entry, &sample_http_fetch_req("fast"))
+        .await
+        .expect("stream 3");
+    match rx3.recv().await.unwrap().unwrap() {
+        PluginHttpStreamEvent::Head { headers, .. } => {
+            assert_eq!(
+                headers["x-worker-pid"], pooled_pid,
+                "pooled worker should stay alive and be reused after dropping rx on End"
+            );
+        }
+        other => panic!("expected Head on stream 3, got {other:?}"),
+    }
+    while let Some(item) = rx3.recv().await {
+        item.expect("stream 3 event");
+    }
+
+    // 4. Same check when dropping rx immediately after PluginHttpStreamEvent::Error.
+    let mut rx4 = host
+        .http_fetch_stream(&entry, &sample_http_fetch_req("delayed-error"))
+        .await
+        .expect("stream 4");
+    assert!(matches!(
+        rx4.recv().await.unwrap().unwrap(),
+        PluginHttpStreamEvent::Error {
+            status_code: Some(429),
+            ..
+        }
+    ));
+    drop(rx4);
+    tokio::time::sleep(Duration::from_millis(160)).await;
+
+    let mut rx5 = host
+        .http_fetch_stream(&entry, &sample_http_fetch_req("fast"))
+        .await
+        .expect("stream 5");
+    match rx5.recv().await.unwrap().unwrap() {
+        PluginHttpStreamEvent::Head { headers, .. } => {
+            assert_eq!(
+                headers["x-worker-pid"], pooled_pid,
+                "pooled worker should stay alive and be reused after dropping rx on Error"
+            );
+        }
+        other => panic!("expected Head on stream 5, got {other:?}"),
+    }
+    while let Some(item) = rx5.recv().await {
+        item.expect("stream 5 event");
+    }
+
+    // Cached manifest was never invalidated or re-probed.
+    let manifest2 = host.manifest(&entry).await.expect("manifest 2");
+    assert_eq!(manifest2.version, manifest1.version);
+    assert_eq!(
+        fs::read_to_string(&manifest_log)
+            .expect("read manifest log")
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn http_fetch_rejects_invalid_http_status_and_evicts_broken_worker() {
+    let tmp = TempDir::new().expect("tempdir");
+    let script = write_executable_script(
+        &tmp,
+        "http-bad-status.sh",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && id=1
+  case "$line" in
+    *'"model":"head-status-0"'*)
+      printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"head","status":0,"headers":{}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+    *'"model":"head-status-99"'*)
+      printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"head","status":99,"headers":{}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+    *'"model":"head-status-600"'*)
+      printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"head","status":600,"headers":{}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+    *'"model":"head-status-9999"'*)
+      printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"head","status":9999,"headers":{}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+    *'"model":"unary-status-0"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"status":0,"headers":{},"body_base64":""}}\n' "$id"
+      ;;
+    *'"model":"unary-status-9999"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"status":9999,"headers":{},"body_base64":""}}\n' "$id"
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"head","status":200,"headers":{"x-worker-pid":"%s"}}}\n' "$$"
+      printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"end"}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+    );
+    let mut entry = make_entry(&script);
+    entry.id = "http-bad-status".to_string();
+    let host = PluginHost::default();
+
+    // Establish a healthy pooled worker and record its PID.
+    let mut ok_rx1 = host
+        .http_fetch_stream(&entry, &sample_http_fetch_req("ok"))
+        .await
+        .expect("initial ok stream");
+    let pid1 = match ok_rx1.recv().await.unwrap().unwrap() {
+        PluginHttpStreamEvent::Head { headers, .. } => headers["x-worker-pid"].clone(),
+        other => panic!("expected Head, got {other:?}"),
+    };
+    assert_eq!(ok_rx1.recv().await.unwrap().unwrap(), PluginHttpStreamEvent::End);
+    assert!(ok_rx1.recv().await.is_none());
+
+    // Invalid unary status must return ProtocolError AND evict the broken persistent worker.
+    let mut bad_unary_rx = host
+        .http_fetch_stream(&entry, &sample_http_fetch_req("unary-status-0"))
+        .await
+        .expect("start unary-status-0");
+    match bad_unary_rx.recv().await.expect("error frame") {
+        Err(PluginError::ProtocolError(msg)) => {
+            assert!(msg.contains("invalid HTTP status 0"), "unexpected msg: {msg}");
+        }
+        other => panic!("expected ProtocolError for unary status 0, got: {other:?}"),
+    }
+
+    // Subsequent valid call must spawn a fresh worker PID because the broken one was evicted.
+    let mut ok_rx2 = host
+        .http_fetch_stream(&entry, &sample_http_fetch_req("ok"))
+        .await
+        .expect("post-eviction ok stream");
+    let pid2 = match ok_rx2.recv().await.unwrap().unwrap() {
+        PluginHttpStreamEvent::Head { headers, .. } => headers["x-worker-pid"].clone(),
+        other => panic!("expected Head, got {other:?}"),
+    };
+    assert_ne!(
+        pid1, pid2,
+        "broken pooled worker returning invalid unary status must be evicted"
+    );
+    assert_eq!(ok_rx2.recv().await.unwrap().unwrap(), PluginHttpStreamEvent::End);
+
+    // Every out-of-range streamed Head and unary status is rejected as ProtocolError.
+    for model in [
+        "head-status-0",
+        "head-status-99",
+        "head-status-600",
+        "head-status-9999",
+        "unary-status-9999",
+    ] {
+        let mut rx = host
+            .http_fetch_stream(&entry, &sample_http_fetch_req(model))
+            .await
+            .expect("start stream");
+        let frame = rx.recv().await.expect("error frame");
+        assert!(
+            matches!(frame, Err(PluginError::ProtocolError(ref m)) if m.contains("invalid HTTP status")),
+            "expected invalid HTTP status ProtocolError for '{model}', got: {frame:?}"
+        );
     }
 }

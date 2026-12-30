@@ -6,6 +6,7 @@ license-file.workspace = true
 authors.workspace = true
 
 [dependencies]
+base64 = { workspace = true }
 hex = { workspace = true }
 pica-types = { workspace = true }
 serde = { workspace = true }

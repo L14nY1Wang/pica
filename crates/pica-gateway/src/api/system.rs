@@ -8,17 +8,19 @@ use std::sync::Arc;
 
 use axum::extract::{Query, State};
 use axum::Json;
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use pica_agents::{AgentRegistry, AgentStatus};
 use pica_core::{
     builtin_presets_ref, detect_lan_ipv4_addresses, infer_model_defaults, is_loopback_host,
-    run_core_doctor_checks_with_verifiers, validate_proxy_url, AppPaths, CoreError, GatewayConfig,
-    ModelInfo, PluginEntry, ProviderPreset, QuotaSignal, RedactConfig, RedactMode,
-    RedactionEventRecord, RedactionSummary, UsageFilter, UsageRecord, UsageScope, UsageSummary,
+    run_core_doctor_checks_with_verifiers, scan_json_for_secrets, validate_proxy_url, AppConfig,
+    AppPaths, CoreError, GatewayConfig, ModelInfo, PluginEntry, ProviderKind, ProviderPreset,
+    ProxyMode, QuotaSignal, RedactConfig, RedactMode, RedactionEventRecord, RedactionSummary,
+    UsageFilter, UsageRecord, UsageScope, UsageSummary,
 };
 use pica_redact::{validate_custom_regex, RedactMatchMeta, RedactionEngine};
 use pica_router::{MemberHealthSnapshot, RoutingDecisionRecord};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::api::sync_wired_agents_for_state;
 use crate::error::GatewayError;
@@ -175,6 +177,21 @@ pub struct MatchCatalogRequest {
 #[derive(Debug, Serialize)]
 pub struct MatchCatalogResponse {
     pub models: BTreeMap<String, ModelInfo>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ConfigExportResponse {
+    pub version: u32,
+    pub exported_at: DateTime<Utc>,
+    pub config: AppConfig,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ConfigImportResponse {
+    pub imported: bool,
+    pub providers_count: usize,
+    pub groups_count: usize,
+    pub plugins_count: usize,
 }
 
 // ---------- Handlers ----------
@@ -608,6 +625,361 @@ pub async fn update_gateway(
     )))
 }
 
+/// `GET /api/config/export` (LocalAdmin-only via `guard_middleware`)
+pub async fn export_config(
+    State(state): State<Arc<GatewayState>>,
+) -> Result<Json<ConfigExportResponse>, GatewayError> {
+    let config = redact_config_for_export(&state.config_snapshot());
+    let local_key = state.local_key_copy();
+    let val = serde_json::to_value(&config).map_err(|e| {
+        GatewayError::ServiceUnavailable(format!("failed to serialize config for export: {e}"))
+    })?;
+    let mut findings = Vec::new();
+    scan_json_for_secrets(&val, "$", Some(local_key.as_str()), &mut findings);
+    if !findings.is_empty() {
+        return Err(GatewayError::ServiceUnavailable(format!(
+            "config export aborted: potential raw secret(s) detected: {}",
+            findings.join("; ")
+        )));
+    }
+    Ok(Json(ConfigExportResponse {
+        version: 1,
+        exported_at: Utc::now(),
+        config,
+    }))
+}
+
+/// `POST /api/config/import` (LocalAdmin-only via `guard_middleware`)
+pub async fn import_config(
+    State(state): State<Arc<GatewayState>>,
+    Json(raw): Json<Value>,
+) -> Result<Json<ConfigImportResponse>, GatewayError> {
+    let cfg_val = unwrap_config_import_payload(raw).map_err(GatewayError::BadRequest)?;
+
+    let local_key = state.local_key_copy();
+    let mut findings = Vec::new();
+    scan_json_for_secrets(&cfg_val, "$", Some(local_key.as_str()), &mut findings);
+    if !findings.is_empty() {
+        return Err(GatewayError::BadRequest(format!(
+            "config import rejected: potential raw secret(s) detected: {}",
+            findings.join("; ")
+        )));
+    }
+
+    let mut imported: AppConfig = serde_json::from_value(cfg_val)
+        .map_err(|e| GatewayError::BadRequest(format!("invalid config JSON: {e}")))?;
+
+    validate_imported_config(&mut imported).map_err(GatewayError::BadRequest)?;
+
+    let compile_cfg = imported.redaction.clone();
+    let engine = tokio::task::spawn_blocking(move || RedactionEngine::new(compile_cfg))
+        .await
+        .map_err(|e| {
+            GatewayError::ServiceUnavailable(format!("redaction compile task failed: {e}"))
+        })?
+        .map_err(|e| GatewayError::BadRequest(format!("invalid redaction config: {e}")))?;
+
+    let prebuilt_slot = RedactorSlot::Ready {
+        engine: Arc::new(engine),
+        config: imported.redaction.clone(),
+    };
+
+    let providers_count = imported.providers.len();
+    let groups_count = imported.groups.len();
+    let plugins_count = imported.plugins.len();
+
+    state
+        .mutate_config_with_redactor_async(
+            move |cfg| {
+                *cfg = imported;
+                Ok(())
+            },
+            Some(prebuilt_slot),
+        )
+        .await?;
+
+    sync_wired_agents_for_state(&state).await;
+
+    Ok(Json(ConfigImportResponse {
+        imported: true,
+        providers_count,
+        groups_count,
+        plugins_count,
+    }))
+}
+
+fn strip_proxy_url_credentials(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if parsed.username().is_empty() && parsed.password().is_none() {
+            return trimmed.to_string();
+        }
+        let _ = parsed.set_password(None);
+        let _ = parsed.set_username("");
+        let rendered = parsed.to_string();
+        let has_path_slash = trimmed
+            .split_once("://")
+            .is_some_and(|(_, rest)| rest.contains('/'));
+        if !has_path_slash && rendered.ends_with('/') {
+            return rendered.trim_end_matches('/').to_string();
+        }
+        return rendered;
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let tail = &rest[authority_end..];
+        if let Some((_userinfo, host_port)) = authority.rsplit_once('@') {
+            return format!("{scheme}://{host_port}{tail}");
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Returns a clone of `config` safe for export by stripping embedded userinfo credentials
+/// from all configured proxy URLs (`gateway.default_proxy`, `providers[].proxy`,
+/// `providers[].proxy_mode`, and `providers[].keys[].proxy_mode`).
+pub fn redact_config_for_export(config: &AppConfig) -> AppConfig {
+    let mut redacted = config.clone();
+    if let Some(dp) = redacted.gateway.default_proxy.as_mut() {
+        if !dp.trim().is_empty() {
+            *dp = strip_proxy_url_credentials(dp);
+        }
+    }
+    for provider in &mut redacted.providers {
+        if let Some(legacy_proxy) = provider.proxy.as_mut() {
+            if !legacy_proxy.trim().is_empty() {
+                *legacy_proxy = strip_proxy_url_credentials(legacy_proxy);
+            }
+        }
+        if let ProxyMode::Custom { url } = &mut provider.proxy_mode {
+            if !url.trim().is_empty() {
+                *url = strip_proxy_url_credentials(url);
+            }
+        }
+        for key in &mut provider.keys {
+            if let ProxyMode::Custom { url } = &mut key.proxy_mode {
+                if !url.trim().is_empty() {
+                    *url = strip_proxy_url_credentials(url);
+                }
+            }
+        }
+    }
+    redacted
+}
+
+/// Unwraps and validates the outer JSON envelope (or raw config object) for config import.
+///
+/// Rejects empty `{}` payloads, unrelated JSON objects (e.g. `package.json`), and malformed
+/// export envelopes.
+pub fn unwrap_config_import_payload(raw: Value) -> Result<Value, String> {
+    let Some(obj) = raw.as_object() else {
+        return Err("config import payload must be a JSON object".to_string());
+    };
+    let cfg_val = if obj.contains_key("config") || obj.contains_key("version") {
+        let Some(version_val) = obj.get("version") else {
+            return Err("config export envelope must include integer version=1".to_string());
+        };
+        if version_val.as_u64() != Some(1) {
+            return Err(format!("unsupported config export version: {version_val}"));
+        }
+        let Some(inner) = obj.get("config") else {
+            return Err("config export envelope is missing 'config' object".to_string());
+        };
+        if !inner.is_object() {
+            return Err("config export envelope 'config' field must be a JSON object".to_string());
+        }
+        inner.clone()
+    } else {
+        raw
+    };
+
+    let Some(cfg_obj) = cfg_val.as_object() else {
+        return Err("config payload must be a JSON object".to_string());
+    };
+    if !cfg_obj.get("gateway").is_some_and(Value::is_object)
+        || !cfg_obj.get("providers").is_some_and(Value::is_array)
+    {
+        return Err(
+            "config payload must contain both 'gateway' object and 'providers' array".to_string(),
+        );
+    }
+    Ok(cfg_val)
+}
+
+pub fn looks_like_raw_secret_ref(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with("sk-") || t.starts_with("pica-local-") || t.starts_with("pica-ck-")
+}
+
+/// Validates and normalizes an imported [`AppConfig`] before persisting it.
+pub fn validate_imported_config(config: &mut AppConfig) -> Result<(), String> {
+    use std::collections::HashSet;
+
+    if config.schema_version != 1 {
+        return Err(format!(
+            "unsupported config schema_version: {} (expected 1)",
+            config.schema_version
+        ));
+    }
+
+    config.gateway.host = config.gateway.host.trim().to_string();
+    if config.gateway.host.is_empty() {
+        return Err("gateway.host must not be empty".to_string());
+    }
+    if config.gateway.port == 0 {
+        return Err("gateway.port must be between 1 and 65535".to_string());
+    }
+    if config.gateway.request_timeout_secs == 0 {
+        return Err("gateway.request_timeout_secs must be at least 1".to_string());
+    }
+    if !is_loopback_host(&config.gateway.host) && !config.gateway.require_local_auth {
+        return Err(
+            "gateway.require_local_auth cannot be disabled when binding to a non-loopback host"
+                .to_string(),
+        );
+    }
+    if let Some(dp) = config
+        .gateway
+        .default_proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_proxy_url(dp).map_err(|e| format!("invalid gateway.default_proxy: {e}"))?;
+    }
+
+    let mut provider_ids = HashSet::new();
+    for p in &mut config.providers {
+        p.id = p.id.trim().to_string();
+        if p.id.is_empty() {
+            return Err("providers[].id must not be empty".to_string());
+        }
+        if !provider_ids.insert(p.id.clone()) {
+            return Err(format!("duplicate provider id '{}'", p.id));
+        }
+        if p.name.trim().is_empty() {
+            p.name = p.id.clone();
+        }
+        if !matches!(p.kind, ProviderKind::Plugin { .. }) && p.base_url.trim().is_empty() {
+            return Err(format!("provider '{}' base_url must not be empty", p.id));
+        }
+        if p.timeout_secs == Some(0) {
+            return Err(format!("provider '{}' timeout_secs must be at least 1", p.id));
+        }
+        if let Some(legacy_proxy) = p
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_proxy_url(legacy_proxy)
+                .map_err(|e| format!("invalid proxy for provider '{}': {e}", p.id))?;
+        }
+        p.proxy_mode
+            .validate()
+            .map_err(|e| format!("invalid proxy_mode for provider '{}': {e}", p.id))?;
+        for k in &p.keys {
+            if looks_like_raw_secret_ref(&k.key_ref) {
+                return Err(format!(
+                    "provider '{}' keys[].key_ref must contain logical secret names, never raw API keys",
+                    p.id
+                ));
+            }
+            k.proxy_mode.validate().map_err(|e| {
+                format!(
+                    "invalid proxy_mode for key '{}' on provider '{}': {e}",
+                    k.key_ref, p.id
+                )
+            })?;
+        }
+        if p.key_refs.iter().any(|r| looks_like_raw_secret_ref(r)) {
+            return Err(format!(
+                "provider '{}' key_refs must contain logical secret names, never raw API keys",
+                p.id
+            ));
+        }
+        p.sync_key_refs();
+    }
+
+    let mut group_ids = HashSet::new();
+    for g in &mut config.groups {
+        g.id = g.id.trim().to_string();
+        if g.id.is_empty() {
+            return Err("groups[].id must not be empty".to_string());
+        }
+        if !group_ids.insert(g.id.clone()) {
+            return Err(format!("duplicate group id '{}'", g.id));
+        }
+    }
+    config
+        .validate_group_cycles()
+        .map_err(|e| format!("invalid routing groups: {e}"))?;
+
+    for rule in &config.redaction.custom_regexes {
+        if !rule.enabled {
+            continue;
+        }
+        let has_pattern = !rule.pattern.trim().is_empty();
+        let has_prefix = rule
+            .prefix
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_pattern && !has_prefix {
+            return Err(format!(
+                "redaction rule '{}' has neither pattern nor prefix",
+                rule.name
+            ));
+        }
+        if has_pattern {
+            validate_custom_regex(&rule.pattern).map_err(|e| {
+                format!(
+                    "invalid custom regex in redaction rule '{}': {e}",
+                    rule.name
+                )
+            })?;
+        }
+    }
+
+    let mut plugin_ids = HashSet::new();
+    for plugin in &mut config.plugins {
+        plugin.id = plugin.id.trim().to_string();
+        plugin.sha256 = plugin.sha256.trim().to_ascii_lowercase();
+        if plugin.id.is_empty() {
+            return Err("plugins[].id must not be empty".to_string());
+        }
+        if !plugin_ids.insert(plugin.id.clone()) {
+            return Err(format!("duplicate plugin id '{}'", plugin.id));
+        }
+        if plugin.sha256.len() != 64 || !plugin.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "plugin '{}' sha256 must be a 64-character hex digest",
+                plugin.id
+            ));
+        }
+    }
+
+    let mut client_key_ids = HashSet::new();
+    for ck in &config.client_keys {
+        let id = ck.id.trim();
+        if id.is_empty() {
+            return Err("client_keys[].id must not be empty".to_string());
+        }
+        if !client_key_ids.insert(id.to_string()) {
+            return Err(format!("duplicate client_key id '{id}'"));
+        }
+        if ck.key_hash.trim().is_empty() {
+            return Err(format!("client_key '{id}' key_hash must not be empty"));
+        }
+    }
+
+    Ok(())
+}
+
 // ---------- Helpers ----------
 
 fn build_gateway_info(
@@ -718,5 +1090,143 @@ fn check_coding_agents(paths: &AppPaths, home_dir: &Path, gateway_base: &str) ->
             "Coding agent wiring",
             "No supported coding agents detected in home directory",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pica_core::{ProviderConfig, ProviderKeyEntry, WireProtocol};
+    use serde_json::json;
+
+    #[test]
+    fn redact_config_for_export_strips_all_proxy_credentials_and_stays_reimportable() {
+        let mut cfg = AppConfig::default();
+        cfg.gateway.default_proxy = Some("http://gwuser:GwPass99@127.0.0.1:7890".to_string());
+        cfg.providers.push(ProviderConfig {
+            id: "openai".to_string(),
+            name: "OpenAI".to_string(),
+            kind: ProviderKind::ApiKey,
+            protocol: WireProtocol::OpenAiChat,
+            base_url: "https://api.openai.com/v1".to_string(),
+            models: Vec::new(),
+            key_refs: vec!["provider:openai:k1".to_string()],
+            keys: vec![ProviderKeyEntry {
+                key_ref: "provider:openai:k1".to_string(),
+                proxy_mode: ProxyMode::Custom {
+                    url: "socks5h://keyuser:KeyPass77@127.0.0.1:1080".to_string(),
+                },
+                ..ProviderKeyEntry::default()
+            }],
+            enabled: true,
+            proxy: Some("https://legacyuser:LegacyPass11@proxy.example.com:8443/sub".to_string()),
+            proxy_mode: ProxyMode::Custom {
+                url: "http://provuser:ProvPass22@proxy.example.com:8080".to_string(),
+            },
+            key_strategy: Default::default(),
+            timeout_secs: None,
+            extra_headers: BTreeMap::new(),
+            extra_query_params: BTreeMap::new(),
+            skip_redaction: None,
+            icon_url: None,
+        });
+
+        // Raw config with embedded proxy passwords fails secret scan on import.
+        let raw_val = serde_json::to_value(&cfg).expect("serialize raw");
+        let mut raw_findings = Vec::new();
+        scan_json_for_secrets(&raw_val, "$", None, &mut raw_findings);
+        assert_eq!(
+            raw_findings.len(),
+            4,
+            "all 4 proxy URLs with passwords must be flagged: {raw_findings:?}"
+        );
+
+        // Redacted export strips all userinfo credentials cleanly.
+        let mut exported = redact_config_for_export(&cfg);
+        assert_eq!(
+            exported.gateway.default_proxy.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            exported.providers[0].proxy.as_deref(),
+            Some("https://proxy.example.com:8443/sub")
+        );
+        assert_eq!(
+            exported.providers[0].proxy_mode,
+            ProxyMode::Custom {
+                url: "http://proxy.example.com:8080".to_string()
+            }
+        );
+        assert_eq!(
+            exported.providers[0].keys[0].proxy_mode,
+            ProxyMode::Custom {
+                url: "socks5h://127.0.0.1:1080".to_string()
+            }
+        );
+
+        let exported_val = serde_json::to_value(&exported).expect("serialize exported");
+        let exported_str = serde_json::to_string(&exported_val).expect("string");
+        for leaked in [
+            "gwuser",
+            "GwPass99",
+            "legacyuser",
+            "LegacyPass11",
+            "provuser",
+            "ProvPass22",
+            "keyuser",
+            "KeyPass77",
+        ] {
+            assert!(
+                !exported_str.contains(leaked),
+                "exported config must not contain '{leaked}'"
+            );
+        }
+
+        // Exported config passes both secret scan AND re-import validation.
+        let mut findings = Vec::new();
+        scan_json_for_secrets(&exported_val, "$", None, &mut findings);
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+        validate_imported_config(&mut exported).expect("redacted config must validate cleanly");
+    }
+
+    #[test]
+    fn config_import_rejects_empty_unrelated_malformed_envelopes_and_bad_schema_version() {
+        for bad in [
+            json!({}),
+            json!({"name": "my-app", "version": "2.0.0"}),
+            json!({"name": "my-app", "version": 1}),
+            json!({"config": {}}),
+            json!({"version": 1, "config": {}}),
+            json!({"version": 1, "config": "not-an-object"}),
+            json!({"version": 2, "config": {"gateway": {}, "providers": []}}),
+            json!({"version": "1", "config": {"gateway": {}, "providers": []}}),
+            json!({"gateway": {}}),
+            json!({"providers": []}),
+            json!({"gateway": "bad", "providers": []}),
+            json!({"gateway": {}, "providers": "bad"}),
+            json!([]),
+        ] {
+            assert!(
+                unwrap_config_import_payload(bad.clone()).is_err(),
+                "expected payload to be rejected: {bad}"
+            );
+        }
+
+        // Valid envelope and valid raw config both unwrap cleanly.
+        let valid_cfg = serde_json::to_value(AppConfig::default()).expect("default cfg");
+        assert!(unwrap_config_import_payload(valid_cfg.clone()).is_ok());
+        assert!(
+            unwrap_config_import_payload(json!({ "version": 1, "config": valid_cfg })).is_ok()
+        );
+
+        // schema_version != 1 is rejected by validate_imported_config.
+        let mut v2 = AppConfig::default();
+        v2.schema_version = 2;
+        let err = validate_imported_config(&mut v2).expect_err("schema_version=2 must fail");
+        assert!(err.contains("schema_version"), "err={err}");
+
+        let mut v0 = AppConfig::default();
+        v0.schema_version = 0;
+        assert!(validate_imported_config(&mut v0).is_err());
     }
 }

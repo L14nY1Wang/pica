@@ -32,6 +32,15 @@ const INSERT_REQUEST_SQL: &str = "INSERT OR REPLACE INTO requests (
     ?16, ?17, ?18, ?19, ?20
  )";
 
+const UPSERT_QUOTA_SQL: &str = "INSERT INTO quota_snapshots (
+    member_key, window_name, remaining_pct, resets_at, remaining_usd, updated_at
+ ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+ ON CONFLICT(member_key, window_name) DO UPDATE SET
+    remaining_pct = excluded.remaining_pct,
+    resets_at = excluded.resets_at,
+    remaining_usd = excluded.remaining_usd,
+    updated_at = excluded.updated_at";
+
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS requests (
     id TEXT PRIMARY KEY,
@@ -204,6 +213,18 @@ pub struct UsageRecord {
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+}
+
+/// Per-model aggregated token and recorded-cost totals for a single provider since a timestamp.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderModelTokenTotals {
+    pub model_id: String,
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub recorded_cost_usd: f64,
 }
 
 /// Filter controlling whether combined usage queries include gateway, local, or both sources.
@@ -711,27 +732,24 @@ impl UsageDb {
 
     pub fn upsert_quota(&self, signal: &QuotaSignal) -> Result<()> {
         let conn = self.lock_write_conn()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "INSERT INTO quota_snapshots (
-                    member_key, window_name, remaining_pct, resets_at, remaining_usd, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(member_key, window_name) DO UPDATE SET
-                    remaining_pct = excluded.remaining_pct,
-                    resets_at = excluded.resets_at,
-                    remaining_usd = excluded.remaining_usd,
-                    updated_at = excluded.updated_at",
-            )
-            .map_err(db_err)?;
-        stmt.execute(params![
-            signal.member_key,
-            signal.window_name,
-            signal.remaining_pct,
-            signal.resets_at.map(format_ts),
-            signal.remaining_usd,
-            format_ts(signal.updated_at),
-        ])
-        .map_err(db_err)?;
+        let mut stmt = conn.prepare_cached(UPSERT_QUOTA_SQL).map_err(db_err)?;
+        exec_upsert_quota(&mut stmt, signal)
+    }
+
+    /// Upserts a batch of quota snapshots in a single SQLite transaction.
+    pub fn upsert_quotas_batch(&self, signals: &[QuotaSignal]) -> Result<()> {
+        if signals.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_write_conn()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        {
+            let mut stmt = tx.prepare_cached(UPSERT_QUOTA_SQL).map_err(db_err)?;
+            for signal in signals {
+                exec_upsert_quota(&mut stmt, signal)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
         Ok(())
     }
 
@@ -780,6 +798,51 @@ impl UsageDb {
         Ok(self
             .usage_combined(since_utc, 24, 0, UsageScope::Gateway, &UsageFilter::default())?
             .summary)
+    }
+
+    /// Aggregates successful (`2xx`) gateway token totals and recorded USD cost per model
+    /// for a single `provider_id` starting at `since_utc` (uses `idx_requests_provider_ts`).
+    pub fn provider_model_usage_since(
+        &self,
+        provider_id: &str,
+        since_utc: DateTime<Utc>,
+    ) -> Result<Vec<ProviderModelTokenTotals>> {
+        let since_str = format_ts(since_utc);
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT model_id,
+                        COUNT(*),
+                        COALESCE(SUM(input_tokens), 0),
+                        COALESCE(SUM(output_tokens), 0),
+                        COALESCE(SUM(cache_read_tokens), 0),
+                        COALESCE(SUM(cache_write_tokens), 0),
+                        COALESCE(SUM(cost_usd), 0.0)
+                 FROM requests
+                 WHERE provider_id = ?1
+                   AND ts >= ?2
+                   AND status_code >= 200 AND status_code < 300
+                 GROUP BY model_id",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![provider_id, &since_str], |row| {
+                Ok(ProviderModelTokenTotals {
+                    model_id: row.get(0)?,
+                    requests: row.get::<_, i64>(1)?.max(0) as u64,
+                    input_tokens: row.get::<_, i64>(2)?.max(0) as u64,
+                    output_tokens: row.get::<_, i64>(3)?.max(0) as u64,
+                    cache_read_tokens: row.get::<_, i64>(4)?.max(0) as u64,
+                    cache_write_tokens: row.get::<_, i64>(5)?.max(0) as u64,
+                    recorded_cost_usd: row.get::<_, f64>(6)?.max(0.0),
+                })
+            })
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(db_err)?);
+        }
+        Ok(out)
     }
 
     /// Builds aggregated redaction event statistics and continuous `days` daily counts via SQL
@@ -1348,6 +1411,22 @@ impl UsageDb {
             recent_requests,
         })
     }
+}
+
+fn exec_upsert_quota(
+    stmt: &mut rusqlite::CachedStatement<'_>,
+    signal: &QuotaSignal,
+) -> Result<()> {
+    stmt.execute(params![
+        signal.member_key,
+        signal.window_name,
+        signal.remaining_pct,
+        signal.resets_at.map(format_ts),
+        signal.remaining_usd,
+        format_ts(signal.updated_at),
+    ])
+    .map_err(db_err)?;
+    Ok(())
 }
 
 fn exec_insert_request(
@@ -5071,5 +5150,160 @@ mod tests {
         assert!(all_time.recent_requests.is_empty());
         assert!(!all_time.series.is_empty());
         assert!(all_time.series.iter().all(|b| b.requests == 0));
+    }
+
+    #[test]
+    fn provider_model_usage_since_filters_2xx_provider_and_window_and_groups_models() {
+        let db = UsageDb::open_in_memory().expect("mem db");
+        let now = Utc::now();
+        let since = now - Duration::hours(6);
+
+        let make_rec = |id: &str,
+                        ts: DateTime<Utc>,
+                        provider_id: &str,
+                        model_id: &str,
+                        status_code: u16,
+                        input_tokens: u64,
+                        output_tokens: u64,
+                        cache_read_tokens: u64,
+                        cache_write_tokens: u64,
+                        cost_usd: f64| UsageRecord {
+            id: id.to_string(),
+            ts,
+            client_key_id: None,
+            provider_id: provider_id.to_string(),
+            model_id: model_id.to_string(),
+            group_id: None,
+            protocol: "openai_chat".to_string(),
+            status_code,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            reasoning_tokens: 0,
+            cost_usd,
+            latency_ms: 100,
+            ttft_ms: Some(20),
+            redacted_count: 0,
+            streamed: false,
+            error_kind: if status_code >= 400 {
+                Some("upstream".to_string())
+            } else {
+                None
+            },
+            agent_id: None,
+            source: None,
+        };
+
+        let records = vec![
+            // Included: 2xx on target provider within window (model-a x2, model-b x1).
+            make_rec("r1", now - Duration::hours(2), "target", "model-a", 200, 1000, 200, 300, 50, 0.12),
+            make_rec("r2", now - Duration::hours(1), "target", "model-a", 201, 500, 100, 50, 25, 0.08),
+            make_rec("r3", now - Duration::minutes(30), "target", "model-b", 204, 4000, 800, 0, 100, 0.50),
+            // Excluded: 429 and 500 on target provider within window.
+            make_rec("r4", now - Duration::minutes(20), "target", "model-a", 429, 9999, 9999, 0, 0, 9.99),
+            make_rec("r5", now - Duration::minutes(10), "target", "model-b", 500, 8888, 8888, 0, 0, 8.88),
+            // Excluded: older than since_utc.
+            make_rec("r6", since - Duration::seconds(1), "target", "model-a", 200, 7777, 7777, 0, 0, 7.77),
+            // Excluded: different provider.
+            make_rec("r7", now - Duration::minutes(5), "other", "model-a", 200, 6666, 6666, 0, 0, 6.66),
+        ];
+        db.record_requests_batch_with_dirty(&records, false)
+            .expect("seed records");
+
+        let mut totals = db
+            .provider_model_usage_since("target", since)
+            .expect("query provider_model_usage_since");
+        totals.sort_by(|a, b| a.model_id.cmp(&b.model_id));
+
+        assert_eq!(totals.len(), 2);
+        assert_eq!(totals[0].model_id, "model-a");
+        assert_eq!(totals[0].requests, 2);
+        assert_eq!(totals[0].input_tokens, 1500);
+        assert_eq!(totals[0].output_tokens, 300);
+        assert_eq!(totals[0].cache_read_tokens, 350);
+        assert_eq!(totals[0].cache_write_tokens, 75);
+        assert!((totals[0].recorded_cost_usd - 0.20).abs() < 1e-9);
+
+        assert_eq!(totals[1].model_id, "model-b");
+        assert_eq!(totals[1].requests, 1);
+        assert_eq!(totals[1].input_tokens, 4000);
+        assert_eq!(totals[1].output_tokens, 800);
+        assert_eq!(totals[1].cache_read_tokens, 0);
+        assert_eq!(totals[1].cache_write_tokens, 100);
+        assert!((totals[1].recorded_cost_usd - 0.50).abs() < 1e-9);
+    }
+
+    #[test]
+    fn upsert_quotas_batch_inserts_and_updates_atomically() {
+        let db = UsageDb::open_in_memory().expect("mem db");
+        let t1 = Utc::now();
+        let t2 = t1 + Duration::seconds(30);
+        let reset = t1 + Duration::hours(5);
+
+        // Empty batch is a clean no-op.
+        db.upsert_quotas_batch(&[]).expect("empty batch");
+        assert!(db.list_quotas().expect("list").is_empty());
+
+        let batch1 = vec![
+            QuotaSignal {
+                member_key: "prov:m1:k1".into(),
+                window_name: "5h".into(),
+                remaining_pct: 80.0,
+                resets_at: Some(reset),
+                remaining_usd: Some(12.5),
+                updated_at: t1,
+            },
+            QuotaSignal {
+                member_key: "prov:m1:k1".into(),
+                window_name: "7d".into(),
+                remaining_pct: 95.0,
+                resets_at: None,
+                remaining_usd: None,
+                updated_at: t1,
+            },
+        ];
+        db.upsert_quotas_batch(&batch1).expect("batch1");
+        assert_eq!(db.list_quotas().expect("list1").len(), 2);
+
+        // Second batch updates one existing key+window and inserts one new key+window.
+        let batch2 = vec![
+            QuotaSignal {
+                member_key: "prov:m1:k1".into(),
+                window_name: "5h".into(),
+                remaining_pct: 42.5,
+                resets_at: Some(reset),
+                remaining_usd: Some(6.25),
+                updated_at: t2,
+            },
+            QuotaSignal {
+                member_key: "prov:m2:k1".into(),
+                window_name: "5h".into(),
+                remaining_pct: 100.0,
+                resets_at: Some(reset),
+                remaining_usd: None,
+                updated_at: t2,
+            },
+        ];
+        db.upsert_quotas_batch(&batch2).expect("batch2");
+
+        let rows = db.list_quotas().expect("list2");
+        assert_eq!(rows.len(), 3);
+        let updated = rows
+            .iter()
+            .find(|r| r.member_key == "prov:m1:k1" && r.window_name == "5h")
+            .expect("updated 5h");
+        assert!((updated.remaining_pct - 42.5).abs() < 1e-9);
+        assert_eq!(updated.remaining_usd, Some(6.25));
+        let untouched = rows
+            .iter()
+            .find(|r| r.member_key == "prov:m1:k1" && r.window_name == "7d")
+            .expect("untouched 7d");
+        assert!((untouched.remaining_pct - 95.0).abs() < 1e-9);
+        let inserted = rows
+            .iter()
+            .find(|r| r.member_key == "prov:m2:k1" && r.window_name == "5h")
+            .expect("inserted m2");
+        assert!((inserted.remaining_pct - 100.0).abs() < 1e-9);
     }
 }

@@ -1,23 +1,26 @@
 //! Configured-provider plugin quota sources (`pica-plugin`) and live gateway rate-limit signals.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
 use pica_core::{AppConfig, PluginEntry, ProviderConfig, ProviderKind, QuotaSignal};
-use pica_plugin::PluginManifest;
+use pica_plugin::{PluginAccountSummary, PluginAuthStatus, PluginManifest};
+use serde_json::Value;
 use tokio::time::timeout;
 use tracing::debug;
 
 use crate::quota_cards::{
-    clamp_pct, infer_window_secs, key_account_label, round2, window_label, QuotaCard,
-    QuotaWindowCard,
+    clamp_pct, earliest_reset, infer_window_secs, infer_window_secs_with_reset, key_account_label,
+    mask_if_email, parse_timestamp_value, round2, value_as_f64, value_as_u64, window_label,
+    QuotaCard, QuotaWindowCard, MULTI_ACCOUNT_POOL_LABEL,
 };
 use crate::state::GatewayState;
 
 const PLUGIN_MANIFEST_TIMEOUT: Duration = Duration::from_secs(5);
 const PLUGIN_QUOTA_TIMEOUT: Duration = Duration::from_secs(14);
+const PLUGIN_AUTH_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(crate) fn is_configured_plugin_provider(
     config: &AppConfig,
@@ -101,15 +104,36 @@ async fn fetch_single_plugin_cards(
     let now = Utc::now();
     match timeout(PLUGIN_QUOTA_TIMEOUT, state.plugins.fetch_quotas(entry)).await {
         Ok(Ok(signals)) => {
+            let mut db_batch = Vec::with_capacity(signals.len());
             for sig in &signals {
                 let pid = plugin_signal_provider_id(sig, &entry.id);
                 if !is_configured_plugin_provider(config, &entry.id, pid) {
                     continue;
                 }
                 state.router.ingest_quota(sig.clone());
-                let _ = state.upsert_quota_async(sig.clone()).await;
+                db_batch.push(sig.clone());
             }
-            cards_from_plugin_signals(entry, &manifest, &signals, config, now)
+            if !db_batch.is_empty() {
+                let db = std::sync::Arc::clone(&state.db);
+                let _ =
+                    tokio::task::spawn_blocking(move || db.upsert_quotas_batch(&db_batch)).await;
+            }
+            let auth_status = if manifest.supports_login {
+                timeout(PLUGIN_AUTH_STATUS_TIMEOUT, state.plugins.auth_status(entry))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            } else {
+                None
+            };
+            cards_from_plugin_signals_with_auth(
+                entry,
+                &manifest,
+                &signals,
+                auth_status.as_ref(),
+                config,
+                now,
+            )
         }
         Ok(Err(err)) => vec![plugin_error_card(entry, &manifest, config, err.to_string(), now)],
         Err(_) => vec![plugin_error_card(
@@ -163,12 +187,313 @@ fn plugin_error_card(
     }
 }
 
+#[derive(Debug, Clone)]
+struct ParsedPluginAccountQuota {
+    id: String,
+    label: String,
+    active: bool,
+    plan: Option<String>,
+    window_name: String,
+    used_pct: f64,
+    remaining_pct: f64,
+    amount_used: Option<f64>,
+    amount_limit: Option<f64>,
+    unit: Option<String>,
+    resets_at: Option<DateTime<Utc>>,
+    window_secs: Option<u64>,
+    updated_at: Option<DateTime<Utc>>,
+}
+
+fn parse_plugin_account_quota(
+    acct: &PluginAccountSummary,
+    now: DateTime<Utc>,
+) -> Option<ParsedPluginAccountQuota> {
+    if !acct.authenticated {
+        return None;
+    }
+    let q = acct.quota.as_ref()?.as_object()?;
+    let window_name = q
+        .get("window_name")
+        .or_else(|| q.get("window"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Total credits")
+        .to_string();
+
+    let amount_limit = q
+        .get("limit")
+        .or_else(|| q.get("total"))
+        .and_then(value_as_f64)
+        .filter(|l| *l > 0.0);
+    let raw_remaining_pct = q.get("remaining_pct").and_then(value_as_f64);
+    let amount_used = q
+        .get("used")
+        .and_then(value_as_f64)
+        .map(|u| u.max(0.0))
+        .or_else(|| {
+            let limit = amount_limit?;
+            if let Some(rem) = q.get("remaining").and_then(value_as_f64) {
+                Some((limit - rem.clamp(0.0, limit)).max(0.0))
+            } else {
+                raw_remaining_pct.map(|pct| (limit * (100.0 - clamp_pct(pct)) / 100.0).max(0.0))
+            }
+        });
+
+    let remaining_pct = if let (Some(used), Some(limit)) = (amount_used, amount_limit) {
+        let clamped_used = used.clamp(0.0, limit);
+        round2(clamp_pct(((limit - clamped_used) / limit) * 100.0))
+    } else if let Some(pct) = raw_remaining_pct {
+        round2(clamp_pct(pct))
+    } else {
+        return None;
+    };
+    let used_pct = round2(100.0 - remaining_pct);
+
+    let resets_at = q
+        .get("resets_at")
+        .or_else(|| q.get("reset_at"))
+        .and_then(parse_timestamp_value);
+    let window_secs = q
+        .get("window_secs")
+        .and_then(value_as_u64)
+        .filter(|s| *s > 0)
+        .or_else(|| {
+            q.get("span")
+                .and_then(Value::as_str)
+                .and_then(infer_window_secs)
+        })
+        .or_else(|| infer_window_secs_with_reset(&window_name, resets_at, now));
+
+    let unit = q
+        .get("unit")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            if amount_limit.is_some() && window_name.to_ascii_lowercase().contains("credit") {
+                Some("credits".to_string())
+            } else {
+                None
+            }
+        });
+
+    let plan = acct
+        .plan
+        .as_deref()
+        .or_else(|| q.get("plan").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let raw_label = acct
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(acct.id.trim());
+    let label = if raw_label.is_empty() {
+        "默认账号".to_string()
+    } else {
+        mask_if_email(raw_label)
+    };
+
+    let updated_at = q.get("updated_at").and_then(parse_timestamp_value);
+
+    Some(ParsedPluginAccountQuota {
+        id: acct.id.clone(),
+        label,
+        active: acct.active,
+        plan,
+        window_name,
+        used_pct,
+        remaining_pct,
+        amount_used: amount_used.map(round2),
+        amount_limit: amount_limit.map(round2),
+        unit,
+        resets_at,
+        window_secs,
+        updated_at,
+    })
+}
+
+fn matched_plugin_accounts_for_provider(
+    auth_status: &PluginAuthStatus,
+    provider_id: &str,
+    single_configured_provider: bool,
+    now: DateTime<Utc>,
+) -> Vec<ParsedPluginAccountQuota> {
+    let Some(accounts) = auth_status.accounts.as_deref() else {
+        return Vec::new();
+    };
+    let mut matched: Vec<ParsedPluginAccountQuota> = accounts
+        .iter()
+        .filter(|acct| match acct.site_id.as_deref().map(str::trim) {
+            Some(sid) if !sid.is_empty() => sid == provider_id,
+            _ => single_configured_provider,
+        })
+        .filter_map(|acct| parse_plugin_account_quota(acct, now))
+        .collect();
+
+    matched.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| {
+                let a_rem = a
+                    .amount_limit
+                    .zip(a.amount_used)
+                    .map(|(l, u)| (l - u).max(0.0))
+                    .unwrap_or(a.remaining_pct);
+                let b_rem = b
+                    .amount_limit
+                    .zip(b.amount_used)
+                    .map(|(l, u)| (l - u).max(0.0))
+                    .unwrap_or(b.remaining_pct);
+                b_rem.total_cmp(&a_rem)
+            })
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    matched
+}
+
+fn windows_from_plugin_accounts(
+    accounts: &[ParsedPluginAccountQuota],
+    now: DateTime<Utc>,
+) -> (Option<String>, Option<String>, Vec<QuotaWindowCard>) {
+    if accounts.is_empty() {
+        return (None, None, Vec::new());
+    }
+    if accounts.len() == 1 {
+        let a = &accounts[0];
+        let win = QuotaWindowCard {
+            name: a.window_name.clone(),
+            label: window_label(&a.window_name),
+            used_pct: a.used_pct,
+            remaining_pct: a.remaining_pct,
+            resets_at: a.resets_at,
+            window_secs: a.window_secs,
+            amount_used: a.amount_used,
+            amount_limit: a.amount_limit,
+            unit: a.unit.clone(),
+            pool: None,
+            display: None,
+            aside: false,
+            api_value: None,
+        };
+        return (a.plan.clone(), Some(a.label.clone()), vec![win]);
+    }
+
+    let primary_name = accounts[0].window_name.clone();
+    let unit = accounts.iter().find_map(|a| a.unit.clone());
+    let resets_at = earliest_reset(accounts.iter().map(|a| a.resets_at), now);
+    let window_secs = accounts
+        .iter()
+        .find_map(|a| a.window_secs)
+        .or_else(|| infer_window_secs_with_reset(&primary_name, resets_at, now));
+
+    let all_have_limits = accounts
+        .iter()
+        .all(|a| a.amount_limit.is_some_and(|l| l > 0.0) && a.amount_used.is_some());
+
+    let (pool_used, pool_limit, pool_remaining_pct, pool_used_pct) = if all_have_limits {
+        let mut total_used = 0.0;
+        let mut total_limit = 0.0;
+        for a in accounts {
+            let limit = a.amount_limit.unwrap_or(0.0);
+            let used = a.amount_used.unwrap_or(0.0).clamp(0.0, limit);
+            total_limit += limit;
+            total_used += used;
+        }
+        let rem_pct = if total_limit > 0.0 {
+            round2(clamp_pct(((total_limit - total_used) / total_limit) * 100.0))
+        } else {
+            0.0
+        };
+        (
+            Some(round2(total_used)),
+            Some(round2(total_limit)),
+            rem_pct,
+            round2(100.0 - rem_pct),
+        )
+    } else {
+        let avg_rem = round2(clamp_pct(
+            accounts.iter().map(|a| a.remaining_pct).sum::<f64>() / (accounts.len() as f64),
+        ));
+        (None, None, avg_rem, round2(100.0 - avg_rem))
+    };
+
+    let mut windows = Vec::with_capacity(accounts.len() + 1);
+    windows.push(QuotaWindowCard {
+        name: primary_name.clone(),
+        label: format!("{} · {} 账号池", window_label(&primary_name), accounts.len()),
+        used_pct: pool_used_pct,
+        remaining_pct: pool_remaining_pct,
+        resets_at,
+        window_secs,
+        amount_used: pool_used,
+        amount_limit: pool_limit,
+        unit: unit.clone(),
+        pool: None,
+        display: None,
+        aside: false,
+        api_value: None,
+    });
+
+    for a in accounts {
+        let row_label = if a.active {
+            format!("{} · 默认", a.label)
+        } else {
+            a.label.clone()
+        };
+        windows.push(QuotaWindowCard {
+            name: format!("account:{}", a.id),
+            label: row_label,
+            used_pct: a.used_pct,
+            remaining_pct: a.remaining_pct,
+            resets_at: a.resets_at,
+            window_secs: a.window_secs,
+            amount_used: a.amount_used,
+            amount_limit: a.amount_limit,
+            unit: a.unit.clone().or_else(|| unit.clone()),
+            pool: Some(MULTI_ACCOUNT_POOL_LABEL.to_string()),
+            display: None,
+            aside: true,
+            api_value: None,
+        });
+    }
+
+    let plan = accounts.iter().find_map(|a| {
+        a.plan
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    });
+    let account = Some(format!("{} 个账号", accounts.len()));
+    (plan, account, windows)
+}
+
 /// Groups plugin `QuotaSignal`s by configured, enabled provider prefix, deduplicating identical
-/// `(window_name, remaining_pct, resets_at)` entries emitted across multiple models.
+/// `(window_name, resets_at)` entries emitted across multiple models (retaining the tightest
+/// remaining percentage so free models never emit phantom 100% duplicate bars).
 pub fn cards_from_plugin_signals(
     entry: &PluginEntry,
     manifest: &PluginManifest,
     signals: &[QuotaSignal],
+    config: &AppConfig,
+    now: DateTime<Utc>,
+) -> Vec<QuotaCard> {
+    cards_from_plugin_signals_with_auth(entry, manifest, signals, None, config, now)
+}
+
+/// Enriches plugin quota cards with per-account credit totals and breakdowns from `auth.status`
+/// when available, falling back cleanly to signal-only windows otherwise.
+pub(super) fn cards_from_plugin_signals_with_auth(
+    entry: &PluginEntry,
+    manifest: &PluginManifest,
+    signals: &[QuotaSignal],
+    auth_status: Option<&PluginAuthStatus>,
     config: &AppConfig,
     now: DateTime<Utc>,
 ) -> Vec<QuotaCard> {
@@ -186,14 +511,22 @@ pub fn cards_from_plugin_signals(
         by_provider.entry(pid.to_string()).or_default().push(sig);
     }
 
+    let configured_plugin_provider_count = config
+        .providers
+        .iter()
+        .filter(|p| {
+            p.enabled
+                && matches!(&p.kind, ProviderKind::Plugin { plugin_id: pid } if pid == &entry.id)
+        })
+        .count();
+    let single_configured_provider = configured_plugin_provider_count <= 1;
+
     let mut cards = Vec::with_capacity(by_provider.len());
     for (provider_id, group_signals) in by_provider {
-        let mut seen: HashSet<(String, i64, Option<i64>)> = HashSet::new();
-        let mut windows = Vec::new();
         let mut balance: Option<String> = None;
         let mut latest_update: Option<DateTime<Utc>> = None;
 
-        for sig in group_signals {
+        for sig in &group_signals {
             latest_update = Some(match latest_update {
                 Some(prev) => prev.max(sig.updated_at),
                 None => sig.updated_at,
@@ -204,33 +537,75 @@ pub fn cards_from_plugin_signals(
                     .filter(|v| v.is_finite())
                     .map(|usd| format!("${usd:.2}"));
             }
+        }
 
-            let remaining_pct = round2(clamp_pct(sig.remaining_pct));
-            let dedup_key = (
-                sig.window_name.clone(),
-                (remaining_pct * 100.0).round() as i64,
-                sig.resets_at.map(|t| t.timestamp()),
-            );
-            if !seen.insert(dedup_key) {
-                continue;
+        let matched_accounts = auth_status
+            .map(|st| {
+                matched_plugin_accounts_for_provider(
+                    st,
+                    &provider_id,
+                    single_configured_provider,
+                    now,
+                )
+            })
+            .unwrap_or_default();
+
+        let (plan, account, windows) = if !matched_accounts.is_empty() {
+            for a in &matched_accounts {
+                if let Some(ts) = a.updated_at {
+                    latest_update = Some(match latest_update {
+                        Some(prev) => prev.max(ts),
+                        None => ts,
+                    });
+                }
+            }
+            windows_from_plugin_accounts(&matched_accounts, now)
+        } else {
+            // Signal-only fallback: deduplicate by `(window_name, resets_at)` keeping the
+            // lowest remaining_pct so free models (`100%`) don't create phantom duplicate bars.
+            let mut order: Vec<(String, Option<i64>)> = Vec::new();
+            let mut best: HashMap<(String, Option<i64>), (f64, Option<DateTime<Utc>>)> =
+                HashMap::new();
+
+            for sig in &group_signals {
+                let remaining_pct = round2(clamp_pct(sig.remaining_pct));
+                let dedup_key = (
+                    sig.window_name.clone(),
+                    sig.resets_at.map(|t| t.timestamp()),
+                );
+                if let Some(existing) = best.get_mut(&dedup_key) {
+                    if remaining_pct < existing.0 {
+                        existing.0 = remaining_pct;
+                    }
+                } else {
+                    order.push(dedup_key.clone());
+                    best.insert(dedup_key, (remaining_pct, sig.resets_at));
+                }
             }
 
-            let used_pct = round2(100.0 - remaining_pct);
-            windows.push(QuotaWindowCard {
-                name: sig.window_name.clone(),
-                label: window_label(&sig.window_name),
-                used_pct,
-                remaining_pct,
-                resets_at: sig.resets_at,
-                window_secs: infer_window_secs(&sig.window_name),
-                amount_used: None,
-                amount_limit: None,
-                unit: None,
-                pool: None,
-                display: None,
-                aside: false,
-            });
-        }
+            let mut fallback_windows = Vec::with_capacity(order.len());
+            for key in order {
+                if let Some((remaining_pct, resets_at)) = best.remove(&key) {
+                    let used_pct = round2(100.0 - remaining_pct);
+                    fallback_windows.push(QuotaWindowCard {
+                        name: key.0.clone(),
+                        label: window_label(&key.0),
+                        used_pct,
+                        remaining_pct,
+                        resets_at,
+                        window_secs: infer_window_secs_with_reset(&key.0, resets_at, now),
+                        amount_used: None,
+                        amount_limit: None,
+                        unit: None,
+                        pool: None,
+                        display: None,
+                        aside: false,
+                        api_value: None,
+                    });
+                }
+            }
+            (None, None, fallback_windows)
+        };
 
         if windows.is_empty() && balance.is_none() {
             continue;
@@ -254,8 +629,8 @@ pub fn cards_from_plugin_signals(
             source: "plugin".to_string(),
             provider_id,
             name,
-            plan: None,
-            account: None,
+            plan,
+            account,
             windows,
             balance,
             balance_parts: Vec::new(),
@@ -426,6 +801,7 @@ pub(super) fn cards_from_gateway_signals_filtered(
                 pool: None,
                 display: None,
                 aside: false,
+                api_value: None,
             });
         }
 
@@ -554,6 +930,7 @@ mod tests {
             providers: vec!["workbuddy".to_string(), "workbuddy-ai".to_string()],
             supports_quota: true,
             supports_login: true,
+            supports_http_fetch: false,
         };
 
         let plugin_signals = vec![
@@ -700,5 +1077,225 @@ mod tests {
         assert_eq!(combined[0].kind, "plugin");
         assert_eq!(combined[1].kind, "plan");
         assert_eq!(combined[2].kind, "gateway");
+    }
+
+    #[test]
+    fn plugin_multi_account_enrichment_single_account_masking_and_free_model_dedup() {
+        let now = Utc
+            .with_ymd_and_hms(2026, 12, 30, 1, 30, 0)
+            .single()
+            .expect("ts");
+        let reset = Utc
+            .with_ymd_and_hms(2026, 12, 31, 15, 59, 59)
+            .single()
+            .expect("ts");
+
+        let mut cfg = AppConfig::default();
+        let mut wb = sample_provider("workbuddy", "WorkBuddy", "http://plugin.local");
+        wb.kind = ProviderKind::Plugin {
+            plugin_id: "pica-workbuddy".to_string(),
+        };
+        wb.key_refs.clear();
+        cfg.providers.push(wb);
+
+        let mut wbai = sample_provider("workbuddy-ai", "WorkBuddy AI", "http://plugin.local");
+        wbai.kind = ProviderKind::Plugin {
+            plugin_id: "pica-workbuddy".to_string(),
+        };
+        wbai.key_refs.clear();
+        cfg.providers.push(wbai);
+
+        let entry = PluginEntry {
+            id: "pica-workbuddy".to_string(),
+            name: "WorkBuddy".to_string(),
+            executable: "/usr/local/bin/pica-workbuddy".to_string(),
+            sha256: "0".repeat(64),
+            enabled: true,
+            providers: vec!["workbuddy".to_string(), "workbuddy-ai".to_string()],
+            args: Vec::new(),
+        };
+        let manifest = PluginManifest {
+            id: "pica-workbuddy".to_string(),
+            name: "WorkBuddy".to_string(),
+            version: "0.1.0".to_string(),
+            protocol_version: 1,
+            providers: vec!["workbuddy".to_string(), "workbuddy-ai".to_string()],
+            supports_quota: true,
+            supports_login: true,
+            supports_http_fetch: false,
+        };
+
+        // Include both paid (88.41%) and free (100%) models on workbuddy-ai.
+        let signals = vec![
+            QuotaSignal {
+                member_key: "workbuddy:deepseek-v4".to_string(),
+                window_name: "Total credits".to_string(),
+                remaining_pct: 60.05,
+                resets_at: Some(reset),
+                remaining_usd: None,
+                updated_at: now,
+            },
+            QuotaSignal {
+                member_key: "workbuddy-ai:gpt-5".to_string(),
+                window_name: "Total credits".to_string(),
+                remaining_pct: 88.41,
+                resets_at: Some(reset),
+                remaining_usd: None,
+                updated_at: now,
+            },
+            QuotaSignal {
+                member_key: "workbuddy-ai:free-model".to_string(),
+                window_name: "Total credits".to_string(),
+                remaining_pct: 100.0,
+                resets_at: Some(reset),
+                remaining_usd: None,
+                updated_at: now,
+            },
+        ];
+
+        // 1. Signal-only fallback deduplicates free-model 100% vs paid 88.41% and infers 31-day window.
+        let fallback_cards =
+            cards_from_plugin_signals(&entry, &manifest, &signals, &cfg, now);
+        let fallback_ai = fallback_cards
+            .iter()
+            .find(|c| c.provider_id == "workbuddy-ai")
+            .expect("fallback ai");
+        assert_eq!(fallback_ai.windows.len(), 1);
+        assert_eq!(fallback_ai.windows[0].remaining_pct, 88.41);
+        assert_eq!(fallback_ai.windows[0].window_secs, Some(31 * 86_400));
+
+        // 2. With auth_status accounts, WorkBuddy gets 1 combined pool + 3 breakdown rows,
+        //    and WorkBuddy AI gets 1 rich masked single-account window with exact credits.
+        let auth_status = PluginAuthStatus {
+            authenticated: true,
+            account_label: None,
+            details: None,
+            count: Some(4),
+            accounts: Some(vec![
+                PluginAccountSummary {
+                    id: "acct-2".to_string(),
+                    site_id: Some("workbuddy".to_string()),
+                    site_name: Some("WorkBuddy".to_string()),
+                    label: Some("摸鱼泡狐龙".to_string()),
+                    authenticated: true,
+                    active: false,
+                    source: Some("oauth".to_string()),
+                    plan: Some("Free plan".to_string()),
+                    details: None,
+                    quota: Some(serde_json::json!({
+                        "window_name": "Total credits",
+                        "remaining_pct": 50.61,
+                        "used": 1805.67,
+                        "limit": 3656,
+                        "resets_at": "2026-12-31T15:59:59.000Z"
+                    })),
+                    checkin: None,
+                },
+                PluginAccountSummary {
+                    id: "acct-1".to_string(),
+                    site_id: Some("workbuddy".to_string()),
+                    site_name: Some("WorkBuddy".to_string()),
+                    label: Some("198****4805".to_string()),
+                    authenticated: true,
+                    active: true,
+                    source: Some("oauth".to_string()),
+                    plan: Some("Free plan".to_string()),
+                    details: None,
+                    quota: Some(serde_json::json!({
+                        "window_name": "Total credits",
+                        "remaining_pct": 72.28,
+                        "used": 1205.84,
+                        "limit": 4350,
+                        "resets_at": "2026-12-31T15:59:59.000Z"
+                    })),
+                    checkin: None,
+                },
+                PluginAccountSummary {
+                    id: "acct-3".to_string(),
+                    site_id: Some("workbuddy".to_string()),
+                    site_name: Some("WorkBuddy".to_string()),
+                    label: Some("_lianyi".to_string()),
+                    authenticated: true,
+                    active: false,
+                    source: Some("oauth".to_string()),
+                    plan: Some("Free plan".to_string()),
+                    details: None,
+                    quota: Some(serde_json::json!({
+                        "window_name": "Total credits",
+                        "remaining_pct": 55.5,
+                        "used": 1820.69,
+                        "limit": 4091,
+                        "resets_at": "2026-12-31T15:59:59.000Z"
+                    })),
+                    checkin: None,
+                },
+                PluginAccountSummary {
+                    id: "acct-ai".to_string(),
+                    site_id: Some("workbuddy-ai".to_string()),
+                    site_name: Some("WorkBuddy AI".to_string()),
+                    label: Some("lianyiyes00@gmail.com".to_string()),
+                    authenticated: true,
+                    active: true,
+                    source: Some("oauth".to_string()),
+                    plan: Some("Free plan".to_string()),
+                    details: None,
+                    quota: Some(serde_json::json!({
+                        "window_name": "Total credits",
+                        "remaining_pct": 88.41,
+                        "used": 103.16,
+                        "limit": 890,
+                        "resets_at": "2026-12-31T15:59:59.000Z"
+                    })),
+                    checkin: None,
+                },
+            ]),
+        };
+
+        let enriched = cards_from_plugin_signals_with_auth(
+            &entry,
+            &manifest,
+            &signals,
+            Some(&auth_status),
+            &cfg,
+            now,
+        );
+        assert_eq!(enriched.len(), 2);
+
+        let wb_card = enriched
+            .iter()
+            .find(|c| c.provider_id == "workbuddy")
+            .expect("wb card");
+        assert_eq!(wb_card.account.as_deref(), Some("3 个账号"));
+        assert_eq!(wb_card.plan.as_deref(), Some("Free plan"));
+        assert_eq!(wb_card.windows.len(), 4);
+        assert_eq!(wb_card.windows[0].label, "总积分 · 3 账号池");
+        assert!(!wb_card.windows[0].aside);
+        assert_eq!(wb_card.windows[0].amount_used, Some(4832.2));
+        assert_eq!(wb_card.windows[0].amount_limit, Some(12097.0));
+        assert_eq!(wb_card.windows[0].remaining_pct, 60.05);
+        assert_eq!(wb_card.windows[0].window_secs, Some(31 * 86_400));
+        assert_eq!(wb_card.windows[0].unit.as_deref(), Some("credits"));
+        // Active account sorted first in breakdown rows.
+        assert_eq!(wb_card.windows[1].label, "198****4805 · 默认");
+        assert!(wb_card.windows[1].aside);
+        assert_eq!(
+            wb_card.windows[1].pool.as_deref(),
+            Some(MULTI_ACCOUNT_POOL_LABEL)
+        );
+        assert_eq!(wb_card.windows[2].label, "_lianyi");
+        assert_eq!(wb_card.windows[3].label, "摸鱼泡狐龙");
+
+        let ai_card = enriched
+            .iter()
+            .find(|c| c.provider_id == "workbuddy-ai")
+            .expect("ai card");
+        assert_eq!(ai_card.account.as_deref(), Some("li***@gmail.com"));
+        assert_eq!(ai_card.plan.as_deref(), Some("Free plan"));
+        assert_eq!(ai_card.windows.len(), 1);
+        assert_eq!(ai_card.windows[0].label, "总积分");
+        assert_eq!(ai_card.windows[0].amount_used, Some(103.16));
+        assert_eq!(ai_card.windows[0].amount_limit, Some(890.0));
+        assert_eq!(ai_card.windows[0].remaining_pct, 88.41);
+        assert_eq!(ai_card.windows[0].window_secs, Some(31 * 86_400));
     }
 }

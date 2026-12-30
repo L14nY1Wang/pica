@@ -1,4 +1,3 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { AgentsView } from './features/agents';
 import { GatewayView } from './features/gateway';
 import { PluginsView } from './features/plugins';
@@ -8,641 +7,159 @@ import { RedactView } from './features/redact';
 import { RoutingView } from './features/routing';
 import { SettingsModal } from './features/settings';
 import { UsageView } from './features/usage';
-import {
-  ApiError,
-  api,
-  getStoredToken,
-  isAbortError,
-  setStoredToken,
-  setUnauthorizedHandler,
-} from './lib/api';
-import { restartGatewayAndWait } from './lib/restart';
-import { buildStatusBanners } from './lib/statusBanners.ts';
-import type { GatewayInfo, OverviewResponse } from './lib/types';
-import { parseTabFromHash } from './lib/utils/index.ts';
-import { AuthGate } from './ui/AuthGate';
+import { useAppController } from './lib/useAppController';
+import { ConnectionGate } from './ui/ConnectionGate';
 import { DesignShowcase } from './ui/DesignShowcase';
-import { MoonIcon, PicaLogo, SunIcon } from './ui/icons';
 import { StatusBannerStack } from './ui/StatusBanner';
-import { ToastContainer, type ToastItem } from './ui/Toast';
-import { TopBar, type NavCounts, type NavTab } from './ui/TopBar';
-
-const THEME_KEY = 'pica_theme';
-const PRIVACY_KEY = 'pica_privacy_blur';
-
-const VALID_TABS: readonly NavTab[] = import.meta.env.DEV
-  ? ['agent', 'providers', 'routing', 'gateway', 'quotas', 'usage', 'redact', 'plugins', 'design']
-  : ['agent', 'providers', 'routing', 'gateway', 'quotas', 'usage', 'redact', 'plugins'];
-
-function resolveInitialTheme(): 'dark' | 'light' {
-  try {
-    const saved = localStorage.getItem(THEME_KEY);
-    if (saved === 'dark' || saved === 'light') return saved;
-  } catch {
-    // ignore
-  }
-  return 'dark';
-}
-
-function resolveInitialPrivacy(): boolean {
-  try {
-    return sessionStorage.getItem(PRIVACY_KEY) === 'on';
-  } catch {
-    return false;
-  }
-}
-
-function resolveInitialTab(): NavTab {
-  if (typeof window === 'undefined') return 'agent';
-  return parseTabFromHash(window.location.hash, VALID_TABS, 'agent');
-}
+import { ToastContainer } from './ui/Toast';
+import { TopBar } from './ui/TopBar';
 
 export function App() {
-  const [tab, setTabState] = useState<NavTab>(resolveInitialTab);
-  const [theme, setTheme] = useState<'dark' | 'light'>(resolveInitialTheme);
-  const [privacyBlur, setPrivacyBlur] = useState<boolean>(resolveInitialPrivacy);
-  const [version, setVersion] = useState<string>('');
-  const [authRequired, setAuthRequired] = useState<boolean>(true);
-  const [healthChecked, setHealthChecked] = useState<boolean>(false);
-  const [locked, setLocked] = useState<boolean>(true);
-  const [authError, setAuthError] = useState<string | undefined>(undefined);
-  const [connectionError, setConnectionError] = useState<string | null>(null);
-  const [initRetrySeq, setInitRetrySeq] = useState<number>(0);
-  const [hasToken, setHasToken] = useState<boolean>(Boolean(getStoredToken()));
+  const c = useAppController();
 
-  const [gateway, setGateway] = useState<GatewayInfo | null>(null);
-  const [secretBackend, setSecretBackend] = useState<string>('');
-  const [navCounts, setNavCounts] = useState<NavCounts>({});
-  const [driftedAgentsCount, setDriftedAgentsCount] = useState<number>(0);
-  const [dismissedDriftBanner, setDismissedDriftBanner] = useState<boolean>(false);
-  const [restartingGateway, setRestartingGateway] = useState<boolean>(false);
-
-  const [refreshSignal, setRefreshSignal] = useState<number>(0);
-  const [refreshing, setRefreshing] = useState<boolean>(false);
-  const [showSettings, setShowSettings] = useState<boolean>(false);
-
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const toastSeq = useRef(0);
-  const overviewLoadedRef = useRef(false);
-  const activeTabRef = useRef<NavTab>(tab);
-  activeTabRef.current = tab;
-
-  const setTab = useCallback((next: NavTab) => {
-    setTabState((prev) => {
-      if (prev !== next) setRefreshing(false);
-      return next;
-    });
-    const targetHash = `#/${next}`;
-    if (window.location.hash !== targetHash) {
-      window.location.hash = targetHash;
-    }
-  }, []);
-
-  useEffect(() => {
-    const onHashChange = () => {
-      const next = parseTabFromHash(window.location.hash, VALID_TABS, 'agent');
-      setTabState((prev) => {
-        if (prev !== next) setRefreshing(false);
-        return next;
-      });
-    };
-    window.addEventListener('hashchange', onHashChange);
-    return () => window.removeEventListener('hashchange', onHashChange);
-  }, []);
-
-  const dismissToast = useCallback((id: number) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
-  }, []);
-
-  const notify = useCallback(
-    (message: string, kind: 'ok' | 'danger' | 'info' = 'info') => {
-      const id = ++toastSeq.current;
-      setToasts((prev) => [...prev.slice(-3), { id, kind, message }]);
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 4200);
-    },
-    []
-  );
-
-  const applyOverview = useCallback((ov: OverviewResponse) => {
-    setGateway(ov.gateway);
-    setSecretBackend(ov.secret_backend);
-    setNavCounts((prev) => ({
-      ...prev,
-      agent: ov.wired_agents_count,
-      providers: ov.providers_count,
-      routing: ov.groups_count,
-    }));
-    const drifted = ov.drifted_agents_count ?? 0;
-    setDriftedAgentsCount(drifted);
-    if (drifted === 0) setDismissedDriftBanner(false);
-  }, []);
-
-  const loadAuxCounts = useCallback((signal?: AbortSignal) => {
-    api
-      .plugins(signal)
-      .then((list) => {
-        if (signal?.aborted) return;
-        setNavCounts((prev) => ({ ...prev, plugins: list.length }));
-      })
-      .catch(() => {
-        // ignore plugin count fetch failures
-      });
-    api
-      .clientKeys(signal)
-      .then((list) => {
-        if (signal?.aborted) return;
-        setNavCounts((prev) => ({ ...prev, gateway: list.length }));
-      })
-      .catch(() => {
-        // ignore client key count fetch failures
-      });
-    api
-      .quotaCards(signal)
-      .then((res) => {
-        if (signal?.aborted) return;
-        setNavCounts((prev) => ({ ...prev, quotas: res.cards.length }));
-      })
-      .catch(() => {
-        // ignore quota card count fetch failures
-      });
-  }, []);
-
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
-
-  useEffect(() => {
-    if (privacyBlur) {
-      document.documentElement.dataset.privacyBlur = 'on';
-    } else {
-      delete document.documentElement.dataset.privacyBlur;
-    }
-  }, [privacyBlur]);
-
-  const toggleTheme = useCallback(() => {
-    setTheme((prev) => {
-      const next = prev === 'dark' ? 'light' : 'dark';
-      try {
-        localStorage.setItem(THEME_KEY, next);
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  }, []);
-
-  const togglePrivacy = useCallback(() => {
-    setPrivacyBlur((prev) => {
-      const next = !prev;
-      try {
-        if (next) sessionStorage.setItem(PRIVACY_KEY, 'on');
-        else sessionStorage.removeItem(PRIVACY_KEY);
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  }, []);
-
-  const lockConsole = useCallback(() => {
-    setStoredToken(null);
-    setHasToken(false);
-    overviewLoadedRef.current = false;
-    setLocked(true);
-    setAuthError(undefined);
-    setShowSettings(false);
-  }, []);
-
-  useEffect(() => {
-    setUnauthorizedHandler(() => {
-      setHasToken(false);
-      overviewLoadedRef.current = false;
-      setLocked(true);
-      setAuthError('本地密钥无效或已过期，请重新解锁');
-    });
-    return () => setUnauthorizedHandler(null);
-  }, []);
-
-  useEffect(() => {
-    const ac = new AbortController();
-
-    async function init() {
-      let needAuth = true;
-      try {
-        const h = await api.health(ac.signal);
-        needAuth = Boolean(h.auth_required);
-        if (!ac.signal.aborted) {
-          setVersion(h.version || '');
-          setAuthRequired(needAuth);
-          setConnectionError(null);
-        }
-      } catch (err) {
-        if (ac.signal.aborted || isAbortError(err)) return;
-        if (err instanceof ApiError && err.status === 0) {
-          setConnectionError(err.message);
-          setHealthChecked(true);
-          return;
-        }
-        notify(err instanceof Error ? err.message : '无法读取 /api/health', 'danger');
-      }
-
-      if (ac.signal.aborted) return;
-
-      const token = getStoredToken();
-      if (!needAuth) {
-        try {
-          const ov = await api.overview(ac.signal);
-          if (!ac.signal.aborted) {
-            applyOverview(ov);
-            overviewLoadedRef.current = true;
-          }
-        } catch (err) {
-          if (ac.signal.aborted || isAbortError(err)) return;
-          if (err instanceof ApiError && err.status === 0) {
-            setConnectionError(err.message);
-            setHealthChecked(true);
-            return;
-          }
-        }
-        if (!ac.signal.aborted) {
-          loadAuxCounts(ac.signal);
-          setLocked(false);
-          setAuthError(undefined);
-          setConnectionError(null);
-        }
-      } else if (token) {
-        try {
-          const ov = await api.overview(ac.signal);
-          if (!ac.signal.aborted) {
-            applyOverview(ov);
-            overviewLoadedRef.current = true;
-            loadAuxCounts(ac.signal);
-            setHasToken(true);
-            setLocked(false);
-            setAuthError(undefined);
-            setConnectionError(null);
-          }
-        } catch (err) {
-          if (ac.signal.aborted || isAbortError(err)) return;
-          if (err instanceof ApiError && err.status === 0) {
-            setConnectionError(err.message);
-            setHealthChecked(true);
-            return;
-          }
-          overviewLoadedRef.current = false;
-          setLocked(true);
-          setHasToken(false);
-          setAuthError(
-            err instanceof Error ? err.message : '本地密钥验证失败，请重新解锁'
-          );
-        }
-      } else {
-        overviewLoadedRef.current = false;
-        setLocked(true);
-        setAuthError(undefined);
-        setConnectionError(null);
-      }
-
-      if (!ac.signal.aborted) {
-        setHealthChecked(true);
-      }
-    }
-
-    void init();
-    return () => {
-      ac.abort();
-    };
-  }, [applyOverview, loadAuxCounts, notify, initRetrySeq]);
-
-  useEffect(() => {
-    if (locked || connectionError) return;
-    if (refreshSignal === 0 && overviewLoadedRef.current) return;
-
-    const ac = new AbortController();
-    api
-      .overview(ac.signal)
-      .then((ov) => {
-        if (!ac.signal.aborted) {
-          applyOverview(ov);
-          overviewLoadedRef.current = true;
-        }
-      })
-      .catch(() => {
-        // ignore
-      });
-    loadAuxCounts(ac.signal);
-
-    return () => {
-      ac.abort();
-    };
-  }, [locked, connectionError, refreshSignal, applyOverview, loadAuxCounts]);
-
-  const handleRetryInit = useCallback(() => {
-    setConnectionError(null);
-    setHealthChecked(false);
-    setInitRetrySeq((v) => v + 1);
-  }, []);
-
-  const handleUnlock = useCallback(
-    async (token: string) => {
-      const trimmed = token.trim();
-      if (!trimmed) return;
-      setStoredToken(trimmed);
-      try {
-        const ov = await api.overview();
-        applyOverview(ov);
-        overviewLoadedRef.current = true;
-        loadAuxCounts();
-        setHasToken(true);
-        setLocked(false);
-        setAuthError(undefined);
-        setConnectionError(null);
-      } catch (err) {
-        if (!(err instanceof ApiError && err.status === 0)) {
-          setStoredToken(null);
-          setHasToken(false);
-        }
-        overviewLoadedRef.current = false;
-        throw err instanceof Error ? err : new Error('解锁失败');
-      }
-    },
-    [applyOverview, loadAuxCounts]
-  );
-
-  const handleSkipAuth = useCallback(() => {
-    overviewLoadedRef.current = false;
-    setLocked(false);
-    setAuthError(undefined);
-  }, []);
-
-  const handleRefresh = useCallback(() => {
-    setRefreshSignal((v) => v + 1);
-  }, []);
-
-  const handleBannerRestart = useCallback(async () => {
-    if (restartingGateway) return;
-    setRestartingGateway(true);
-    try {
-      await restartGatewayAndWait({ onStatus: notify });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '重启网关失败', 'danger');
-      setRestartingGateway(false);
-    }
-  }, [restartingGateway, notify]);
-
-  const refreshHandlers = useMemo(() => {
-    const map = {} as Record<NavTab, (busy: boolean) => void>;
-    for (const t of VALID_TABS) {
-      map[t] = (busy: boolean) => {
-        if (activeTabRef.current === t) {
-          setRefreshing(busy);
-        }
-      };
-    }
-    return map;
-  }, []);
-
-  const handleAgentCountChange = useCallback((count: number) => {
-    setNavCounts((prev) => (prev.agent === count ? prev : { ...prev, agent: count }));
-  }, []);
-
-  const handleDriftedCountChange = useCallback((count: number) => {
-    setDriftedAgentsCount(count);
-    if (count === 0) setDismissedDriftBanner(false);
-  }, []);
-
-  const handleProvidersCountChange = useCallback((count: number) => {
-    setNavCounts((prev) => (prev.providers === count ? prev : { ...prev, providers: count }));
-  }, []);
-
-  const handleRoutingCountChange = useCallback((count: number) => {
-    setNavCounts((prev) => (prev.routing === count ? prev : { ...prev, routing: count }));
-  }, []);
-
-  const handleClientKeysCountChange = useCallback((count: number) => {
-    setNavCounts((prev) => (prev.gateway === count ? prev : { ...prev, gateway: count }));
-  }, []);
-
-  const handleQuotasCountChange = useCallback((count: number) => {
-    setNavCounts((prev) => (prev.quotas === count ? prev : { ...prev, quotas: count }));
-  }, []);
-
-  const handlePluginsCountChange = useCallback((count: number) => {
-    setNavCounts((prev) => (prev.plugins === count ? prev : { ...prev, plugins: count }));
-  }, []);
-
-  const liveGatewayHost = gateway?.runtime_host || gateway?.host;
-  const liveGatewayPort = gateway?.runtime_port ?? gateway?.port;
-
-  const statusBanners = useMemo(
-    () =>
-      buildStatusBanners({
-        gateway,
-        liveGatewayHost,
-        liveGatewayPort,
-        restartingGateway,
-        onRestart: () => {
-          void handleBannerRestart();
-        },
-        driftedAgentsCount,
-        dismissedDriftBanner,
-        activeTab: tab,
-        onNavigateToAgents: () => setTab('agent'),
-        onDismissDrift: () => setDismissedDriftBanner(true),
-      }),
-    [
-      gateway,
-      liveGatewayHost,
-      liveGatewayPort,
-      restartingGateway,
-      handleBannerRestart,
-      driftedAgentsCount,
-      dismissedDriftBanner,
-      tab,
-      setTab,
-    ]
-  );
-
-  if (!healthChecked) {
+  if (!c.healthChecked || c.connectionError || c.locked) {
     return (
-      <div class="auth-gate">
-        <div class="auth-stage">
-          <PicaLogo size={56} class="auth-emblem" />
-          <div class="auth-meta mono">正在连接…</div>
-        </div>
-      </div>
-    );
-  }
-
-  if (connectionError) {
-    return (
-      <>
-        <div class="auth-gate">
-          <button
-            type="button"
-            class="auth-theme-toggle"
-            title={theme === 'dark' ? '浅色外观' : '深色外观'}
-            aria-label="切换外观"
-            onClick={toggleTheme}
-          >
-            {theme === 'dark' ? <SunIcon size={15} /> : <MoonIcon size={15} />}
-          </button>
-          <div class="auth-stage">
-            <PicaLogo size={64} class="auth-emblem" />
-            <h1 class="auth-title">pica</h1>
-            <div class="callout callout-danger auth-error" role="alert">
-              {connectionError}
-            </div>
-            <button type="button" class="btn btn-primary" onClick={handleRetryInit}>
-              重试
-            </button>
-          </div>
-        </div>
-        <ToastContainer items={toasts} onDismiss={dismissToast} />
-      </>
-    );
-  }
-
-  if (locked) {
-    return (
-      <>
-        <AuthGate
-          version={version}
-          gatewayAddress={gateway ? `${liveGatewayHost}:${liveGatewayPort}` : undefined}
-          error={authError}
-          theme={theme}
-          onToggleTheme={toggleTheme}
-          onSubmit={handleUnlock}
-          canSkipAuth={!authRequired}
-          onUseNoAuth={handleSkipAuth}
-        />
-        <ToastContainer items={toasts} onDismiss={dismissToast} />
-      </>
+      <ConnectionGate
+        healthChecked={c.healthChecked}
+        connectionError={c.connectionError}
+        locked={c.locked}
+        version={c.version}
+        gatewayAddress={
+          c.gateway ? `${c.liveGatewayHost}:${c.liveGatewayPort}` : undefined
+        }
+        authError={c.authError}
+        authRequired={c.authRequired}
+        theme={c.theme}
+        onToggleTheme={c.toggleTheme}
+        onRetryInit={c.handleRetryInit}
+        onUnlock={c.handleUnlock}
+        onSkipAuth={c.handleSkipAuth}
+        toasts={c.toasts}
+        onDismissToast={c.dismissToast}
+      />
     );
   }
 
   return (
     <div class="app-shell">
       <TopBar
-        active={tab}
-        onChange={setTab}
-        theme={theme}
-        onToggleTheme={toggleTheme}
-        privacyBlur={privacyBlur}
-        onTogglePrivacy={togglePrivacy}
-        onRefresh={handleRefresh}
-        refreshing={refreshing}
-        onOpenSettings={() => setShowSettings(true)}
-        gateway={gateway}
-        gatewayHost={liveGatewayHost}
-        gatewayPort={liveGatewayPort}
-        counts={navCounts}
-        onNotify={notify}
+        active={c.tab}
+        onChange={c.setTab}
+        theme={c.theme}
+        onToggleTheme={c.toggleTheme}
+        privacyBlur={c.privacyBlur}
+        onTogglePrivacy={c.togglePrivacy}
+        onRefresh={c.handleRefresh}
+        refreshing={c.refreshing}
+        onOpenSettings={() => c.setShowSettings(true)}
+        gateway={c.gateway}
+        gatewayHost={c.liveGatewayHost}
+        gatewayPort={c.liveGatewayPort}
+        counts={c.navCounts}
+        onNotify={c.notify}
       />
 
       <main class="workspace">
-        <StatusBannerStack items={statusBanners} />
+        <StatusBannerStack items={c.statusBanners} />
 
-        {tab === 'agent' && (
+        {c.tab === 'agent' && (
           <AgentsView
-            onNotify={notify}
-            refreshSignal={refreshSignal}
-            onRefreshingChange={refreshHandlers.agent}
-            onCountChange={handleAgentCountChange}
-            onDriftedCountChange={handleDriftedCountChange}
-            gatewayHost={liveGatewayHost}
-            gatewayPort={liveGatewayPort}
+            onNotify={c.notify}
+            refreshSignal={c.refreshSignal}
+            onRefreshingChange={c.refreshHandlers.agent}
+            onCountChange={c.handleAgentCountChange}
+            onDriftedCountChange={c.handleDriftedCountChange}
+            gatewayHost={c.liveGatewayHost}
+            gatewayPort={c.liveGatewayPort}
           />
         )}
-        {tab === 'providers' && (
+        {c.tab === 'providers' && (
           <ProvidersView
-            onNotify={notify}
-            refreshSignal={refreshSignal}
-            onRefreshingChange={refreshHandlers.providers}
-            onCountChange={handleProvidersCountChange}
+            onNotify={c.notify}
+            refreshSignal={c.refreshSignal}
+            onRefreshingChange={c.refreshHandlers.providers}
+            onCountChange={c.handleProvidersCountChange}
           />
         )}
-        {tab === 'routing' && (
+        {c.tab === 'routing' && (
           <RoutingView
-            onNotify={notify}
-            refreshSignal={refreshSignal}
-            onRefreshingChange={refreshHandlers.routing}
-            onCountChange={handleRoutingCountChange}
-            gatewayHost={liveGatewayHost}
-            gatewayPort={liveGatewayPort}
+            onNotify={c.notify}
+            refreshSignal={c.refreshSignal}
+            onRefreshingChange={c.refreshHandlers.routing}
+            onCountChange={c.handleRoutingCountChange}
+            gatewayHost={c.liveGatewayHost}
+            gatewayPort={c.liveGatewayPort}
           />
         )}
-        {tab === 'gateway' && (
+        {c.tab === 'gateway' && (
           <GatewayView
-            gateway={gateway}
-            secretBackend={secretBackend}
-            onGatewayUpdated={(info) => setGateway(info)}
-            onNotify={notify}
-            refreshSignal={refreshSignal}
-            onRefreshingChange={refreshHandlers.gateway}
-            onRefresh={handleRefresh}
-            onClientKeysCountChange={handleClientKeysCountChange}
+            gateway={c.gateway}
+            secretBackend={c.secretBackend}
+            onGatewayUpdated={(info) => c.setGateway(info)}
+            onNotify={c.notify}
+            refreshSignal={c.refreshSignal}
+            onRefreshingChange={c.refreshHandlers.gateway}
+            onRefresh={c.handleRefresh}
+            onClientKeysCountChange={c.handleClientKeysCountChange}
           />
         )}
-        {tab === 'quotas' && (
+        {c.tab === 'quotas' && (
           <QuotasView
-            onNotify={notify}
-            refreshSignal={refreshSignal}
-            onRefreshingChange={refreshHandlers.quotas}
-            onCountChange={handleQuotasCountChange}
+            onNotify={c.notify}
+            refreshSignal={c.refreshSignal}
+            onRefreshingChange={c.refreshHandlers.quotas}
+            onCountChange={c.handleQuotasCountChange}
           />
         )}
-        {tab === 'redact' && (
+        {c.tab === 'redact' && (
           <RedactView
-            onNotify={notify}
-            refreshSignal={refreshSignal}
-            onRefreshingChange={refreshHandlers.redact}
+            onNotify={c.notify}
+            refreshSignal={c.refreshSignal}
+            onRefreshingChange={c.refreshHandlers.redact}
           />
         )}
-        {tab === 'usage' && (
+        {c.tab === 'usage' && (
           <UsageView
-            onNotify={notify}
-            refreshSignal={refreshSignal}
-            onRefreshingChange={refreshHandlers.usage}
-            onOpenQuotas={() => setTab('quotas')}
+            onNotify={c.notify}
+            refreshSignal={c.refreshSignal}
+            onRefreshingChange={c.refreshHandlers.usage}
+            onOpenQuotas={() => c.setTab('quotas')}
           />
         )}
-        {tab === 'plugins' && (
+        {c.tab === 'plugins' && (
           <PluginsView
-            onNotify={notify}
-            refreshSignal={refreshSignal}
-            onRefreshingChange={refreshHandlers.plugins}
-            onCountChange={handlePluginsCountChange}
+            onNotify={c.notify}
+            refreshSignal={c.refreshSignal}
+            onRefreshingChange={c.refreshHandlers.plugins}
+            onCountChange={c.handlePluginsCountChange}
           />
         )}
-        {import.meta.env.DEV && tab === 'design' && (
+        {import.meta.env.DEV && c.tab === 'design' && (
           <DesignShowcase
-            theme={theme}
-            onToggleTheme={toggleTheme}
-            onNotify={notify}
+            theme={c.theme}
+            onToggleTheme={c.toggleTheme}
+            onNotify={c.notify}
           />
         )}
       </main>
 
-      {showSettings && (
+      {c.showSettings && (
         <SettingsModal
-          onClose={() => setShowSettings(false)}
-          onNotify={notify}
-          gateway={gateway}
-          secretBackend={secretBackend}
-          version={version}
-          hasToken={hasToken}
-          authRequired={authRequired}
-          onLock={lockConsole}
-          onGatewayUpdated={(info) => setGateway(info)}
-          onRefresh={handleRefresh}
-          onOpenGateway={() => setTab('gateway')}
+          onClose={() => c.setShowSettings(false)}
+          onNotify={c.notify}
+          gateway={c.gateway}
+          secretBackend={c.secretBackend}
+          version={c.version}
+          hasToken={c.hasToken}
+          authRequired={c.authRequired}
+          onLock={c.lockConsole}
+          onGatewayUpdated={(info) => c.setGateway(info)}
+          onRefresh={c.handleRefresh}
+          onOpenGateway={() => c.setTab('gateway')}
         />
       )}
 
-      <ToastContainer items={toasts} onDismiss={dismissToast} />
+      <ToastContainer items={c.toasts} onDismiss={c.dismissToast} />
     </div>
   );
 }

@@ -1,15 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, api } from '../../lib/api';
+import { useMountedRef } from '../../lib/hooks';
 import type {
   PluginAccountSummary,
   PluginAuthStatus,
   PluginLoginRequest,
   PluginProbeResponse,
 } from '../../lib/types';
-import { PluginAccountList, formatCheckinBadge } from './PluginAccountList';
+import { PluginAccountList } from './PluginAccountList';
 import styles from './plugins.module.css';
-
-export { formatCheckinBadge };
 
 export interface PluginAuthPanelProps {
   pluginId: string;
@@ -17,28 +16,20 @@ export interface PluginAuthPanelProps {
   onNotify?: (msg: string, kind?: 'ok' | 'danger' | 'info') => void;
 }
 
-function normalizeAuthStatus(
-  raw: PluginProbeResponse['auth_status'] | null | undefined
-): PluginAuthStatus | null {
+function normalizeAuthStatus(raw: PluginProbeResponse['auth_status'] | null | undefined): PluginAuthStatus | null {
   if (!raw) return null;
-  if (typeof raw === 'string') {
-    return { authenticated: true, details: raw };
-  }
-  return raw;
+  return typeof raw === 'string' ? { authenticated: true, details: raw } : raw;
 }
 
 function friendlyPluginError(pluginId: string, err: unknown): string {
   if (err instanceof ApiError) {
     const msg = err.message || '';
-    if (err.status === 404 || msg.toLowerCase().includes('not found')) {
+    const lower = msg.toLowerCase();
+    if (err.status === 404 || lower.includes('not found')) {
       return `未找到插件「${pluginId}」，请先在「插件」页注册并启用`;
     }
-    if (msg.toLowerCase().includes('disabled')) {
-      return `插件「${pluginId}」已停用，请先在「插件」页启用`;
-    }
-    if (msg.toLowerCase().includes('does not support interactive login')) {
-      return `插件「${pluginId}」不支持交互式登录`;
-    }
+    if (lower.includes('disabled')) return `插件「${pluginId}」已停用，请先在「插件」页启用`;
+    if (lower.includes('does not support interactive login')) return `插件「${pluginId}」不支持交互式登录`;
     return msg || `请求失败 (HTTP ${err.status})`;
   }
   return err instanceof Error ? err.message : '无法检查插件状态';
@@ -48,6 +39,27 @@ function manifestProviders(probe: PluginProbeResponse | null): string[] {
   const raw = probe?.manifest?.providers;
   if (!Array.isArray(raw)) return [];
   return raw.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+}
+
+function extractSafeHttpUrl(text: string | null | undefined): string | null {
+  const match = text?.match(/https?:\/\/[^\s)>"']+/i);
+  if (!match) return null;
+  try {
+    const u = new URL(match[0]);
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+function detectCredentialPrompt(details: string | null | undefined): 'api_key' | 'code' | null {
+  if (!details) return null;
+  const lower = details.toLowerCase();
+  if (lower.includes('api_key') || lower.includes('api key')) return 'api_key';
+  if (lower.includes('submit code') || lower.includes('provide code') || lower.includes('authorize at')) {
+    return 'code';
+  }
+  return null;
 }
 
 const FEEDBACK_TONE_CLASS: Record<'ok' | 'info' | 'danger', string> = {
@@ -67,11 +79,13 @@ export function PluginAuthPanel({
   const [probe, setProbe] = useState<PluginProbeResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedSite, setSelectedSite] = useState<string>(defaultSite || '');
-  const [feedback, setFeedback] = useState<{
-    tone: 'ok' | 'info' | 'danger';
-    text: string;
-  } | null>(null);
+  const [credExpanded, setCredExpanded] = useState(false);
+  const [credMode, setCredMode] = useState<'api_key' | 'code'>('api_key');
+  const [credValue, setCredValue] = useState('');
+  const [methodIndex, setMethodIndex] = useState('');
+  const [feedback, setFeedback] = useState<{ tone: 'ok' | 'info' | 'danger'; text: string } | null>(null);
 
+  const mountedRef = useMountedRef();
   const reqSeqRef = useRef(0);
 
   const runProbe = useCallback(async (targetId: string) => {
@@ -87,33 +101,34 @@ export function PluginAuthPanel({
     setError(null);
     try {
       const res = await api.probePlugin(id);
-      if (reqSeqRef.current !== seq) return;
+      if (!mountedRef.current || reqSeqRef.current !== seq) return;
       setProbe(res);
       setError(null);
     } catch (err) {
-      if (reqSeqRef.current !== seq) return;
+      if (!mountedRef.current || reqSeqRef.current !== seq) return;
       setProbe(null);
       setError(friendlyPluginError(id, err));
     } finally {
-      if (reqSeqRef.current === seq) {
-        setProbing(false);
-      }
+      if (mountedRef.current && reqSeqRef.current === seq) setProbing(false);
     }
-  }, []);
+  }, [mountedRef]);
 
   useEffect(() => {
+    reqSeqRef.current += 1;
     setFeedback(null);
+    setCredValue('');
+    setBusyAction(null);
+    setProbe(null);
+    setError(null);
+    setProbing(false);
     if (!trimmedId) {
-      reqSeqRef.current += 1;
-      setProbe(null);
-      setError(null);
-      setProbing(false);
       return;
     }
-    const timer = window.setTimeout(() => {
-      void runProbe(trimmedId);
-    }, 180);
-    return () => window.clearTimeout(timer);
+    const timer = window.setTimeout(() => void runProbe(trimmedId), 180);
+    return () => {
+      window.clearTimeout(timer);
+      reqSeqRef.current += 1;
+    };
   }, [trimmedId, runProbe]);
 
   const providers = useMemo(() => manifestProviders(probe), [probe]);
@@ -128,62 +143,62 @@ export function PluginAuthPanel({
     }
   }, [defaultSite, providers, selectedSite]);
 
-  async function runLoginAction(
-    actionKey: string,
-    payload?: PluginLoginRequest,
-    successHint?: string
-  ) {
+  async function runLoginAction(actionKey: string, payload?: PluginLoginRequest, successHint?: string) {
     if (!trimmedId || busyAction) return;
+    const targetId = trimmedId;
+    const seq = ++reqSeqRef.current;
+    setProbing(false);
     setBusyAction(actionKey);
     setFeedback(null);
     setError(null);
     try {
-      const res = await api.loginPlugin(trimmedId, payload);
-      setProbe({ manifest: res.manifest, auth_status: res.auth_status });
-      if (successHint) {
-        const text = res.auth_status.details
-          ? `${successHint} · ${res.auth_status.details}`
-          : successHint;
+      const res = await api.loginPlugin(targetId, payload);
+      if (!mountedRef.current || reqSeqRef.current !== seq) return;
+      const nextProbe: PluginProbeResponse = { manifest: res.manifest, auth_status: res.auth_status };
+      setProbe(nextProbe);
+
+      const promptHint = detectCredentialPrompt(res.auth_status.details);
+      if (!res.auth_status.authenticated && promptHint) {
+        setCredMode(promptHint);
+        setCredExpanded(true);
+      }
+
+      if (successHint && res.auth_status.authenticated) {
+        const text = res.auth_status.details ? `${successHint} · ${res.auth_status.details}` : successHint;
         setFeedback({ tone: 'ok', text });
         onNotify?.(text, 'ok');
       } else if (res.auth_status.authenticated) {
-        const label = res.auth_status.account_label
-          ? `已登录 · ${res.auth_status.account_label}`
-          : '插件账号已登录';
+        const label = res.auth_status.account_label ? `已登录 · ${res.auth_status.account_label}` : '插件账号已登录';
         setFeedback({ tone: 'ok', text: label });
+        setCredValue('');
         onNotify?.(label, 'ok');
       } else {
-        const msg =
-          res.auth_status.details || '未完成登录，请在浏览器完成授权后重试';
+        const msg = res.auth_status.details || '未完成登录，请在浏览器完成授权或输入凭证后重试';
         setFeedback({ tone: 'info', text: msg });
         onNotify?.(msg, 'info');
       }
     } catch (err) {
-      const msg = friendlyPluginError(trimmedId, err);
+      if (!mountedRef.current || reqSeqRef.current !== seq) return;
+      const msg = friendlyPluginError(targetId, err);
       setFeedback({ tone: 'danger', text: msg });
       onNotify?.(msg, 'danger');
     } finally {
-      setBusyAction(null);
+      if (mountedRef.current && reqSeqRef.current === seq) {
+        setBusyAction(null);
+      }
     }
   }
 
   const authStatus = normalizeAuthStatus(probe?.auth_status);
-  const accounts: PluginAccountSummary[] = Array.isArray(authStatus?.accounts)
-    ? authStatus.accounts
-    : [];
-  const supportsLogin =
-    probe?.manifest && typeof probe.manifest.supports_login === 'boolean'
-      ? probe.manifest.supports_login
-      : null;
+  const accounts: PluginAccountSummary[] = Array.isArray(authStatus?.accounts) ? authStatus.accounts : [];
+  const supportsLogin = probe?.manifest && typeof probe.manifest.supports_login === 'boolean' ? probe.manifest.supports_login : null;
   const supportsQuota = probe?.manifest?.supports_quota === true;
-  const pluginLabel =
-    (typeof probe?.manifest?.name === 'string' && probe.manifest.name.trim()) ||
-    trimmedId ||
-    '插件';
-
-  const isMultiAccountCapable =
-    Array.isArray(authStatus?.accounts) || providers.length > 1;
+  const pluginLabel = (typeof probe?.manifest?.name === 'string' && probe.manifest.name.trim()) || trimmedId || '插件';
+  const isMultiAccountCapable = Array.isArray(authStatus?.accounts) || providers.length > 1;
   const targetSite = selectedSite || providers[0] || undefined;
+  const authUrl = extractSafeHttpUrl(feedback?.text || authStatus?.details || undefined);
+  const promptKind = detectCredentialPrompt(feedback?.text || authStatus?.details || undefined);
+  const showInlineCredForm = credExpanded || Boolean(promptKind);
 
   const dotClass = !trimmedId
     ? 'status-dot muted'
@@ -211,8 +226,32 @@ export function PluginAuthPanel({
             ? `${pluginLabel} 尚未登录`
             : `等待检查「${trimmedId}」登录状态`;
 
-  const loginDisabled =
-    !trimmedId || Boolean(busyAction) || Boolean(error) || supportsLogin === false;
+  const loginDisabled = !trimmedId || Boolean(busyAction) || Boolean(error) || supportsLogin === false;
+
+  async function handleSubmitCredential() {
+    if (loginDisabled) return;
+    const trimmedCred = credValue.trim();
+    if (!trimmedCred) return;
+    const rawIdx = methodIndex.trim();
+    const parsedMethodIdx = rawIdx !== '' && Number.isInteger(Number(rawIdx)) ? Number(rawIdx) : undefined;
+    await runLoginAction(
+      'cred-login',
+      {
+        ...(credMode === 'api_key' ? { api_key: trimmedCred } : { code: trimmedCred }),
+        ...(parsedMethodIdx !== undefined ? { method_index: parsedMethodIdx } : {}),
+        ...(targetSite ? { site: targetSite } : {}),
+      },
+      '插件凭证已提交'
+    );
+  }
+
+  function handleCredKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      void handleSubmitCredential();
+    }
+  }
 
   return (
     <div class={styles.pluginAuthPanel}>
@@ -221,9 +260,7 @@ export function PluginAuthPanel({
           <span class={dotClass} />
           <div class={styles.pluginAuthStatusText}>
             <div class={styles.pluginAuthTitle}>{statusHeading}</div>
-            {!error && authStatus?.details && (
-              <div class={styles.pluginAuthDetail}>{authStatus.details}</div>
-            )}
+            {!error && authStatus?.details && <div class={styles.pluginAuthDetail}>{authStatus.details}</div>}
           </div>
         </div>
         <div class={styles.pluginAuthActions}>
@@ -233,9 +270,7 @@ export function PluginAuthPanel({
               value={targetSite || ''}
               disabled={loginDisabled}
               title="选择要添加账号的站点"
-              onChange={(e) =>
-                setSelectedSite((e.currentTarget as HTMLSelectElement).value)
-              }
+              onChange={(e) => setSelectedSite((e.currentTarget as HTMLSelectElement).value)}
             >
               {providers.map((site) => (
                 <option key={site} value={site}>
@@ -246,49 +281,52 @@ export function PluginAuthPanel({
           )}
           <button
             type="button"
-            class={
-              authStatus?.authenticated
-                ? 'btn btn-sm'
-                : 'btn btn-primary btn-sm'
-            }
+            class={authStatus?.authenticated ? 'btn btn-sm' : 'btn btn-primary btn-sm'}
             disabled={loginDisabled}
             title={
               supportsLogin === false
                 ? '该插件不支持交互式登录'
                 : authStatus?.authenticated && isMultiAccountCapable
                   ? '拉起浏览器 OAuth 追加新账号（同一账号会自动刷新并去重）'
-                  : '调用插件官方登录流程（未登录时会自动打开浏览器完成 OAuth 授权）'
+                  : '调用插件登录流程（OAuth 授权或探测可用登录方式）'
             }
             onClick={() =>
               void runLoginAction(
                 'login',
                 authStatus?.authenticated && isMultiAccountCapable
                   ? { mode: 'add', ...(targetSite ? { site: targetSite } : {}) }
-                  : undefined
+                  : targetSite
+                    ? { site: targetSite }
+                    : undefined
               )
             }
           >
             {busyAction === 'login'
-              ? '登录中（请在浏览器完成授权）…'
+              ? '登录中…'
               : supportsLogin === false
                 ? '不支持交互登录'
                 : authStatus?.authenticated && isMultiAccountCapable
                   ? '+ 添加账号'
                   : '登录插件账号'}
           </button>
+          {supportsLogin !== false && (
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={loginDisabled}
+              onClick={() => setCredExpanded((v) => !v)}
+              title="手动提交 API Key 或 OAuth 授权码（适用于 OpenCode Bridge 等插件）"
+            >
+              {showInlineCredForm ? '收起凭证' : 'API Key / 授权码'}
+            </button>
+          )}
           {isMultiAccountCapable && authStatus?.authenticated && supportsQuota && (
             <button
               type="button"
               class="btn btn-sm"
               disabled={loginDisabled}
               title="对所有已登录账号立即执行每日签到"
-              onClick={() =>
-                void runLoginAction(
-                  'checkin',
-                  { action: 'checkin', site: 'both', force: true },
-                  '签到已完成'
-                )
-              }
+              onClick={() => void runLoginAction('checkin', { action: 'checkin', site: 'both', force: true }, '签到已完成')}
             >
               {busyAction === 'checkin' ? '签到中…' : '立即签到'}
             </button>
@@ -304,24 +342,74 @@ export function PluginAuthPanel({
         </div>
       </div>
 
-      <PluginAccountList
-        accounts={accounts}
-        busy={Boolean(busyAction)}
-        onAction={runLoginAction}
-      />
+      {showInlineCredForm && supportsLogin !== false && (
+        <div class={styles.pluginCredForm}>
+          <div class={styles.pluginCredRow}>
+            <div class="seg-group">
+              <button
+                type="button"
+                class={credMode === 'api_key' ? 'seg-btn active' : 'seg-btn'}
+                onClick={() => setCredMode('api_key')}
+              >
+                API Key
+              </button>
+              <button
+                type="button"
+                class={credMode === 'code' ? 'seg-btn active' : 'seg-btn'}
+                onClick={() => setCredMode('code')}
+              >
+                OAuth Code
+              </button>
+            </div>
+            <input
+              type="number"
+              min={0}
+              class={`input mono ${styles.pluginMethodInput}`}
+              value={methodIndex}
+              placeholder="method #0"
+              title="可选：auth.methods 索引（默认 0）"
+              onInput={(e) => setMethodIndex((e.currentTarget as HTMLInputElement).value)}
+              onKeyDown={handleCredKeyDown}
+            />
+            <input
+              type={credMode === 'api_key' ? 'password' : 'text'}
+              class={`input mono privacy-sensitive ${styles.pluginCredInput}`}
+              value={credValue}
+              placeholder={credMode === 'api_key' ? '输入上游 API Key…' : '粘贴 OAuth 授权码 (code)…'}
+              autoComplete="off"
+              onInput={(e) => setCredValue((e.currentTarget as HTMLInputElement).value)}
+              onKeyDown={handleCredKeyDown}
+            />
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              disabled={loginDisabled || !credValue.trim()}
+              onClick={() => void handleSubmitCredential()}
+            >
+              {busyAction === 'cred-login' ? '提交中…' : '提交登录'}
+            </button>
+          </div>
+          {authUrl && (
+            <div class={styles.pluginAuthUrlRow}>
+              <span class="tiny-text">授权链接：</span>
+              <a href={authUrl} target="_blank" rel="noopener noreferrer" class="mono tiny-text">
+                {authUrl}
+              </a>
+            </div>
+          )}
+        </div>
+      )}
+
+      <PluginAccountList accounts={accounts} busy={Boolean(busyAction)} onAction={runLoginAction} />
 
       <div class={styles.pluginAuthHint}>
         {authStatus?.authenticated
-          ? '此供应商通过插件官方 OAuth 登录鉴权，支持每站点添加多个账号、聚合额度并自动每日签到，无需填写 API Key。'
-          : '此供应商通过插件官方 OAuth 登录鉴权，不是填写 API Key。点击「登录插件账号」将拉起浏览器完成登录。'}
+          ? '此插件通过隔离进程管理鉴权凭证（0600 保护），支持刷新状态或追加凭证。'
+          : '支持浏览器 OAuth 登录、API Key 或 OAuth 授权码（OpenCode Bridge）鉴权，凭证安全存储于本地隔离目录。'}
       </div>
 
       {feedback && (
-        <div
-          class={[styles.pluginAuthFeedback, FEEDBACK_TONE_CLASS[feedback.tone]]
-            .filter(Boolean)
-            .join(' ')}
-        >
+        <div class={[styles.pluginAuthFeedback, FEEDBACK_TONE_CLASS[feedback.tone]].filter(Boolean).join(' ')}>
           {feedback.text}
         </div>
       )}

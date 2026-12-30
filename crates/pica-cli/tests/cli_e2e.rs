@@ -2959,3 +2959,448 @@ async fn provider_test_forwards_extra_query_params_via_shared_probe() {
         "expected extra_query_params in request line, got: {first_line}"
     );
 }
+
+#[tokio::test]
+async fn provider_fetch_models_and_test_multi_key_failover() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop);
+
+    let handle = std::thread::spawn(move || {
+        while !stop_clone.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    let resp = if req.contains("authorization: bearer sk-good-cli-2") {
+                        let body = r#"{"object":"list","data":[{"id":"gpt-4o"},{"id":"gpt-4o-mini"}]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        let body = r#"{"error":{"message":"invalid api key"}}"#;
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let sandbox = sandbox_with_closed_port();
+    let base = format!("http://127.0.0.1:{}/v1", addr.port());
+
+    sandbox.run_ok(&[
+        "provider",
+        "add",
+        "multi-cli",
+        "--base-url",
+        &base,
+        "--protocol",
+        "openai_chat",
+        "--key",
+        "sk-bad-cli-1",
+    ]);
+    sandbox.run_ok(&[
+        "provider",
+        "key",
+        "add",
+        "multi-cli",
+        "--key-ref",
+        "provider:multi-cli:k2",
+        "--api-key",
+        "sk-good-cli-2",
+    ]);
+
+    let fetch_out = sandbox.run_ok(&["provider", "fetch-models", "multi-cli"]);
+    assert!(fetch_out.contains("Fetched 2 model(s)"), "{fetch_out}");
+
+    let test_out = sandbox.run_ok(&["provider", "test", "multi-cli"]);
+    assert!(test_out.contains("OK:"), "{test_out}");
+    assert!(test_out.contains("key_ref=provider:multi-cli:k2"), "{test_out}");
+
+    let explicit_fail = sandbox.run(&[
+        "provider",
+        "test",
+        "multi-cli",
+        "--key-ref",
+        "provider:multi-cli:default",
+    ]);
+    assert!(
+        !explicit_fail.status.success(),
+        "explicit --key-ref to bad key must still fail"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(addr);
+    let _ = handle.join();
+}
+
+#[tokio::test]
+async fn config_export_and_import_cli_redacted_and_validated() {
+    let sandbox = sandbox_with_closed_port();
+    let raw_secret = "sk-cli-config-secret-1234567890abcdef";
+    sandbox.run_ok(&[
+        "provider",
+        "add",
+        "openai",
+        "--base-url",
+        "https://api.openai.com/v1",
+        "--key",
+        raw_secret,
+    ]);
+
+    let export_path = sandbox._tmp.path().join("backup.json");
+    let export_out = sandbox.run_ok(&[
+        "config",
+        "export",
+        "-o",
+        export_path.to_str().expect("utf8"),
+    ]);
+    assert!(export_out.contains("Exported redacted configuration"), "{export_out}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&export_path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let exported_raw = std::fs::read_to_string(&export_path).expect("read export");
+    assert!(!exported_raw.contains(raw_secret));
+    let mut exported_json: Value = serde_json::from_str(&exported_raw).expect("parse export");
+    assert_eq!(exported_json["version"], 1);
+
+    // Tampered import containing non-integer or unsupported version must be rejected.
+    for bad_ver in [
+        serde_json::json!("2"),
+        serde_json::json!("1"),
+        serde_json::json!(true),
+        serde_json::json!(1.5),
+        serde_json::Value::Null,
+    ] {
+        let bad_ver_path = sandbox._tmp.path().join("bad-ver-backup.json");
+        let mut bad_ver_json = exported_json.clone();
+        bad_ver_json["version"] = bad_ver.clone();
+        std::fs::write(
+            &bad_ver_path,
+            serde_json::to_string_pretty(&bad_ver_json).unwrap(),
+        )
+        .expect("write bad ver");
+        let bad_ver_import = sandbox.run(&["config", "import", bad_ver_path.to_str().expect("utf8")]);
+        assert!(
+            !bad_ver_import.status.success(),
+            "non-integer/unsupported version {bad_ver} import must fail"
+        );
+    }
+
+    // Tampered import containing raw secret must be rejected.
+    let bad_path = sandbox._tmp.path().join("bad-backup.json");
+    let mut bad_json = exported_json.clone();
+    bad_json["config"]["providers"][0]["key_refs"] =
+        serde_json::json!(["sk-ant-api03-raw-injected-secret-123456"]);
+    std::fs::write(&bad_path, serde_json::to_string_pretty(&bad_json).unwrap()).expect("write bad");
+    let bad_import = sandbox.run(&["config", "import", bad_path.to_str().expect("utf8")]);
+    assert!(!bad_import.status.success(), "raw secret import must fail");
+
+    // Valid modified import updates config cleanly.
+    exported_json["config"]["providers"][0]["name"] = serde_json::json!("Restored OpenAI");
+    let good_path = sandbox._tmp.path().join("good-backup.json");
+    std::fs::write(&good_path, serde_json::to_string_pretty(&exported_json).unwrap())
+        .expect("write good");
+    let import_out = sandbox.run_ok(&["config", "import", good_path.to_str().expect("utf8")]);
+    assert!(import_out.contains("Imported configuration"), "{import_out}");
+    assert_eq!(
+        sandbox
+            .read_config()
+            .find_provider("openai")
+            .expect("openai")
+            .name,
+        "Restored OpenAI"
+    );
+
+    // Reject empty `{}`, unrelated `package.json`, malformed envelopes, and `schema_version != 1`.
+    for (label, payload) in [
+        ("empty-obj", serde_json::json!({})),
+        (
+            "package-json",
+            serde_json::json!({"name": "app", "version": "2.0.0"}),
+        ),
+        ("missing-version", serde_json::json!({"config": {}})),
+        ("empty-config-inner", serde_json::json!({"version": 1, "config": {}})),
+        ("bad-schema-version", {
+            let mut v2 = exported_json.clone();
+            v2["config"]["schema_version"] = serde_json::json!(2);
+            v2
+        }),
+    ] {
+        let p = sandbox._tmp.path().join(format!("reject-{label}.json"));
+        std::fs::write(&p, serde_json::to_string_pretty(&payload).unwrap()).expect("write bad");
+        let res = sandbox.run(&["config", "import", p.to_str().expect("utf8")]);
+        assert!(
+            !res.status.success(),
+            "config import must reject {label}: stdout={} stderr={}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    // Proxy credentials are stripped on export, re-import cleanly, and raw proxy passwords are rejected on import.
+    sandbox.write_config(|cfg| {
+        cfg.gateway.default_proxy = Some("http://gwuser:GwProxyPass99@127.0.0.1:7890".to_string());
+        if let Some(p) = cfg.find_provider_mut("openai") {
+            p.proxy = Some("http://leguser:LegProxyPass88@127.0.0.1:7891".to_string());
+            p.proxy_mode = pica_core::ProxyMode::Custom {
+                url: "http://provuser:ProvProxyPass77@127.0.0.1:7892".to_string(),
+            };
+            if let Some(k) = p.keys.first_mut() {
+                k.proxy_mode = pica_core::ProxyMode::Custom {
+                    url: "socks5h://keyuser:KeyProxyPass66@127.0.0.1:1080".to_string(),
+                };
+            }
+        }
+    });
+
+    let proxy_export_path = sandbox._tmp.path().join("proxy-backup.json");
+    sandbox.run_ok(&[
+        "config",
+        "export",
+        "-o",
+        proxy_export_path.to_str().expect("utf8"),
+    ]);
+    let proxy_export_raw = std::fs::read_to_string(&proxy_export_path).expect("read proxy export");
+    for secret in [
+        "GwProxyPass99",
+        "LegProxyPass88",
+        "ProvProxyPass77",
+        "KeyProxyPass66",
+    ] {
+        assert!(
+            !proxy_export_raw.contains(secret),
+            "exported config must strip proxy password '{secret}'"
+        );
+    }
+    assert!(proxy_export_raw.contains("http://127.0.0.1:7890"));
+    assert!(proxy_export_raw.contains("socks5h://127.0.0.1:1080"));
+
+    // Stripped export re-imports cleanly.
+    sandbox.run_ok(&[
+        "config",
+        "import",
+        proxy_export_path.to_str().expect("utf8"),
+    ]);
+    assert_eq!(
+        sandbox.read_config().gateway.default_proxy.as_deref(),
+        Some("http://127.0.0.1:7890")
+    );
+
+    // Import containing an embedded proxy password must be rejected.
+    let mut bad_proxy_json: Value = serde_json::from_str(&proxy_export_raw).expect("parse");
+    bad_proxy_json["config"]["gateway"]["default_proxy"] =
+        serde_json::json!("http://alice:InjectedProxyPass123@127.0.0.1:7890");
+    let bad_proxy_path = sandbox._tmp.path().join("bad-proxy-import.json");
+    std::fs::write(
+        &bad_proxy_path,
+        serde_json::to_string_pretty(&bad_proxy_json).unwrap(),
+    )
+    .expect("write bad proxy");
+    let bad_proxy_res = sandbox.run(&["config", "import", bad_proxy_path.to_str().expect("utf8")]);
+    assert!(
+        !bad_proxy_res.status.success(),
+        "config import must reject URL with embedded proxy password"
+    );
+}
+
+#[tokio::test]
+async fn plugin_login_forwards_optional_auth_params() {
+    let sandbox = sandbox_with_closed_port();
+    let captured_path = sandbox._tmp.path().join("login-rpc.ndjson");
+    let script_path = sandbox._tmp.path().join("login-params-plugin.sh");
+    let script = format!(
+        r#"#!/bin/sh
+IFS= read -r line
+printf '%s\n' "$line" >> '{}'
+id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '{{"jsonrpc":"2.0","id":%s,"result":{{"authenticated":true,"account_label":"ok-user","details":"logged in"}}}}\n' "$id"
+"#,
+        captured_path.display()
+    );
+    write_executable(&script_path, &script);
+
+    sandbox.run_ok(&[
+        "plugin",
+        "add",
+        "login-plug",
+        script_path.to_str().expect("utf8"),
+        "--enable",
+    ]);
+
+    sandbox.run_ok(&[
+        "plugin",
+        "login",
+        "login-plug",
+        "--api-key",
+        "oc-key-123",
+        "--code",
+        "oauth-code-456",
+        "--method-index",
+        "1",
+        "--site",
+        "us-west",
+    ]);
+
+    sandbox.run_ok(&["plugin", "login", "login-plug"]);
+
+    let captured = std::fs::read_to_string(&captured_path).expect("captured");
+    let mut lines = captured.lines();
+    let rpc1: Value = serde_json::from_str(lines.next().expect("line 1")).expect("rpc1");
+    assert_eq!(rpc1["method"], "auth.login");
+    assert_eq!(rpc1["params"]["api_key"], "oc-key-123");
+    assert_eq!(rpc1["params"]["code"], "oauth-code-456");
+    assert_eq!(rpc1["params"]["method_index"], 1);
+    assert_eq!(rpc1["params"]["site"], "us-west");
+
+    let rpc2: Value = serde_json::from_str(lines.next().expect("line 2")).expect("rpc2");
+    assert_eq!(rpc2["method"], "auth.login");
+    assert!(rpc2.get("params").is_none() || rpc2["params"].is_null());
+}
+
+#[tokio::test]
+async fn plugin_login_preserves_two_step_pkce_state_via_running_daemon() {
+    let node_ok = std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            s.trim()
+                .trim_start_matches('v')
+                .split('.')
+                .next()
+                .and_then(|m| m.parse::<u32>().ok())
+                .map(|major| major >= 20)
+        })
+        .unwrap_or(false);
+    if !node_ok {
+        return;
+    }
+
+    let bridge_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../bridges/pica-opencode-bridge/bin/pica-opencode-bridge.mjs")
+        .canonicalize()
+        .expect("bridge bin exists");
+
+    let sandbox = CliSandbox::new();
+    let port = reserve_free_port();
+    sandbox.write_config(|cfg| {
+        cfg.gateway.host = "127.0.0.1".to_string();
+        cfg.gateway.port = port;
+    });
+
+    let pkce_plugin = sandbox._tmp.path().join("pkce-cli-plugin.mjs");
+    std::fs::write(
+        &pkce_plugin,
+        r#"import crypto from 'node:crypto';
+export default async function PkceCliPlugin() {
+  return {
+    auth: {
+      provider: 'pkce-cli',
+      methods: [{
+        type: 'oauth',
+        label: 'PKCE Check',
+        async authorize() {
+          const verifier = crypto.randomBytes(12).toString('hex');
+          return {
+            url: 'https://auth.example/authorize?state=' + verifier,
+            instructions: 'Submit verifier as code',
+            method: 'code',
+            async callback(code) {
+              if (code === verifier) {
+                return {
+                  type: 'success',
+                  access: 'tok_' + verifier,
+                  refresh: 'ref_' + verifier,
+                  expires: Date.now() + 3600000,
+                };
+              }
+              return { type: 'failed', error: 'PKCE verifier mismatch' };
+            },
+          };
+        },
+      }],
+      async loader() { return {}; },
+    },
+  };
+}
+"#,
+    )
+    .expect("write pkce plugin");
+
+    let mut serve_child = sandbox.spawn_pica(&["serve"], &[]);
+    assert!(
+        wait_for_health(port).await,
+        "pica serve did not become healthy on port {port}"
+    );
+
+    // Ensure local-key exists and register plugin (notifies running daemon to reload).
+    let _ = sandbox.run_ok(&["key", "local"]);
+    sandbox.run_ok(&[
+        "plugin",
+        "add",
+        "pkce-cli",
+        bridge_bin.to_str().expect("utf8"),
+        "--arg",
+        "--plugin",
+        "--arg",
+        pkce_plugin.to_str().expect("utf8"),
+        "--providers",
+        "pkce-cli",
+        "--enable",
+    ]);
+
+    let probe_out = sandbox.run_ok(&["plugin", "probe", "pkce-cli"]);
+    assert!(
+        probe_out.contains("quota=false, login=true, http_fetch=true"),
+        "{probe_out}"
+    );
+    assert!(probe_out.contains("[0] PKCE Check (oauth)"), "{probe_out}");
+
+    // Step 1: start OAuth code flow via CLI (routed to running daemon's pooled subprocess).
+    let step1_out = sandbox.run_ok(&["plugin", "login", "pkce-cli"]);
+    assert!(step1_out.contains("authenticated: false"), "{step1_out}");
+    let verifier = step1_out
+        .split("state=")
+        .nth(1)
+        .and_then(|s| s.split(|c: char| !c.is_ascii_hexdigit()).next())
+        .filter(|s| !s.is_empty())
+        .expect("extract state verifier from step1 output")
+        .to_string();
+
+    // Step 2: submit code via a separate CLI invocation -> must match the live PKCE verifier!
+    let step2_out = sandbox.run_ok(&["plugin", "login", "pkce-cli", "--code", &verifier]);
+    assert!(step2_out.contains("authenticated: true"), "{step2_out}");
+
+    let _ = serve_child.kill();
+    let _ = serve_child.wait();
+}
