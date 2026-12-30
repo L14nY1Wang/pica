@@ -602,6 +602,8 @@ export interface PluginEntry {
   enabled: boolean;
   providers: string[];
   args: string[];
+  version?: string | null;
+  description?: string | null;
 }
 
 export interface PluginAccountQuota {

@@ -100,10 +100,80 @@ pub(crate) fn spawn_plugin_warmup(state: Arc<GatewayState>, entry: PluginEntry) 
     });
 }
 
+#[derive(Debug, Serialize)]
+pub struct PluginListItem {
+    #[serde(flatten)]
+    pub entry: PluginEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+const MAX_PACKAGE_JSON_BYTES: u64 = 64 * 1024;
+
+/// Reads `version` and `description` from a plugin's adjacent `package.json`
+/// (`<exe_dir>/package.json` or `<exe_dir>/../package.json`), returning `(None, None)` if absent.
+fn read_plugin_package_meta(executable: &str) -> (Option<String>, Option<String>) {
+    let exe_path = PathBuf::from(executable.trim());
+    let Some(parent) = exe_path.parent() else {
+        return (None, None);
+    };
+    let mut candidates = vec![parent.join("package.json")];
+    if let Some(grandparent) = parent.parent() {
+        candidates.push(grandparent.join("package.json"));
+    }
+    for cand in candidates {
+        let Ok(meta) = std::fs::metadata(&cand) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_PACKAGE_JSON_BYTES {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&cand) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let version = val
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let description = val
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if version.is_some() || description.is_some() {
+            return (version, description);
+        }
+    }
+    (None, None)
+}
+
 /// `GET /api/plugins`
-pub async fn list_plugins(State(state): State<Arc<GatewayState>>) -> Json<Vec<PluginEntry>> {
+pub async fn list_plugins(State(state): State<Arc<GatewayState>>) -> Json<Vec<PluginListItem>> {
     let plugins = state.config_snapshot().plugins.clone();
-    Json(plugins)
+    let items = tokio::task::spawn_blocking(move || {
+        plugins
+            .into_iter()
+            .map(|entry| {
+                let (version, description) = read_plugin_package_meta(&entry.executable);
+                PluginListItem {
+                    entry,
+                    version,
+                    description,
+                }
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    Json(items)
 }
 
 /// `POST /api/plugins`
