@@ -19,5 +19,8 @@ hosting = "github"
 github-build-setup = "../build-setup.yml"
 # Validate the release plan on pull requests without publishing
 pr-run-mode = "plan"
+# Avoid cargo-dist workspace-inherited `../../LICENSE` copy bug; explicitly include root docs
+auto-includes = false
+include = ["README.md", "LICENSE"]
 # Whether to install an updater program
 install-updater = false
