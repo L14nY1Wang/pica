@@ -46,41 +46,66 @@ export function validateLocalPluginPath(rawPath, cwd = process.cwd()) {
   return resolved;
 }
 
-function extractHooksFromModule(mod) {
+function collectPluginCandidates(mod, pluginPath) {
   if (!mod || typeof mod !== 'object') {
     throw new Error('Loaded module did not export an OpenCode plugin');
   }
 
+  // Explicitly detect OpenCode v2 `Plugin.define({ id, setup })` exports before
+  // scanning named exports so helper functions (e.g. URL normalizers) are never
+  // accidentally invoked as plugin factories.
+  if (
+    mod.default &&
+    typeof mod.default === 'object' &&
+    !mod.default.auth &&
+    typeof mod.default.setup === 'function'
+  ) {
+    throw new Error(
+      `Plugin '${pluginPath}' uses the OpenCode v2 Plugin.define() / setup() API, which is not supported; only v1 @opencode-ai/plugin Provider auth hooks are supported`
+    );
+  }
+
   // Case 1: default export is a plugin factory or hooks object
   if (typeof mod.default === 'function') {
-    return { kind: 'factory', fn: mod.default };
+    return [{ kind: 'factory', name: 'default', fn: mod.default }];
   }
   if (mod.default && typeof mod.default === 'object') {
     if (mod.default.auth) {
-      return { kind: 'hooks', hooks: mod.default };
+      return [{ kind: 'hooks', name: 'default', hooks: mod.default }];
     }
     if (typeof mod.default.default === 'function') {
-      return { kind: 'factory', fn: mod.default.default };
+      return [{ kind: 'factory', name: 'default.default', fn: mod.default.default }];
     }
   }
 
   // Case 2: named `auth` hook exported directly
   if (mod.auth && typeof mod.auth === 'object') {
-    return { kind: 'hooks', hooks: { auth: mod.auth } };
+    return [{ kind: 'hooks', name: 'auth', hooks: { auth: mod.auth } }];
   }
 
-  // Case 3: first named function export (OpenCode convention: `export const MyPlugin = async (ctx) => ({ auth })`)
+  // Case 3: named exports (OpenCode convention: `export const MyPlugin = async (ctx) => ({ auth })`)
+  // Prioritize direct hooks objects, then `*Plugin` factories, then other named functions.
+  const hookObjects = [];
+  const pluginFactories = [];
+  const otherFactories = [];
   for (const [name, value] of Object.entries(mod)) {
     if (name === 'default') continue;
-    if (typeof value === 'function') {
-      return { kind: 'factory', fn: value };
-    }
     if (value && typeof value === 'object' && value.auth) {
-      return { kind: 'hooks', hooks: value };
+      hookObjects.push({ kind: 'hooks', name, hooks: value });
+    } else if (typeof value === 'function') {
+      if (/plugin/i.test(name)) {
+        pluginFactories.push({ kind: 'factory', name, fn: value });
+      } else {
+        otherFactories.push({ kind: 'factory', name, fn: value });
+      }
     }
   }
 
-  throw new Error('OpenCode plugin module does not export a plugin factory or auth hook');
+  const candidates = [...hookObjects, ...pluginFactories, ...otherFactories];
+  if (candidates.length === 0) {
+    throw new Error('OpenCode plugin module does not export a plugin factory or auth hook');
+  }
+  return candidates;
 }
 
 function formatOAuthPrompt(authRes, needsCode) {
@@ -122,28 +147,52 @@ export class OpenCodeAuthAdapter {
 
     const modUrl = pathToFileURL(this.pluginPath).href;
     const mod = await import(modUrl);
-    const extracted = extractHooksFromModule(mod);
+    const candidates = collectPluginCandidates(mod, this.pluginPath);
 
-    let hooks;
-    if (extracted.kind === 'factory') {
-      const ctx = {
-        directory: this.cwd,
-        worktree: this.cwd,
-        project: { id: 'pica-opencode-bridge', worktree: this.cwd },
-        client: {
-          auth: {
-            set: async (input) => {
-              const targetProvider = input?.path?.id || this.authProvider || this.providerOverride;
-              if (targetProvider && input?.body) {
-                this.authStore.setAuth(targetProvider, input.body);
-              }
-            },
+    const ctx = {
+      directory: this.cwd,
+      worktree: this.cwd,
+      project: { id: 'pica-opencode-bridge', worktree: this.cwd },
+      client: {
+        auth: {
+          set: async (input) => {
+            const targetProvider = input?.path?.id || this.authProvider || this.providerOverride;
+            if (targetProvider && input?.body) {
+              this.authStore.setAuth(targetProvider, input.body);
+            }
           },
         },
-      };
-      hooks = await extracted.fn(ctx);
-    } else {
-      hooks = extracted.hooks;
+      },
+    };
+
+    let hooks = null;
+    let lastFactoryError = null;
+    for (const candidate of candidates) {
+      if (candidate.kind === 'hooks') {
+        hooks = candidate.hooks;
+        break;
+      }
+      try {
+        const res = await candidate.fn(ctx);
+        if (res && typeof res === 'object' && res.auth && typeof res.auth === 'object') {
+          hooks = res;
+          break;
+        }
+        // Keep the first non-null result for accurate diagnostics if none provide `auth`.
+        if (!hooks && res && typeof res === 'object') {
+          hooks = res;
+        }
+      } catch (err) {
+        lastFactoryError = err;
+        // If this was the sole or default candidate, propagate its error directly.
+        if (candidates.length === 1 || candidate.name === 'default') {
+          throw err;
+        }
+      }
+    }
+
+    if (!hooks && lastFactoryError) {
+      throw lastFactoryError;
     }
 
     if (!hooks || typeof hooks !== 'object' || !hooks.auth || typeof hooks.auth !== 'object') {
@@ -193,6 +242,17 @@ export class OpenCodeAuthAdapter {
     return scrubSecrets(text, extractSecretsFromAuth(record));
   }
 
+  #formatMethodsSummary() {
+    const methods = Array.isArray(this.authHook?.methods) ? this.authHook.methods : [];
+    if (methods.length === 0) return '';
+    const items = methods.map((m, idx) => {
+      const label = m?.label ? String(m.label) : m?.type ? String(m.type) : 'method';
+      const type = m?.type ? String(m.type) : 'unknown';
+      return `[${idx}] ${label} (${type})`;
+    });
+    return ` (methods: ${items.join(', ')})`;
+  }
+
   async getAuthStatus() {
     await this.init();
     const record = await this.getAuth();
@@ -200,7 +260,7 @@ export class OpenCodeAuthAdapter {
       return {
         authenticated: false,
         account_label: null,
-        details: `Not authenticated for provider '${this.authProvider}'`,
+        details: `Not authenticated for provider '${this.authProvider}'${this.#formatMethodsSummary()}`,
       };
     }
 
@@ -252,8 +312,21 @@ export class OpenCodeAuthAdapter {
       throw new Error(`Plugin '${this.authProvider}' does not declare any auth.methods`);
     }
 
-    const methodIndex =
-      params && Number.isInteger(params.method_index) ? params.method_index : 0;
+    let methodIndex;
+    if (params && Number.isInteger(params.method_index)) {
+      methodIndex = params.method_index;
+    } else if (typeof params?.api_key === 'string' && params.api_key.trim()) {
+      const apiIdx = methods.findIndex((m) => m?.type === 'api');
+      methodIndex = apiIdx >= 0 ? apiIdx : 0;
+    } else if (
+      typeof params?.code === 'string' &&
+      params.code.trim() &&
+      this.pendingOAuth.size === 1
+    ) {
+      methodIndex = this.pendingOAuth.keys().next().value;
+    } else {
+      methodIndex = 0;
+    }
     if (methodIndex < 0 || methodIndex >= methods.length) {
       throw new Error(
         `Invalid method_index ${methodIndex}; plugin declares ${methods.length} auth method(s)`

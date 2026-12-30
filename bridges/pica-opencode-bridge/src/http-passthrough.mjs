@@ -3,6 +3,11 @@ import { scrubSecrets } from './auth-store.mjs';
 export const MAX_BODY_CHUNK_BYTES = 64 * 1024;
 const ALLOWED_SCHEMES = new Set(['http:', 'https:']);
 const VERSION_SUFFIX_RE = /(\/v\d+(?:(?:alpha|beta)\d*)?)$/i;
+// OpenCode's Vercel AI SDK providers append resource paths directly to `baseURL`
+// without prepending `/v1` or `/v1beta`, whereas `pica-gateway` always synthesizes
+// a leading version prefix (e.g. `https://plugin.local/v1/responses`).
+const SYNTHETIC_LLM_VERSION_PATH_RE =
+  /^(\/v\d+(?:(?:alpha|beta)\d*)?)(\/(?:chat\/completions|responses|messages|models(?:\/|$)).*)$/i;
 
 /**
  * Validates that `rawUrl` parses as an `http:` or `https:` URL.
@@ -32,8 +37,13 @@ export function validateHttpUrl(rawUrl, label = 'URL') {
 }
 
 /**
- * Merges a loader-supplied `baseURL` with the incoming `req.url` without duplicating
- * trailing/leading API version prefixes (e.g. `/v1`, `/v1beta`, `/v1alpha`).
+ * Merges a loader-supplied `baseURL` with the incoming `req.url` following OpenCode /
+ * Vercel AI SDK semantics:
+ * - Never duplicates trailing/leading API version prefixes (`/v1`, `/v1beta`, `/v1alpha`).
+ * - Strips synthetic leading API version prefixes before standard LLM endpoints
+ *   (`/chat/completions`, `/responses`, `/messages`, `/models/...`) when `baseURL`
+ *   intentionally omits a version segment (e.g. `https://chatgpt.com/backend-api` or
+ *   `https://api.githubcopilot.com`).
  */
 export function mergeBaseUrl(baseUrlStr, requestUrlStr) {
   const base = validateHttpUrl(baseUrlStr, 'baseURL');
@@ -53,6 +63,11 @@ export function mergeBaseUrl(baseUrlStr, requestUrlStr) {
     } else if (reqLower.startsWith(`${verLower}/`)) {
       effectiveReqPath = reqPath.slice(ver.length);
     }
+  } else {
+    const syntheticMatch = reqPath.match(SYNTHETIC_LLM_VERSION_PATH_RE);
+    if (syntheticMatch) {
+      effectiveReqPath = syntheticMatch[2];
+    }
   }
 
   const merged = new URL(base.origin);
@@ -71,25 +86,64 @@ export function mergeBaseUrl(baseUrlStr, requestUrlStr) {
   return merged;
 }
 
-function buildRequestHeaders(incomingHeaders, apiKey) {
-  const headers = new Headers();
+function isTextContentType(contentType) {
+  if (!contentType) return true;
+  const mime = String(contentType).split(';')[0].trim().toLowerCase();
+  return (
+    mime === 'application/json' ||
+    mime.endsWith('+json') ||
+    mime.startsWith('text/') ||
+    mime === 'application/x-www-form-urlencoded' ||
+    mime === 'application/xml' ||
+    mime.endsWith('+xml')
+  );
+}
+
+function detectApiKeyHeader(headers, targetUrl, providerId) {
+  const provider = String(providerId || '').toLowerCase();
+  const pathname = targetUrl?.pathname || '';
+  if (
+    Object.hasOwn(headers, 'anthropic-version') ||
+    provider === 'anthropic' ||
+    /\/messages$/i.test(pathname)
+  ) {
+    return { name: 'x-api-key', format: (key) => key };
+  }
+  if (
+    provider === 'google' ||
+    provider === 'gemini' ||
+    /\/v1(?:beta|alpha)?\/models\//i.test(pathname)
+  ) {
+    return { name: 'x-goog-api-key', format: (key) => key };
+  }
+  return { name: 'authorization', format: (key) => `Bearer ${key}` };
+}
+
+/**
+ * Builds a plain lowercase-keyed header object (NOT a `Headers` instance) so
+ * real OpenCode plugins using `{ ...init.headers }` object spread preserve
+ * `content-type`, `accept`, and custom headers alongside `new Headers(init.headers)`.
+ */
+function buildRequestHeaders(incomingHeaders, apiKey, targetUrl, providerId) {
+  const headers = {};
   if (incomingHeaders && typeof incomingHeaders === 'object') {
     for (const [k, v] of Object.entries(incomingHeaders)) {
       if (v === undefined || v === null) continue;
-      const lower = k.toLowerCase();
+      const lower = String(k).toLowerCase();
       // Never forward hop-by-hop host/content-length headers across URL rewrite.
       if (lower === 'host' || lower === 'content-length') continue;
-      headers.set(k, String(v));
+      headers[lower] = String(v);
     }
   }
   if (
     typeof apiKey === 'string' &&
     apiKey.trim() &&
-    !headers.has('authorization') &&
-    !headers.has('x-api-key') &&
-    !headers.has('x-goog-api-key')
+    !Object.hasOwn(headers, 'authorization') &&
+    !Object.hasOwn(headers, 'x-api-key') &&
+    !Object.hasOwn(headers, 'x-goog-api-key')
   ) {
-    headers.set('authorization', `Bearer ${apiKey.trim()}`);
+    const { name, format } = detectApiKeyHeader(headers, targetUrl, providerId);
+    headers[name] = format(apiKey.trim());
   }
   return headers;
 }
@@ -150,9 +204,39 @@ export async function executeHttpPassthrough(req, adapter, emitChunk, extraFetch
       models: {},
     };
 
-    loaderResult = await adapter.resolveLoaderConfig(providerObj);
+    const storedAuth = await adapter.getAuth();
+    try {
+      loaderResult = await adapter.resolveLoaderConfig(providerObj);
+    } catch (loaderErr) {
+      if (!storedAuth) {
+        const msg = loaderErr instanceof Error ? loaderErr.message : String(loaderErr);
+        const err = new Error(
+          `Not authenticated for provider '${providerId}'; run 'pica plugin login' first (${msg})`
+        );
+        err.statusCode = 401;
+        throw err;
+      }
+      throw loaderErr;
+    }
+
+    const customFetch =
+      typeof loaderResult?.fetch === 'function' ? loaderResult.fetch : null;
+
+    let effectiveApiKey = '';
     if (typeof loaderResult?.apiKey === 'string' && loaderResult.apiKey.trim()) {
-      extraSecrets.push(loaderResult.apiKey.trim());
+      effectiveApiKey = loaderResult.apiKey.trim();
+    } else if (
+      loaderResult?.apiKey === undefined &&
+      !customFetch &&
+      storedAuth &&
+      (storedAuth.type === 'api' ||
+        (storedAuth.type !== 'oauth' &&
+          (typeof storedAuth.key === 'string' || typeof storedAuth.apiKey === 'string')))
+    ) {
+      effectiveApiKey = String(storedAuth.key || storedAuth.apiKey || '').trim();
+    }
+    if (effectiveApiKey) {
+      extraSecrets.push(effectiveApiKey);
     }
 
     const targetUrl =
@@ -174,16 +258,20 @@ export async function executeHttpPassthrough(req, adapter, emitChunk, extraFetch
       err.statusCode = 400;
       throw err;
     }
-    const headers = buildRequestHeaders(req.headers, loaderResult?.apiKey);
+    const headers = buildRequestHeaders(req.headers, effectiveApiKey, targetUrl, providerId);
     const hasBody =
       method !== 'GET' &&
       method !== 'HEAD' &&
       typeof req.body_base64 === 'string' &&
       req.body_base64.length > 0;
-    const body = hasBody ? Buffer.from(req.body_base64, 'base64') : undefined;
+    let body;
+    if (hasBody) {
+      const rawBody = Buffer.from(req.body_base64, 'base64');
+      body = isTextContentType(headers['content-type'])
+        ? rawBody.toString('utf8')
+        : rawBody;
+    }
 
-    const customFetch =
-      typeof loaderResult?.fetch === 'function' ? loaderResult.fetch : null;
     const fetchFn = customFetch || extraFetchOptions.fallbackFetch || globalThis.fetch;
 
     const fetchInit = {

@@ -281,7 +281,7 @@ describe('pica-opencode-bridge', () => {
     assert.equal(JSON.stringify(autoDone.response.result).includes('auto-access-token-123456'), false);
   });
 
-  it('merges baseURL and request URL without duplicating /v1 or /v1beta prefixes', () => {
+  it('merges baseURL and request URL without duplicating /v1 or /v1beta prefixes and honors versionless AI SDK baseURLs', () => {
     assert.equal(
       mergeBaseUrl('https://api.example.com/custom/v1', 'https://plugin.local/v1/chat/completions?stream=true').toString(),
       'https://api.example.com/custom/v1/chat/completions?stream=true'
@@ -291,8 +291,16 @@ describe('pica-opencode-bridge', () => {
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5:generateContent?alt=sse'
     );
     assert.equal(
-      mergeBaseUrl('https://api.example.com/proxy', 'https://plugin.local/v1/responses').toString(),
-      'https://api.example.com/proxy/v1/responses'
+      mergeBaseUrl('https://chatgpt.com/backend-api', 'https://plugin.local/v1/responses').toString(),
+      'https://chatgpt.com/backend-api/responses'
+    );
+    assert.equal(
+      mergeBaseUrl('https://api.githubcopilot.com', 'https://plugin.local/v1/chat/completions').toString(),
+      'https://api.githubcopilot.com/chat/completions'
+    );
+    assert.equal(
+      mergeBaseUrl('https://api.example.com/proxy', 'https://plugin.local/v1/custom/endpoint').toString(),
+      'https://api.example.com/proxy/v1/custom/endpoint'
     );
   });
 
@@ -714,5 +722,251 @@ describe('pica-opencode-bridge', () => {
     assert.equal(manifestRes.response.result.providers[0], 'single-init-1');
     assert.match(statusRes.response.result.details, /single-init-1/);
     assert.equal(fs.readFileSync(countFile, 'utf8'), '1');
+  });
+
+  it('passes UTF-8 string body for JSON and plain object headers for spread compatibility, preserving Buffer for binary', async () => {
+    const root = makeTempDir();
+    const stateDir = path.join(root, 'state');
+
+    let lastSeen = null;
+    const upstream = await startTestServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        lastSeen = {
+          headers: { ...req.headers },
+          body: Buffer.concat(chunks).toString('utf8'),
+        };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+
+    try {
+      const pluginFile = writePluginFixture(
+        root,
+        'spread-headers-body.mjs',
+        `export default async function() {
+          return {
+            auth: {
+              provider: 'copilot-like',
+              methods: [{ type: 'api', label: 'Key' }],
+              async loader() {
+                return {
+                  baseURL: ${JSON.stringify(upstream.url)},
+                  async fetch(url, init) {
+                    const bodyWasString = typeof init.body === 'string';
+                    const bodyWasBuffer = Buffer.isBuffer(init.body);
+                    // Object spread like opencode-copilot-auth must preserve content-type & custom headers
+                    const headers = {
+                      ...init.headers,
+                      'x-body-type': bodyWasString ? 'string' : bodyWasBuffer ? 'buffer' : typeof init.body,
+                    };
+                    let body = init.body;
+                    if (bodyWasString) {
+                      const parsed = JSON.parse(body);
+                      parsed.transformed = true;
+                      body = JSON.stringify(parsed);
+                    }
+                    return globalThis.fetch(url, { ...init, headers, body });
+                  },
+                };
+              },
+            },
+          };
+        }`
+      );
+
+      const rt = createBridgeRuntime({ plugin: pluginFile, id: 'spread-test', stateDir });
+
+      // JSON request: body must be UTF-8 string and object-spread headers must keep content-type & x-custom
+      const jsonRes = await callRuntime(rt, 'http.fetch', {
+        provider_id: 'copilot-like',
+        model: 'gpt-4o',
+        method: 'POST',
+        url: 'https://plugin.local/v1/chat/completions',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', 'X-Custom': 'kept' },
+        body_base64: Buffer.from(JSON.stringify({ hello: 'world' })).toString('base64'),
+      });
+      assert.equal(jsonRes.response.result.ok, true);
+      assert.equal(lastSeen.headers['x-body-type'], 'string');
+      assert.equal(lastSeen.headers['content-type'], 'application/json');
+      assert.equal(lastSeen.headers['x-custom'], 'kept');
+      assert.deepEqual(JSON.parse(lastSeen.body), { hello: 'world', transformed: true });
+
+      // Binary octet-stream request: body remains Buffer
+      const binRes = await callRuntime(rt, 'http.fetch', {
+        provider_id: 'copilot-like',
+        model: 'gpt-4o',
+        method: 'POST',
+        url: 'https://plugin.local/v1/chat/completions',
+        headers: { 'content-type': 'application/octet-stream' },
+        body_base64: Buffer.from([0x00, 0x01, 0xff]).toString('base64'),
+      });
+      assert.equal(binRes.response.result.ok, true);
+      assert.equal(lastSeen.headers['x-body-type'], 'buffer');
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  it('auto-selects API key method when --api-key is passed, falls back to stored API key when loader returns {}, and handles unauthenticated loader crashes cleanly', async () => {
+    const root = makeTempDir();
+    const stateDir = path.join(root, 'state');
+
+    const capturedHeaders = [];
+    const upstream = await startTestServer((req, res) => {
+      capturedHeaders.push({ url: req.url, headers: { ...req.headers } });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    try {
+      // Plugin mimics real opencode-anthropic-auth / opencode-openai-codex-auth / opencode-gemini-auth:
+      // - OAuth is method[0], API key is method[1]
+      // - loader dereferences `auth.type` directly (crashes if unauthenticated)
+      // - loader returns `{}` for `auth.type === 'api'`
+      const mkPlugin = (filename, providerName) =>
+        writePluginFixture(
+          root,
+          filename,
+          `export async function ${providerName}AuthPlugin() {
+            return {
+              auth: {
+                provider: ${JSON.stringify(providerName)},
+                methods: [
+                  {
+                    type: 'oauth',
+                    label: 'OAuth Login',
+                    async authorize() {
+                      return { url: 'https://auth.example/oauth', instructions: 'code', method: 'code', async callback() { return { type: 'failed' }; } };
+                    },
+                  },
+                  { type: 'api', label: 'Manual API Key' },
+                ],
+                async loader(getAuth) {
+                  const auth = await getAuth();
+                  if (auth.type === 'oauth') {
+                    return { apiKey: '', async fetch(u, i) { return globalThis.fetch(u, i); } };
+                  }
+                  return {};
+                },
+              },
+            };
+          }`
+        );
+
+      // 1. Anthropic: unauth models.list -> [], unauth http.fetch -> 401, --api-key auto-picks index 1, injects x-api-key
+      const anthPlugin = mkPlugin('anth-real.mjs', 'anthropic');
+      const anthRt = createBridgeRuntime({ plugin: anthPlugin, id: 'anth-real', stateDir: path.join(stateDir, 'anth') });
+
+      const unauthStatus = await callRuntime(anthRt, 'auth.status');
+      assert.equal(unauthStatus.response.result.authenticated, false);
+      assert.match(unauthStatus.response.result.details, /\[0\] OAuth Login \(oauth\)/);
+      assert.match(unauthStatus.response.result.details, /\[1\] Manual API Key \(api\)/);
+
+      const unauthModels = await callRuntime(anthRt, 'models.list');
+      assert.deepEqual(unauthModels.response.result, []);
+
+      const unauthFetch = await callRuntime(anthRt, 'http.fetch', {
+        provider_id: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        method: 'POST',
+        url: `${upstream.url}/v1/messages`,
+        headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
+        body_base64: Buffer.from('{}').toString('base64'),
+      });
+      assert.equal(unauthFetch.response.result.ok, false);
+      assert.equal(unauthFetch.chunks[0].status_code, 401);
+
+      // Omit method_index with api_key -> automatically selects index 1 (type: 'api')
+      const anthLogin = await callRuntime(anthRt, 'auth.login', { api_key: 'sk-ant-fallback-123456' });
+      assert.equal(anthLogin.response.result.authenticated, true);
+
+      capturedHeaders.length = 0;
+      const anthFetch = await callRuntime(anthRt, 'http.fetch', {
+        provider_id: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        method: 'POST',
+        url: `${upstream.url}/v1/messages`,
+        headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
+        body_base64: Buffer.from('{}').toString('base64'),
+      });
+      assert.equal(anthFetch.response.result.ok, true);
+      assert.equal(capturedHeaders[0].headers['x-api-key'], 'sk-ant-fallback-123456');
+      assert.equal(capturedHeaders[0].headers.authorization, undefined);
+
+      // 2. Google/Gemini: fallback injects x-goog-api-key
+      const gemPlugin = mkPlugin('gem-real.mjs', 'google');
+      const gemRt = createBridgeRuntime({ plugin: gemPlugin, id: 'gem-real', stateDir: path.join(stateDir, 'gem') });
+      await callRuntime(gemRt, 'auth.login', { api_key: 'AIzaFallbackKey1234567890' });
+      capturedHeaders.length = 0;
+      const gemFetch = await callRuntime(gemRt, 'http.fetch', {
+        provider_id: 'google',
+        model: 'gemini-2.5-pro',
+        method: 'POST',
+        url: `${upstream.url}/v1beta/models/gemini-2.5-pro:generateContent`,
+        headers: { 'content-type': 'application/json' },
+        body_base64: Buffer.from('{}').toString('base64'),
+      });
+      assert.equal(gemFetch.response.result.ok, true);
+      assert.equal(capturedHeaders[0].headers['x-goog-api-key'], 'AIzaFallbackKey1234567890');
+
+      // 3. OpenAI: fallback injects Authorization: Bearer
+      const oaiPlugin = mkPlugin('oai-real.mjs', 'openai');
+      const oaiRt = createBridgeRuntime({ plugin: oaiPlugin, id: 'oai-real', stateDir: path.join(stateDir, 'oai') });
+      await callRuntime(oaiRt, 'auth.login', { api_key: 'sk-openai-fallback-123456' });
+      capturedHeaders.length = 0;
+      const oaiFetch = await callRuntime(oaiRt, 'http.fetch', {
+        provider_id: 'openai',
+        model: 'gpt-5',
+        method: 'POST',
+        url: `${upstream.url}/v1/responses`,
+        headers: { 'content-type': 'application/json' },
+        body_base64: Buffer.from('{}').toString('base64'),
+      });
+      assert.equal(oaiFetch.response.result.ok, true);
+      assert.equal(capturedHeaders[0].headers.authorization, 'Bearer sk-openai-fallback-123456');
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  it('rejects OpenCode v2 Plugin.define exports cleanly and prioritizes *Plugin named factories over helper exports', async () => {
+    const root = makeTempDir();
+    const stateDir = path.join(root, 'state');
+
+    // OpenCode v2 plugin with an alphabetical helper export that throws if called with ctx
+    const v2Plugin = writePluginFixture(
+      root,
+      'v2-plugin.mjs',
+      `export function aNormalizeUrl(value) { return value.trim(); }
+      export default { id: 'v2-gitlab', async setup() {} };`
+    );
+    const v2Rt = createBridgeRuntime({ plugin: v2Plugin, id: 'v2-test', stateDir });
+    const v2Res = await callRuntime(v2Rt, 'plugin.manifest');
+    assert.ok(v2Res.response.error);
+    assert.match(v2Res.response.error.message, /OpenCode v2/i);
+    assert.doesNotMatch(v2Res.response.error.message, /trim is not a function/i);
+
+    // v1 plugin with alphabetical helper export before *Plugin factory
+    const helperFirstPlugin = writePluginFixture(
+      root,
+      'helper-first.mjs',
+      `export function aHelperThatThrows(value) { return value.trim(); }
+      export async function ZebraAuthPlugin() {
+        return {
+          auth: {
+            provider: 'zebra',
+            methods: [{ type: 'api', label: 'Zebra Key' }],
+            async loader() { return {}; },
+          },
+        };
+      }`
+    );
+    const helperRt = createBridgeRuntime({ plugin: helperFirstPlugin, id: 'helper-first', stateDir });
+    const helperRes = await callRuntime(helperRt, 'plugin.manifest');
+    assert.equal(helperRes.response.error, undefined);
+    assert.deepEqual(helperRes.response.result.providers, ['zebra']);
   });
 });

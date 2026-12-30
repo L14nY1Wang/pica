@@ -80,7 +80,18 @@ export async function listBridgeModels(adapter, params = {}) {
     models: {},
   };
 
-  const loaderResult = await adapter.resolveLoaderConfig(providerObj);
+  const storedAuth = await adapter.getAuth();
+  let loaderResult = {};
+  try {
+    loaderResult = await adapter.resolveLoaderConfig(providerObj);
+  } catch (err) {
+    // Many real OpenCode auth.loader implementations dereference `auth.type`
+    // without guarding against `undefined` when unauthenticated.
+    if (!storedAuth) {
+      return [];
+    }
+    throw err;
+  }
   const byId = new Map();
   collectModels(providerObj.models, byId);
   if (loaderResult && loaderResult.models) {

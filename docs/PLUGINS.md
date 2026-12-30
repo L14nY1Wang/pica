@@ -144,10 +144,10 @@ pica plugin add opencode-demo \
 # 查看 manifest 与登录态
 pica plugin probe opencode-demo
 
-# API Key 登录
+# API Key 登录（未指定 --method-index 时会自动匹配首个 type="api" 的认证方式）
 pica plugin login opencode-demo --api-key "<YOUR_KEY>"
 
-# OAuth (code 两步式) 登录：先获取授权链接，再提交 code
+# OAuth (code 两步式) 登录：交互终端内可一步粘贴 code；若分两条命令执行需保持 `pica serve` 运行以维持 PKCE 状态
 pica plugin login opencode-demo
 pica plugin login opencode-demo --code "<AUTH_CODE>"
 
@@ -171,7 +171,7 @@ pica plugin models opencode-demo
    - `http.fetch` 仅允许 `http:` 与 `https:` 协议，拒绝 `file://`、`ftp://` 等 scheme（返回 `status_code: 400`）。
    - `globalThis.fetch` 兜底强制启用 `redirect: 'manual'`，防止 3xx 跳转将 `Authorization` / `apiKey` 泄漏给第三方域名。
 4. **URL 版本前缀智能合并 & Fail-Closed**：
-   - 当 `auth.loader` 返回 `baseURL` 时，合并路径会自动去重重复的 `/v1`、`/v1beta` 等版本前缀（例如 `.../v1` + `https://plugin.local/v1/chat/completions` -> `.../v1/chat/completions`），并保留查询参数。
+   - 遵循 OpenCode（Vercel AI SDK）语义：当 `auth.loader` 返回 `baseURL` 时，既会去重重复的 `/v1`、`/v1beta` 等版本前缀（例如 `.../v1` + `https://plugin.local/v1/chat/completions` -> `.../v1/chat/completions`），也会对不带版本段的定制 `baseURL`（如 `https://chatgpt.com/backend-api`、`https://api.githubcopilot.com`）剥离 `pica-gateway` 合成的前置 `/v1`、`/v1beta`，保留查询参数。
    - 若解析后目标主机仍为 `plugin.local`（即插件未返回 `baseURL` 且 Provider 未配置 `base_url`），桥接器立即 Fail-Closed 返回 `http.chunk` `error`（`status_code: 400`）。
 5. **敏感信息脱敏**：`auth.status` 仅返回掩码后的摘要；捕获的 `fetch` 异常与 `stderr` 日志均会剥离 `Bearer`、常见 API Key 及查询参数密钥。
 
@@ -183,4 +183,6 @@ pica plugin models opencode-demo
 | `auth.methods` (`api`) | **支持** | 通过 `auth.login --api-key` 校验并写入 `0600` 凭据库 |
 | `auth.methods` (`oauth`: `code` / `auto`) | **支持** | `code` 支持非阻塞两步式（先取链接再 `--code` 提交）；`auto` 支持完整回调与 `start_only` |
 | `auth.loader(getAuth, provider)` | **支持** | 支持返回 `{ apiKey?, baseURL?, fetch? }` 及填充 `provider.models` |
-| `tool` / `tui` / `event` / `config` 等宿主扩展 | **不支持（忽略）** | 仅适配 Provider Auth 子集；依赖 OpenCode TUI 面板或 Tool 执行器的插件能力会被静默忽略 |
+| `tool` / `tui` / `event` / `config` 等宿主扩展 | **不支持（忽略）** | 仅适配 v1 Provider Auth 子集；依赖 OpenCode TUI 面板或 Tool 执行器的插件能力会被静默忽略 |
+| OpenCode v2 `Plugin.define(...)` 插件 | **不支持（明确报错）** | 仅支持 v1 `@opencode-ai/plugin` 工厂/钩子协议，检测到 v2 `setup()` 导出时直接拒绝 |
+| 依赖 Bun 无扩展名 ESM 导入的未打包插件 | **需预打包** | 桥接器运行在纯 Node.js 20+ ESM，省略 `.js` 扩展名的相对目录导入需由插件构建产物补齐或打包为单文件 |

@@ -3193,3 +3193,123 @@ printf '{{"jsonrpc":"2.0","id":%s,"result":{{"authenticated":true,"account_label
     assert_eq!(rpc2["method"], "auth.login");
     assert!(rpc2.get("params").is_none() || rpc2["params"].is_null());
 }
+
+#[tokio::test]
+async fn plugin_login_preserves_two_step_pkce_state_via_running_daemon() {
+    let node_ok = std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            s.trim()
+                .trim_start_matches('v')
+                .split('.')
+                .next()
+                .and_then(|m| m.parse::<u32>().ok())
+                .map(|major| major >= 20)
+        })
+        .unwrap_or(false);
+    if !node_ok {
+        return;
+    }
+
+    let bridge_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../bridges/pica-opencode-bridge/bin/pica-opencode-bridge.mjs")
+        .canonicalize()
+        .expect("bridge bin exists");
+
+    let sandbox = CliSandbox::new();
+    let port = reserve_free_port();
+    sandbox.write_config(|cfg| {
+        cfg.gateway.host = "127.0.0.1".to_string();
+        cfg.gateway.port = port;
+    });
+
+    let pkce_plugin = sandbox._tmp.path().join("pkce-cli-plugin.mjs");
+    std::fs::write(
+        &pkce_plugin,
+        r#"import crypto from 'node:crypto';
+export default async function PkceCliPlugin() {
+  return {
+    auth: {
+      provider: 'pkce-cli',
+      methods: [{
+        type: 'oauth',
+        label: 'PKCE Check',
+        async authorize() {
+          const verifier = crypto.randomBytes(12).toString('hex');
+          return {
+            url: 'https://auth.example/authorize?state=' + verifier,
+            instructions: 'Submit verifier as code',
+            method: 'code',
+            async callback(code) {
+              if (code === verifier) {
+                return {
+                  type: 'success',
+                  access: 'tok_' + verifier,
+                  refresh: 'ref_' + verifier,
+                  expires: Date.now() + 3600000,
+                };
+              }
+              return { type: 'failed', error: 'PKCE verifier mismatch' };
+            },
+          };
+        },
+      }],
+      async loader() { return {}; },
+    },
+  };
+}
+"#,
+    )
+    .expect("write pkce plugin");
+
+    let mut serve_child = sandbox.spawn_pica(&["serve"], &[]);
+    assert!(
+        wait_for_health(port).await,
+        "pica serve did not become healthy on port {port}"
+    );
+
+    // Ensure local-key exists and register plugin (notifies running daemon to reload).
+    let _ = sandbox.run_ok(&["key", "local"]);
+    sandbox.run_ok(&[
+        "plugin",
+        "add",
+        "pkce-cli",
+        bridge_bin.to_str().expect("utf8"),
+        "--arg",
+        "--plugin",
+        "--arg",
+        pkce_plugin.to_str().expect("utf8"),
+        "--providers",
+        "pkce-cli",
+        "--enable",
+    ]);
+
+    let probe_out = sandbox.run_ok(&["plugin", "probe", "pkce-cli"]);
+    assert!(
+        probe_out.contains("quota=false, login=true, http_fetch=true"),
+        "{probe_out}"
+    );
+    assert!(probe_out.contains("[0] PKCE Check (oauth)"), "{probe_out}");
+
+    // Step 1: start OAuth code flow via CLI (routed to running daemon's pooled subprocess).
+    let step1_out = sandbox.run_ok(&["plugin", "login", "pkce-cli"]);
+    assert!(step1_out.contains("authenticated: false"), "{step1_out}");
+    let verifier = step1_out
+        .split("state=")
+        .nth(1)
+        .and_then(|s| s.split(|c: char| !c.is_ascii_hexdigit()).next())
+        .filter(|s| !s.is_empty())
+        .expect("extract state verifier from step1 output")
+        .to_string();
+
+    // Step 2: submit code via a separate CLI invocation -> must match the live PKCE verifier!
+    let step2_out = sandbox.run_ok(&["plugin", "login", "pkce-cli", "--code", &verifier]);
+    assert!(step2_out.contains("authenticated: true"), "{step2_out}");
+
+    let _ = serve_child.kill();
+    let _ = serve_child.wait();
+}

@@ -23,8 +23,9 @@ pica plugin add opencode-myprovider \
 pica plugin probe opencode-myprovider
 
 # 4. Authenticate (API key or OAuth code/auto)
+# Note: passing --api-key automatically selects the first `type: "api"` method if --method-index is omitted.
 pica plugin login opencode-myprovider --api-key "<KEY>"
-# or two-step OAuth code flow:
+# or two-step OAuth code flow (interactive TTY, or split across two CLI calls while `pica serve` is running):
 pica plugin login opencode-myprovider
 pica plugin login opencode-myprovider --code "<AUTH_CODE>"
 ```
@@ -48,8 +49,8 @@ pica plugin login opencode-myprovider --code "<AUTH_CODE>"
 
 ## Compatibility Boundary
 
-- **Supported**: `auth.provider`, `auth.methods` (`type: "api"` and `type: "oauth"` `code`/`auto`), `auth.loader(getAuth, provider)` returning `{ apiKey?, baseURL?, fetch? }`, and `provider.models` population for `models.list`.
-- **Unsupported (ignored / no-op)**: OpenCode TUI hooks (`tui`), custom tools (`tool`), editor event hooks (`event`), and automatic `npm install`.
+- **Supported**: OpenCode v1 `@opencode-ai/plugin` Provider auth subset (`auth.provider`, `auth.methods` `api` and `oauth` `code`/`auto`, `auth.loader(getAuth, provider)` returning `{ apiKey?, baseURL?, fetch? }`, and `provider.models` population for `models.list`).
+- **Unsupported (ignored or rejected)**: OpenCode TUI hooks (`tui`), custom tools (`tool`), editor event hooks (`event`), OpenCode v2 `Plugin.define(...)` plugins, Bun-only extensionless relative ESM imports (bundle or include `.js` extensions for Node.js), and automatic `npm install`.
 
 ## Running Tests
 

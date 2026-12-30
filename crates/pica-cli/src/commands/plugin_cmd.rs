@@ -1,12 +1,13 @@
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use pica_core::{PluginEntry, UsageDb};
 use pica_plugin::{compute_file_sha256, PluginAuthStatus, PluginHost, PluginManifest, PluginModel};
 
 use crate::cli::PluginAddArgs;
-use crate::context::{validate_id, CliEnv};
+use crate::context::{probe_gateway_health, validate_id, CliEnv};
 
 pub fn cmd_plugin_ls(env: &CliEnv) -> Result<()> {
     let cfg = env.load_config()?;
@@ -167,8 +168,8 @@ pub async fn cmd_plugin_probe(env: &CliEnv, id: &str) -> Result<()> {
         manifest.name, manifest.version, manifest.id, manifest.protocol_version
     );
     println!(
-        "  capabilities: quota={}, login={}",
-        manifest.supports_quota, manifest.supports_login
+        "  capabilities: quota={}, login={}, http_fetch={}",
+        manifest.supports_quota, manifest.supports_login, manifest.supports_http_fetch
     );
     if manifest.providers.is_empty() {
         println!("  providers:    -");
@@ -228,6 +229,83 @@ pub async fn cmd_plugin_models(env: &CliEnv, id: &str) -> Result<()> {
     Ok(())
 }
 
+async fn try_login_via_daemon(
+    env: &CliEnv,
+    cfg: &pica_core::AppConfig,
+    id: &str,
+    params: &Option<serde_json::Value>,
+) -> Result<Option<(PluginAuthStatus, u64)>> {
+    if id.contains('/') || id.contains('?') || id.contains('#') {
+        return Ok(None);
+    }
+    let Some(local_key) = env.read_local_key_if_present() else {
+        return Ok(None);
+    };
+    let base_url = env.gateway_base_url(cfg);
+    if !probe_gateway_health(&base_url, Duration::from_millis(400)).await {
+        return Ok(None);
+    }
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(125))
+        .build()
+        .context("failed to build local daemon HTTP client")?;
+    let url = format!("{}/api/plugins/{id}/login", base_url.trim_end_matches('/'));
+    let mut req = client
+        .post(&url)
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", local_key.as_str()));
+    if let Some(body) = params {
+        req = req.json(body);
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(_) => return Ok(None),
+    };
+    let status = resp.status();
+    if status.is_success() {
+        let parsed: serde_json::Value = resp
+            .json()
+            .await
+            .context("failed to parse daemon plugin login response")?;
+        let auth_status: PluginAuthStatus = serde_json::from_value(
+            parsed
+                .get("auth_status")
+                .cloned()
+                .ok_or_else(|| anyhow!("daemon plugin login response missing auth_status"))?,
+        )
+        .context("failed to decode daemon plugin auth_status")?;
+        let latency_ms = parsed
+            .get("latency_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        return Ok(Some((auth_status, latency_ms)));
+    }
+    // 401/404 likely means another instance is bound or hasn't loaded this plugin yet;
+    // fall back to local PluginHost execution cleanly.
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let body_text = resp.text().await.unwrap_or_default();
+    let detail = serde_json::from_str::<serde_json::Value>(&body_text)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(ToString::to_string))
+        .unwrap_or_else(|| body_text.trim().to_string());
+    bail!(
+        "plugin '{id}' login failed via local daemon (HTTP {}): {}",
+        status.as_u16(),
+        if detail.is_empty() { "unknown error" } else { &detail }
+    );
+}
+
+fn details_expect_oauth_code(details: Option<&str>) -> bool {
+    details.is_some_and(|d| {
+        let lower = d.to_ascii_lowercase();
+        lower.contains("submit code") || lower.contains("code required")
+    })
+}
+
 pub async fn cmd_plugin_login(
     env: &CliEnv,
     id: &str,
@@ -262,16 +340,62 @@ pub async fn cmd_plugin_login(
     let params = if map.is_empty() {
         None
     } else {
-        Some(serde_json::Value::Object(map))
+        Some(serde_json::Value::Object(map.clone()))
     };
 
-    let started = Instant::now();
-    let host = PluginHost::default();
-    let status = host
-        .auth_login_with_params(&entry, params)
-        .await
-        .with_context(|| format!("plugin '{id}' login failed"))?;
-    let elapsed = started.elapsed().as_millis() as u64;
+    // Route through the running local daemon when available so stateful two-step OAuth
+    // plugins (e.g. PKCE verifier closures in pica-opencode-bridge) keep state across
+    // separate `pica plugin login` invocations.
+    let (status, elapsed) = if let Some(daemon_res) =
+        try_login_via_daemon(env, &cfg, id, &params).await?
+    {
+        daemon_res
+    } else {
+        let started = Instant::now();
+        let host = PluginHost::default();
+        let first_status = host
+            .auth_login_with_params(&entry, params)
+            .await
+            .with_context(|| format!("plugin '{id}' login failed"))?;
+        let mut final_status = first_status;
+        let mut final_elapsed = started.elapsed().as_millis() as u64;
+
+        let awaiting_code = !final_status.authenticated
+            && code.is_none()
+            && api_key.is_none()
+            && details_expect_oauth_code(final_status.details.as_deref());
+
+        if awaiting_code {
+            if std::io::stdin().is_terminal() {
+                if let Some(details) = &final_status.details {
+                    println!("{details}");
+                }
+                print!("Enter authorization code (leave empty to cancel): ");
+                let _ = std::io::stdout().flush();
+                let mut line = String::new();
+                if std::io::stdin().lock().read_line(&mut line).is_ok() {
+                    let entered = line.trim();
+                    if !entered.is_empty() {
+                        map.insert(
+                            "code".to_string(),
+                            serde_json::Value::String(entered.to_string()),
+                        );
+                        let step2_started = Instant::now();
+                        final_status = host
+                            .auth_login_with_params(&entry, Some(serde_json::Value::Object(map)))
+                            .await
+                            .with_context(|| format!("plugin '{id}' login code submission failed"))?;
+                        final_elapsed = step2_started.elapsed().as_millis() as u64;
+                    }
+                }
+            } else {
+                eprintln!(
+                    "note: no running pica daemon detected; two-step OAuth code state is kept in memory per process. Start 'pica serve' first or run 'pica plugin login {id}' in an interactive terminal."
+                );
+            }
+        }
+        (final_status, final_elapsed)
+    };
 
     println!("Plugin '{id}' login result:");
     println!("  authenticated: {}", status.authenticated);
