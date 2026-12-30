@@ -314,7 +314,6 @@ export async function executeHttpPassthrough(req, adapter, emitChunk) {
         timeoutErr.name = 'TimeoutError';
         controller.abort(timeoutErr);
       }, timeoutMs);
-      timer.unref?.();
     };
 
     if (timeoutMs > 0) {
