@@ -39,8 +39,10 @@ export function AgentsView({
     busyAgent,
     syncingCatalog,
     declarativeById,
-    installedAgents,
+    activeAgents,
+    disconnectedAgents,
     uninstalledAgents,
+    installedCount,
     wiredCount,
     driftedCount,
     setSelectedModels,
@@ -63,7 +65,9 @@ export function AgentsView({
   });
 
   const [expandedDetails, setExpandedDetails] = useState<Record<string, boolean>>({});
+  const [showDisconnected, setShowDisconnected] = useState<boolean | null>(null);
   const [showUninstalled, setShowUninstalled] = useState(false);
+  const disconnectedExpanded = showDisconnected ?? activeAgents.length === 0;
 
   const [pickerAgentId, setPickerAgentId] = useState<string | null>(null);
   const [pickerRect, setPickerRect] = useState<{
@@ -133,7 +137,7 @@ export function AgentsView({
       void performWireModels(ag, clean, true);
     } else {
       onNotify(
-        clean.length > 0 ? `已选 ${clean.length} 个模型，点击「接入」生效` : '已清空模型选择',
+        clean.length > 0 ? `已选 ${clean.length} 个模型，开启开关即可接入` : '已清空模型选择',
         'info'
       );
     }
@@ -207,7 +211,7 @@ export function AgentsView({
         </div>
         <div class="kpi-cell">
           <div class="kpi-label">已检测</div>
-          <div class="kpi-value">{fmtCount(installedAgents.length)}</div>
+          <div class="kpi-value">{fmtCount(installedCount)}</div>
         </div>
         <div class="kpi-cell">
           <div class="kpi-label">端口漂移</div>
@@ -238,10 +242,37 @@ export function AgentsView({
         <EmptyState title="暂无 Agent" />
       ) : (
         <section class="ledger-card">
-          {installedAgents.length > 0 ? (
-            <div class={styles.agentRows}>{installedAgents.map(renderRow)}</div>
+          {activeAgents.length > 0 ? (
+            <div class={styles.agentRows}>{activeAgents.map(renderRow)}</div>
           ) : (
-            <EmptyState variant="compact" borderless title="未检测到已安装 Agent" />
+            <EmptyState
+              variant="compact"
+              borderless
+              title={
+                disconnectedAgents.length > 0
+                  ? '暂无已接入 Agent，可在下方打开开关一键接入'
+                  : '未检测到已安装 Agent'
+              }
+            />
+          )}
+
+          {disconnectedAgents.length > 0 && (
+            <div class={styles.uninstalledSection}>
+              <button
+                type="button"
+                class={styles.uninstalledToggle}
+                onClick={() => setShowDisconnected(!disconnectedExpanded)}
+              >
+                <span>
+                  {disconnectedExpanded
+                    ? '收起未接入 ▴'
+                    : `未接入 ${disconnectedAgents.length} ▾`}
+                </span>
+              </button>
+              {disconnectedExpanded && (
+                <div class={styles.agentRows}>{disconnectedAgents.map(renderRow)}</div>
+              )}
+            </div>
           )}
 
           {uninstalledAgents.length > 0 && (

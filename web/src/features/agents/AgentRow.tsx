@@ -113,25 +113,28 @@ export function AgentRow({
               {isPrimary && !agent.installed && <span class="tag-pill muted">未安装</span>}
             </div>
 
-            <div class={styles.agentStatusLine}>
-              {drifted ? (
-                <>
-                  <span class="status-dot warn" />
-                  <span class="status-text warn">端口漂移</span>
-                  {agent.wired_gateway_url && (
-                    <span
-                      class={`${styles.agentDriftUrl} mono`}
-                      title={`当前配置指向旧网关地址：${agent.wired_gateway_url}`}
-                    >
-                      {agent.wired_gateway_url}
-                    </span>
-                  )}
-                </>
-              ) : isWired ? (
-                <>
-                  <span class="status-dot ok" />
-                  <span class="status-text ok">已接入</span>
-                  {agent.launch_hint && (
+            {(drifted || busy || (isWired && agent.launch_hint)) && (
+              <div class={styles.agentStatusLine}>
+                {drifted ? (
+                  <>
+                    <span class="status-dot warn" />
+                    <span class="status-text warn">端口漂移</span>
+                    {agent.wired_gateway_url && (
+                      <span
+                        class={`${styles.agentDriftUrl} mono`}
+                        title={`当前配置指向旧网关地址：${agent.wired_gateway_url}`}
+                      >
+                        {agent.wired_gateway_url}
+                      </span>
+                    )}
+                  </>
+                ) : busy ? (
+                  <span class="status-text muted">
+                    {busy === 'disconnect' ? '断开中…' : '接入中…'}
+                  </span>
+                ) : (
+                  isWired &&
+                  agent.launch_hint && (
                     <button
                       type="button"
                       class={`${styles.launchChip} mono`}
@@ -145,15 +148,10 @@ export function AgentRow({
                       <span>{agent.launch_hint}</span>
                       <CopyIcon size={10} />
                     </button>
-                  )}
-                </>
-              ) : (
-                <>
-                  <span class="status-dot muted" />
-                  <span class="status-text muted">未接入</span>
-                </>
-              )}
-            </div>
+                  )
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -180,7 +178,7 @@ export function AgentRow({
             </button>
           </div>
 
-          <div class="row-wrap" style={{ gap: '4px' }}>
+          <div class="row-wrap" style={{ gap: '6px' }}>
             {hasDrawer && (
               <button
                 type="button"
@@ -189,26 +187,6 @@ export function AgentRow({
               >
                 <span>{drawerLabel}</span>
                 <ChevronDownIcon size={11} class={drawerOpen ? 'flip' : ''} />
-              </button>
-            )}
-
-            {isWired ? (
-              <button
-                type="button"
-                class="btn btn-ghost btn-xs"
-                disabled={!!busy}
-                onClick={() => onDisconnect(agent)}
-              >
-                {busy === 'disconnect' ? '断开中…' : '断开'}
-              </button>
-            ) : (
-              <button
-                type="button"
-                class="btn btn-secondary btn-xs"
-                disabled={!!busy}
-                onClick={() => onConnect(agent)}
-              >
-                {busy === 'wire' ? (drifted ? '同步中…' : '接入中…') : drifted ? '同步' : '接入'}
               </button>
             )}
 
@@ -233,6 +211,47 @@ export function AgentRow({
                 <TrashIcon size={13} />
               </button>
             )}
+
+            {drifted && (
+              <button
+                type="button"
+                class="btn btn-secondary btn-xs"
+                disabled={!!busy}
+                onClick={() => onConnect(agent)}
+              >
+                {busy === 'wire' ? '同步中…' : '同步'}
+              </button>
+            )}
+
+            <label
+              class="switch"
+              title={
+                busy === 'wire'
+                  ? '接入中…'
+                  : busy === 'disconnect'
+                    ? '断开中…'
+                    : isWired
+                      ? `已接入 · 点击断开 ${agent.name}`
+                      : drifted
+                        ? `端口漂移 · 开启开关同步到当前网关`
+                        : `未接入 · 开启开关接入 ${agent.name}`
+              }
+            >
+              <input
+                type="checkbox"
+                checked={isWired}
+                disabled={!!busy}
+                aria-label={isWired ? `断开 ${agent.name}` : `接入 ${agent.name}`}
+                onChange={(e) => {
+                  const el = e.currentTarget as HTMLInputElement;
+                  const checked = el.checked;
+                  el.checked = isWired;
+                  if (checked) onConnect(agent);
+                  else onDisconnect(agent);
+                }}
+              />
+              <span class="switch-track" />
+            </label>
           </div>
         </div>
       </div>

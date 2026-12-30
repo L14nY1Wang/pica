@@ -119,16 +119,32 @@ export function useAgentsData({
     return '';
   }, [groups, providers]);
 
-  const { installedAgents, uninstalledAgents } = useMemo(() => {
+  const { activeAgents, disconnectedAgents, uninstalledAgents, installedCount } = useMemo(() => {
     const cmp = (a: AgentStatus, b: AgentStatus) => {
       const diff = agentSortRank(a) - agentSortRank(b);
       return diff !== 0 ? diff : a.name.localeCompare(b.name);
     };
+    const active: AgentStatus[] = [];
+    const disconnected: AgentStatus[] = [];
+    const uninstalled: AgentStatus[] = [];
+    let installed = 0;
+    for (const a of agents) {
+      if (a.installed) installed += 1;
+      if (a.wired || isAgentDrifted(a, gatewayHost, gatewayPort)) {
+        active.push(a);
+      } else if (a.installed) {
+        disconnected.push(a);
+      } else {
+        uninstalled.push(a);
+      }
+    }
     return {
-      installedAgents: agents.filter((a) => a.installed).sort(cmp),
-      uninstalledAgents: agents.filter((a) => !a.installed).sort(cmp),
+      activeAgents: active.sort(cmp),
+      disconnectedAgents: disconnected.sort(cmp),
+      uninstalledAgents: uninstalled.sort(cmp),
+      installedCount: installed,
     };
-  }, [agents]);
+  }, [agents, gatewayHost, gatewayPort]);
 
   const { wiredCount, driftedCount } = useMemo(() => {
     let wired = 0;
@@ -241,8 +257,10 @@ export function useAgentsData({
     busyAgent,
     syncingCatalog,
     declarativeById,
-    installedAgents,
+    activeAgents,
+    disconnectedAgents,
     uninstalledAgents,
+    installedCount,
     wiredCount,
     driftedCount,
     setSelectedModels,
