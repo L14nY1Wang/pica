@@ -205,7 +205,7 @@
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 10px;
+  gap: 10px 12px;
   flex-wrap: wrap;
 }
 
@@ -214,7 +214,7 @@
   align-items: flex-start;
   gap: 8px;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 240px;
 }
 
 .plugin-auth-status :global(.status-dot) {
@@ -247,7 +247,8 @@
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  max-width: 100%;
 }
 
 .plugin-cred-form {
