@@ -585,15 +585,6 @@ export interface ClientKeyCreated {
   config: ClientKeyConfig;
 }
 
-export interface PluginUpdateRequest {
-  name?: string;
-  executable?: string;
-  args?: string[];
-  providers?: string[];
-  sha256?: string;
-  enabled?: boolean;
-}
-
 export interface PluginEntry {
   id: string;
   name: string;
@@ -685,45 +676,6 @@ export interface PluginLoginResponse {
   manifest: PluginManifest;
   auth_status: PluginAuthStatus;
   latency_ms: number;
-}
-
-export interface PluginQuotasResponse {
-  updated: number;
-  quotas: QuotaSignal[];
-}
-
-export interface PluginModel {
-  id: string;
-  display_name: string;
-  context_window?: number;
-  max_output_tokens?: number;
-  supports_vision?: boolean;
-  supports_reasoning?: boolean;
-  reasoning_levels?: string[];
-}
-
-export interface PluginModelsResponse {
-  models: PluginModel[];
-}
-
-export interface ConfigExportBundle {
-  version: number;
-  exported_at: string;
-  config: Record<string, unknown>;
-}
-
-export interface ConfigImportRequest {
-  version?: number;
-  exported_at?: string;
-  config: Record<string, unknown>;
-}
-
-export interface ConfigImportResponse {
-  ok?: boolean;
-  imported?: boolean;
-  providers_count?: number;
-  groups_count?: number;
-  plugins_count?: number;
 }
 
 export interface DoctorCheck {

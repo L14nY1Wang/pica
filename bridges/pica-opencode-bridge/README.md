@@ -12,7 +12,7 @@ Standalone optional `pica-plugin` bridge adapting the `@opencode-ai/plugin` **Pr
 # 1. Ensure executable bit (already set in git)
 chmod +x bridges/pica-opencode-bridge/bin/pica-opencode-bridge.mjs
 
-# 2. Register with pica (SHA-256 computed & pinned automatically)
+# 2. Register with pica (computes & pins SHA-256 of the bin/pica-opencode-bridge.mjs launcher)
 pica plugin add opencode-myprovider \
   "$(pwd)/bridges/pica-opencode-bridge/bin/pica-opencode-bridge.mjs" \
   --arg --plugin --arg /abs/path/to/local-opencode-plugin.mjs \
@@ -46,6 +46,10 @@ pica plugin login opencode-myprovider --code "<AUTH_CODE>"
 2. `$PICA_HOME/plugins/<plugin_id>`
 3. `$XDG_CONFIG_HOME/pica-plugins/<plugin_id>`
 4. `~/.config/pica-plugins/<plugin_id>`
+
+## SHA-256 Verification Boundary
+
+Registering `bin/pica-opencode-bridge.mjs` with `pica plugin add` pins the SHA-256 hash of that **launcher script** (and any companion files listed in a `SHA256SUMS` manifest inside `bin/`). Because the launcher imports `../src/*.mjs` and dynamically `import()`s the `--plugin <path>` target file at runtime, a `bin/`-only hash does **not** verify `../src/*.mjs` or the dynamically imported `--plugin` target file (or its local imports). Verify `bridges/pica-opencode-bridge/src/*.mjs` and your `--plugin` target separately (e.g., store them in a read-only directory with external checksum verification, or bundle them into a single pinned executable).
 
 ## Compatibility Boundary
 

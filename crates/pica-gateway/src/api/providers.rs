@@ -6,14 +6,13 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::header;
 use axum::Json;
 use base64::Engine as _;
 use pica_core::{
     resolve_proxy, validate_proxy_url, CoreError, ProviderConfig, ProviderKeyEntry, ProviderKind,
     ProxyMode,
 };
-use pica_proto::{encode_request, extract_upstream_error_details, upstream_path, CanonicalMessage, CanonicalRequest};
+use pica_proto::{extract_upstream_error_details, CanonicalMessage, CanonicalRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
@@ -29,9 +28,7 @@ use crate::models::{
     fetch_upstream_models_with_state, merge_fetched_models, merge_plugin_fetched_models,
     FetchedModel,
 };
-use crate::transport::{
-    apply_extra_query_params, build_outbound_headers, probe_http_provider, sanitize_proxy_text,
-};
+use crate::transport::{probe_http_provider, sanitize_proxy_text};
 use crate::GatewayState;
 
 #[derive(Debug, Serialize)]
@@ -725,21 +722,31 @@ pub async fn test_provider(
                         "key_ref '{kr}' not found for provider '{id}'"
                     )));
                 };
+                let api_key = if !found.key_ref.is_empty() {
+                    match state.get_secret_async(found.key_ref.clone()).await {
+                        Ok(Some(val)) if !val.is_empty() => Some(val),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 test_http_provider(
                     &state,
                     &provider,
                     Some(&found),
+                    api_key,
                     global_default_proxy.as_deref(),
                     requested_model.as_deref(),
                     requested_upstream.as_deref(),
                 )
                 .await
             } else {
-                let mut stored_enabled_entries: Vec<ProviderKeyEntry> = Vec::new();
+                let mut stored_enabled_entries: Vec<(ProviderKeyEntry, Zeroizing<String>)> =
+                    Vec::new();
                 for entry in effective.iter().filter(|k| k.enabled && !k.key_ref.is_empty()) {
                     if let Ok(Some(val)) = state.get_secret_async(entry.key_ref.clone()).await {
                         if !val.is_empty() {
-                            stored_enabled_entries.push(entry.clone());
+                            stored_enabled_entries.push((entry.clone(), val));
                         }
                     }
                 }
@@ -749,6 +756,7 @@ pub async fn test_provider(
                         &state,
                         &provider,
                         first_enabled.as_ref(),
+                        None,
                         global_default_proxy.as_deref(),
                         requested_model.as_deref(),
                         requested_upstream.as_deref(),
@@ -757,11 +765,13 @@ pub async fn test_provider(
                 } else {
                     let mut last_res: Option<ProviderTestResult> = None;
                     let mut errors: Vec<String> = Vec::new();
-                    for entry in &stored_enabled_entries {
+                    for (entry, secret) in stored_enabled_entries {
+                        let key_ref_label = entry.key_ref.clone();
                         let res = test_http_provider(
                             &state,
                             &provider,
-                            Some(entry),
+                            Some(&entry),
+                            Some(secret),
                             global_default_proxy.as_deref(),
                             requested_model.as_deref(),
                             requested_upstream.as_deref(),
@@ -771,7 +781,7 @@ pub async fn test_provider(
                             last_res = Some(res);
                             break;
                         }
-                        errors.push(format!("{}: {}", entry.key_ref, res.message));
+                        errors.push(format!("{key_ref_label}: {}", res.message));
                         last_res = Some(res);
                     }
                     let mut final_res = last_res.expect("non-empty stored_enabled_entries");
@@ -1014,61 +1024,23 @@ async fn test_plugin_provider(
                 stream: false,
                 ..CanonicalRequest::default()
             };
-            let encoded_body = match encode_request(provider.protocol, &probe_req) {
-                Ok(b) => b,
-                Err(err) => {
-                    return ProviderTestResult {
-                        ok: false,
-                        status: 400,
-                        latency_ms: started.elapsed().as_millis() as u64,
-                        message: format!("failed to encode probe request: {err}"),
-                        resolved_proxy: "system".to_string(),
-                        model_id: echoed_model,
-                    };
-                }
-            };
-            let base = if provider.base_url.trim().is_empty() {
-                "https://plugin.local"
-            } else {
-                provider.base_url.trim()
-            };
-            let raw_url = match upstream_path(provider.protocol, base, &target_model, false) {
-                Ok(u) => u,
-                Err(err) => {
-                    return ProviderTestResult {
-                        ok: false,
-                        status: 400,
-                        latency_ms: started.elapsed().as_millis() as u64,
-                        message: format!("invalid probe model path: {err}"),
-                        resolved_proxy: "system".to_string(),
-                        model_id: echoed_model,
-                    };
-                }
-            };
-            let url = apply_extra_query_params(&raw_url, &provider.extra_query_params);
-            let req_headers_map = build_outbound_headers(
+            let (fetch_req, _url) = match crate::proxy::plugin::build_plugin_http_fetch_request(
                 provider,
-                None,
-                &[
-                    (header::CONTENT_TYPE, "application/json"),
-                    (header::ACCEPT, "application/json"),
-                ],
-            );
-            let mut headers = std::collections::BTreeMap::new();
-            for (name, val) in &req_headers_map {
-                if let Ok(v) = val.to_str() {
-                    headers.insert(name.as_str().to_string(), v.to_string());
+                &target_model,
+                &probe_req,
+                20,
+            ) {
+                Ok(built) => built,
+                Err(err) => {
+                    return ProviderTestResult {
+                        ok: false,
+                        status: 400,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: format!("failed to build probe request: {err}"),
+                        resolved_proxy: "system".to_string(),
+                        model_id: echoed_model,
+                    };
                 }
-            }
-            let fetch_req = pica_plugin::PluginHttpFetchRequest {
-                provider_id: provider.id.clone(),
-                model: target_model,
-                method: "POST".to_string(),
-                url,
-                headers,
-                body_base64: base64::engine::general_purpose::STANDARD.encode(&encoded_body),
-                stream: false,
-                timeout_ms: Some(20_000),
             };
             return match state
                 .plugins
@@ -1077,34 +1049,73 @@ async fn test_plugin_provider(
             {
                 Ok(mut rx) => match rx.recv().await {
                     Some(Ok(pica_plugin::PluginHttpStreamEvent::Head { status, .. })) => {
-                        if (200..300).contains(&status) {
-                            ProviderTestResult {
-                                ok: true,
-                                status,
-                                latency_ms: started.elapsed().as_millis() as u64,
-                                message: format!("model {mid} responded (HTTP {status})"),
-                                resolved_proxy: "system".to_string(),
-                                model_id: echoed_model,
-                            }
-                        } else {
-                            let mut err_buf = Vec::new();
-                            while err_buf.len() < 4096 {
-                                match rx.recv().await {
-                                    Some(Ok(pica_plugin::PluginHttpStreamEvent::BodyChunk {
-                                        data_base64,
-                                    })) => {
-                                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD
-                                            .decode(data_base64.as_bytes())
+                        // Drain remaining frames until End/Error/None so the pooled plugin worker
+                        // finishes cleanly without getting SIGKILLed by an early receiver drop.
+                        let is_ok = (200..300).contains(&status);
+                        let mut err_buf = Vec::new();
+                        let mut stream_err: Option<(u16, String)> = None;
+                        while let Some(ev) = rx.recv().await {
+                            match ev {
+                                Ok(pica_plugin::PluginHttpStreamEvent::BodyChunk {
+                                    data_base64,
+                                }) => {
+                                    if !is_ok && err_buf.len() < 4096 {
+                                        if let Ok(bytes) =
+                                            base64::engine::general_purpose::STANDARD
+                                                .decode(data_base64.as_bytes())
                                         {
                                             let rem = 4096 - err_buf.len();
-                                            err_buf.extend_from_slice(&bytes[..bytes.len().min(rem)]);
+                                            err_buf.extend_from_slice(
+                                                &bytes[..bytes.len().min(rem)],
+                                            );
                                         }
                                     }
-                                    _ => break,
+                                }
+                                Ok(pica_plugin::PluginHttpStreamEvent::End) => break,
+                                Ok(pica_plugin::PluginHttpStreamEvent::Error {
+                                    message,
+                                    status_code,
+                                }) => {
+                                    stream_err = Some((
+                                        status_code.unwrap_or(if is_ok { 502 } else { status }),
+                                        message,
+                                    ));
+                                    break;
+                                }
+                                Err(err) => {
+                                    stream_err = Some((
+                                        if is_ok { 502 } else { status },
+                                        err.to_string(),
+                                    ));
+                                    break;
+                                }
+                                Ok(pica_plugin::PluginHttpStreamEvent::Head { .. }) => {}
+                            }
+                        }
+                        if is_ok {
+                            if let Some((err_status, message)) = stream_err {
+                                ProviderTestResult {
+                                    ok: false,
+                                    status: err_status,
+                                    latency_ms: started.elapsed().as_millis() as u64,
+                                    message,
+                                    resolved_proxy: "system".to_string(),
+                                    model_id: echoed_model,
+                                }
+                            } else {
+                                ProviderTestResult {
+                                    ok: true,
+                                    status,
+                                    latency_ms: started.elapsed().as_millis() as u64,
+                                    message: format!("model {mid} responded (HTTP {status})"),
+                                    resolved_proxy: "system".to_string(),
+                                    model_id: echoed_model,
                                 }
                             }
+                        } else {
                             let msg = extract_upstream_error_details(&err_buf)
                                 .map(|(m, _, _)| m)
+                                .or_else(|| stream_err.map(|(_, m)| m))
                                 .unwrap_or_else(|| format!("upstream returned HTTP {status}"));
                             ProviderTestResult {
                                 ok: false,
@@ -1189,9 +1200,11 @@ async fn test_plugin_provider(
                         Ok(
                             pica_plugin::PluginStreamEvent::TextDelta { .. }
                             | pica_plugin::PluginStreamEvent::ThinkingDelta { .. }
-                            | pica_plugin::PluginStreamEvent::ToolCall { .. }
-                            | pica_plugin::PluginStreamEvent::Done { .. },
+                            | pica_plugin::PluginStreamEvent::ToolCall { .. },
                         ) => {
+                            got_ok = true;
+                        }
+                        Ok(pica_plugin::PluginStreamEvent::Done { .. }) => {
                             got_ok = true;
                             break;
                         }
@@ -1256,19 +1269,13 @@ async fn test_http_provider(
     state: &GatewayState,
     provider: &ProviderConfig,
     key_entry: Option<&ProviderKeyEntry>,
+    api_key: Option<Zeroizing<String>>,
     global_default_proxy: Option<&str>,
     model_id: Option<&str>,
     upstream_id: Option<&str>,
 ) -> ProviderTestResult {
     let started = Instant::now();
     let echoed_model = model_id.map(str::to_string);
-    let api_key: Option<Zeroizing<String>> = match key_entry.map(|k| k.key_ref.clone()) {
-        Some(kr) if !kr.is_empty() => match state.get_secret_async(kr).await {
-            Ok(Some(val)) if !val.is_empty() => Some(val),
-            _ => None,
-        },
-        _ => None,
-    };
 
     let key_proxy_mode = key_entry
         .map(|k| k.proxy_mode.clone())

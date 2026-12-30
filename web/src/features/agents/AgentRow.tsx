@@ -62,6 +62,7 @@ export function AgentRow({
 }: AgentRowProps) {
   const drifted = isAgentDrifted(agent, gatewayHost, gatewayPort);
   const isWired = agent.wired && !drifted;
+  const isConnected = isWired || drifted;
   const isPrimary = PRIMARY_AGENT_IDS.includes(agent.id);
   const isYaml = agent.source === 'declarative_yaml';
   const isMulti = Boolean(agent.supports_multi_model);
@@ -233,19 +234,19 @@ export function AgentRow({
                     : isWired
                       ? `已接入 · 点击断开 ${agent.name}`
                       : drifted
-                        ? `端口漂移 · 开启开关同步到当前网关`
+                        ? `端口漂移 · 关闭开关断开 ${agent.name}，或点击「同步」更新到当前网关`
                         : `未接入 · 开启开关接入 ${agent.name}`
               }
             >
               <input
                 type="checkbox"
-                checked={isWired}
+                checked={isConnected}
                 disabled={!!busy}
-                aria-label={isWired ? `断开 ${agent.name}` : `接入 ${agent.name}`}
+                aria-label={isConnected ? `断开 ${agent.name}` : `接入 ${agent.name}`}
                 onChange={(e) => {
                   const el = e.currentTarget as HTMLInputElement;
                   const checked = el.checked;
-                  el.checked = isWired;
+                  el.checked = isConnected;
                   if (checked) onConnect(agent);
                   else onDisconnect(agent);
                 }}

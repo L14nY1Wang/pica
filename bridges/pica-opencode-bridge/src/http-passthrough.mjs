@@ -53,20 +53,24 @@ export function mergeBaseUrl(baseUrlStr, requestUrlStr) {
   const reqPath = reqUrl.pathname.startsWith('/') ? reqUrl.pathname : `/${reqUrl.pathname}`;
 
   let effectiveReqPath = reqPath;
-  const verMatch = basePath.match(VERSION_SUFFIX_RE);
-  if (verMatch) {
-    const ver = verMatch[1];
-    const verLower = ver.toLowerCase();
-    const reqLower = reqPath.toLowerCase();
-    if (reqLower === verLower) {
-      effectiveReqPath = '';
-    } else if (reqLower.startsWith(`${verLower}/`)) {
-      effectiveReqPath = reqPath.slice(ver.length);
-    }
+  if (basePath && (effectiveReqPath === basePath || effectiveReqPath.startsWith(`${basePath}/`))) {
+    effectiveReqPath = effectiveReqPath.slice(basePath.length);
+  }
+
+  const syntheticMatch = effectiveReqPath.match(SYNTHETIC_LLM_VERSION_PATH_RE);
+  if (syntheticMatch) {
+    effectiveReqPath = syntheticMatch[2];
   } else {
-    const syntheticMatch = reqPath.match(SYNTHETIC_LLM_VERSION_PATH_RE);
-    if (syntheticMatch) {
-      effectiveReqPath = syntheticMatch[2];
+    const verMatch = basePath.match(VERSION_SUFFIX_RE);
+    if (verMatch) {
+      const ver = verMatch[1];
+      const verLower = ver.toLowerCase();
+      const reqLower = effectiveReqPath.toLowerCase();
+      if (reqLower === verLower) {
+        effectiveReqPath = '';
+      } else if (reqLower.startsWith(`${verLower}/`)) {
+        effectiveReqPath = effectiveReqPath.slice(ver.length);
+      }
     }
   }
 
@@ -112,7 +116,7 @@ function detectApiKeyHeader(headers, targetUrl, providerId) {
   if (
     provider === 'google' ||
     provider === 'gemini' ||
-    /\/v1(?:beta|alpha)?\/models\//i.test(pathname)
+    /\/(?:v1(?:beta|alpha)?\/)?models\//i.test(pathname)
   ) {
     return { name: 'x-goog-api-key', format: (key) => key };
   }
@@ -170,11 +174,11 @@ function headersToObject(headers) {
   return out;
 }
 
-function emitSlicedBuffer(buf, emitChunk) {
+async function emitSlicedBuffer(buf, emitChunk) {
   if (!buf || buf.length === 0) return;
   for (let offset = 0; offset < buf.length; offset += MAX_BODY_CHUNK_BYTES) {
     const slice = buf.subarray(offset, Math.min(offset + MAX_BODY_CHUNK_BYTES, buf.length));
-    emitChunk({
+    await emitChunk({
       type: 'body_chunk',
       data_base64: slice.toString('base64'),
     });
@@ -185,9 +189,20 @@ function emitSlicedBuffer(buf, emitChunk) {
  * Executes `http.fetch` via the OpenCode `auth.loader` hook and streams `http.chunk` frames:
  * `head` -> bounded `<= 64 KiB` raw `body_chunk` slices -> `end` -> `{ ok: true }`.
  */
-export async function executeHttpPassthrough(req, adapter, emitChunk, extraFetchOptions = {}) {
+export async function executeHttpPassthrough(req, adapter, emitChunk) {
   const extraSecrets = [];
   let loaderResult = {};
+  let timer = null;
+  let controller = null;
+  let abortListener = null;
+  let timedOut = false;
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
 
   try {
     if (!req || typeof req !== 'object') {
@@ -272,7 +287,7 @@ export async function executeHttpPassthrough(req, adapter, emitChunk, extraFetch
         : rawBody;
     }
 
-    const fetchFn = customFetch || extraFetchOptions.fallbackFetch || globalThis.fetch;
+    const fetchFn = customFetch || globalThis.fetch;
 
     const fetchInit = {
       method,
@@ -282,14 +297,68 @@ export async function executeHttpPassthrough(req, adapter, emitChunk, extraFetch
     if (body !== undefined) {
       fetchInit.body = body;
     }
-    if (typeof req.timeout_ms === 'number' && Number.isFinite(req.timeout_ms) && req.timeout_ms > 0) {
-      fetchInit.signal = AbortSignal.timeout(Math.trunc(req.timeout_ms));
+
+    const timeoutMs =
+      typeof req.timeout_ms === 'number' && Number.isFinite(req.timeout_ms) && req.timeout_ms > 0
+        ? Math.trunc(req.timeout_ms)
+        : 0;
+    const isStream = req.stream === true;
+
+    let abortPromise = null;
+    const armTimer = () => {
+      if (timeoutMs <= 0 || !controller) return;
+      clearTimer();
+      timer = setTimeout(() => {
+        timedOut = true;
+        const timeoutErr = new Error(`http.fetch timed out after ${timeoutMs}ms`);
+        timeoutErr.name = 'TimeoutError';
+        controller.abort(timeoutErr);
+      }, timeoutMs);
+      timer.unref?.();
+    };
+
+    if (timeoutMs > 0) {
+      controller = new AbortController();
+      fetchInit.signal = controller.signal;
+      abortPromise = new Promise((_, reject) => {
+        abortListener = () => {
+          const reason = controller.signal.reason;
+          reject(
+            reason instanceof Error
+              ? reason
+              : Object.assign(new Error(`http.fetch timed out after ${timeoutMs}ms`), {
+                  name: 'TimeoutError',
+                })
+          );
+        };
+        controller.signal.addEventListener('abort', abortListener, { once: true });
+      });
+      abortPromise.catch(() => {});
+      armTimer();
     }
 
-    const response = await fetchFn(targetUrl.toString(), fetchInit);
-    emitChunk({
+    const fetchPromise = Promise.resolve().then(() => fetchFn(targetUrl.toString(), fetchInit));
+    if (abortPromise) fetchPromise.catch(() => {});
+    const response = abortPromise
+      ? await Promise.race([fetchPromise, abortPromise])
+      : await fetchPromise;
+
+    const status = Number(response?.status);
+    if (!Number.isInteger(status) || status < 100 || status > 599) {
+      const err = new Error(
+        `Upstream returned invalid HTTP status code: ${String(response?.status)}`
+      );
+      err.statusCode = 502;
+      throw err;
+    }
+
+    if (isStream) {
+      armTimer();
+    }
+
+    await emitChunk({
       type: 'head',
-      status: Number(response.status) || 200,
+      status,
       headers: headersToObject(response.headers),
     });
 
@@ -297,13 +366,23 @@ export async function executeHttpPassthrough(req, adapter, emitChunk, extraFetch
       const reader = response.body.getReader();
       try {
         while (true) {
-          const { done, value } = await reader.read();
+          const readPromise = reader.read();
+          if (abortPromise) readPromise.catch(() => {});
+          const { done, value } = abortPromise
+            ? await Promise.race([readPromise, abortPromise])
+            : await readPromise;
           if (done) break;
+          if (isStream) {
+            armTimer();
+          }
           if (value && value.byteLength > 0) {
             const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-            emitSlicedBuffer(buf, emitChunk);
+            await emitSlicedBuffer(buf, emitChunk);
           }
         }
+      } catch (streamErr) {
+        await reader.cancel().catch(() => {});
+        throw streamErr;
       } finally {
         try {
           reader.releaseLock();
@@ -312,25 +391,39 @@ export async function executeHttpPassthrough(req, adapter, emitChunk, extraFetch
         }
       }
     } else if (typeof response.arrayBuffer === 'function') {
-      const ab = await response.arrayBuffer();
+      const abPromise = response.arrayBuffer();
+      if (abortPromise) abPromise.catch(() => {});
+      const ab = abortPromise
+        ? await Promise.race([abPromise, abortPromise])
+        : await abPromise;
       if (ab && ab.byteLength > 0) {
-        emitSlicedBuffer(Buffer.from(ab), emitChunk);
+        await emitSlicedBuffer(Buffer.from(ab), emitChunk);
       }
     }
 
-    emitChunk({ type: 'end' });
+    await emitChunk({ type: 'end' });
     return { ok: true };
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
     const scrubbed = scrubSecrets(adapter.scrub(rawMsg), extraSecrets);
-    const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+    const isTimeout = timedOut || err?.name === 'TimeoutError' || err?.name === 'AbortError';
+    const rawCode = err?.statusCode;
     const statusCode =
-      typeof err?.statusCode === 'number' ? err.statusCode : isTimeout ? 504 : 502;
-    emitChunk({
+      Number.isInteger(rawCode) && rawCode >= 100 && rawCode <= 599
+        ? rawCode
+        : isTimeout
+          ? 504
+          : 502;
+    await emitChunk({
       type: 'error',
       message: scrubbed,
       status_code: statusCode,
     });
     return { ok: false };
+  } finally {
+    clearTimer();
+    if (controller && abortListener) {
+      controller.signal.removeEventListener('abort', abortListener);
+    }
   }
 }

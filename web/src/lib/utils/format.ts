@@ -1,14 +1,5 @@
-import type { NavTab } from '../../ui/TopBar.tsx';
 import type { SourceTotals } from '../types.ts';
 import { CNY_RATE } from './constants.ts';
-
-export function navigateToTab(tab: NavTab): void {
-  if (typeof window === 'undefined') return;
-  const targetHash = `#/${tab}`;
-  if (window.location.hash !== targetHash) {
-    window.location.hash = targetHash;
-  }
-}
 
 export function formatNumber(n: number | undefined | null): string {
   if (n === undefined || n === null || !Number.isFinite(n)) return '0';

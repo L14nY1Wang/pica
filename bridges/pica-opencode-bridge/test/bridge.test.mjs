@@ -1,15 +1,23 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { afterEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { AuthStore, resolveStateDir } from '../src/auth-store.mjs';
-import { createBridgeRuntime } from '../src/bridge.mjs';
+import {
+  AuthStore,
+  resolveStateDir,
+  sanitizePluginId,
+  scrubSecrets,
+} from '../src/auth-store.mjs';
+import { createBridgeRuntime, parseBridgeArgs, runStdioBridge } from '../src/bridge.mjs';
 import { MAX_BODY_CHUNK_BYTES, mergeBaseUrl } from '../src/http-passthrough.mjs';
+import { validateLocalPluginPath } from '../src/opencode-adapter.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -968,5 +976,638 @@ describe('pica-opencode-bridge', () => {
     const helperRes = await callRuntime(helperRt, 'plugin.manifest');
     assert.equal(helperRes.response.error, undefined);
     assert.deepEqual(helperRes.response.result.providers, ['zebra']);
+  });
+
+  it('redirects bridged plugin console.log to scrubbed stderr without corrupting NDJSON stdout', async () => {
+    const root = makeTempDir();
+    const picaHome = path.join(root, 'pica-home');
+    const fakeHome = path.join(root, 'home');
+    fs.mkdirSync(fakeHome, { recursive: true });
+
+    const pluginFile = writePluginFixture(
+      root,
+      'noisy-plugin.mjs',
+      `console.log('module-load Authorization: Basic dXNlcjpwYXNz secret=sk-noisy-console-123456789');
+      export default async function() {
+        console.log('init-log gho_1234567890abcdef');
+        return {
+          auth: {
+            provider: 'noisy-pro',
+            methods: [{ type: 'api', label: 'Key' }],
+            async loader() {
+              console.log('loader-log x-api-key: my-noisy-secret');
+              return { models: ['noisy-1'] };
+            },
+          },
+        };
+      }`
+    );
+
+    const child = spawn(
+      process.execPath,
+      [BRIDGE_BIN, '--plugin', pluginFile, '--id', 'noisy-bridge'],
+      {
+        env: {
+          PATH: process.env.PATH || '',
+          HOME: fakeHome,
+          PICA_HOME: picaHome,
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      }
+    );
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => {
+      stdout += d.toString('utf8');
+    });
+    child.stderr.on('data', (d) => {
+      stderr += d.toString('utf8');
+    });
+
+    const requests = [
+      { jsonrpc: '2.0', id: 1, method: 'plugin.manifest', params: null },
+      { jsonrpc: '2.0', id: 2, method: 'models.list', params: null },
+    ];
+    for (const req of requests) {
+      child.stdin.write(`${JSON.stringify(req)}\n`);
+    }
+    child.stdin.end();
+
+    const exitCode = await new Promise((resolve) => child.on('close', resolve));
+    assert.equal(exitCode, 0, `stderr was: ${stderr}`);
+
+    const lines = stdout.trim().split('\n');
+    assert.equal(lines.length, 2, `stdout should only contain 2 JSON-RPC frames, got: ${stdout}`);
+    const frames = lines.map((line) => JSON.parse(line));
+    assert.equal(frames.find((f) => f.id === 1).result.id, 'noisy-bridge');
+    assert.deepEqual(frames.find((f) => f.id === 2).result, [
+      { id: 'noisy-1', display_name: 'noisy-1' },
+    ]);
+
+    assert.match(stderr, /module-load/);
+    assert.match(stderr, /init-log/);
+    assert.match(stderr, /loader-log/);
+    assert.equal(stderr.includes('dXNlcjpwYXNz'), false);
+    assert.equal(stderr.includes('sk-noisy-console-123456789'), false);
+    assert.equal(stderr.includes('gho_1234567890abcdef'), false);
+    assert.equal(stderr.includes('my-noisy-secret'), false);
+  });
+
+  it('reuses pending state for two-step start_only OAuth auto flow so authorize() runs only once', async () => {
+    const root = makeTempDir();
+    const stateDir = path.join(root, 'state');
+
+    const pluginFile = writePluginFixture(
+      root,
+      'stateful-auto-oauth.mjs',
+      `let authorizeCalls = 0;
+      export default async function() {
+        return {
+          auth: {
+            provider: 'device-pro',
+            methods: [
+              {
+                type: 'oauth',
+                label: 'Device Flow',
+                async authorize() {
+                  authorizeCalls += 1;
+                  const deviceSession = 'sess-' + authorizeCalls;
+                  return {
+                    url: 'https://auth.example/device?s=' + deviceSession,
+                    instructions: 'Enter code for ' + deviceSession,
+                    method: 'auto',
+                    async callback() {
+                      return {
+                        type: 'success',
+                        access: 'tok-' + deviceSession + '-secret123456',
+                        refresh: 'ref-' + deviceSession + '-secret123456',
+                        expires: 1893456000000,
+                        accountId: deviceSession + ':calls=' + authorizeCalls,
+                      };
+                    },
+                  };
+                },
+              },
+            ],
+            async loader() { return {}; },
+          },
+        };
+      }`
+    );
+
+    const runtime = createBridgeRuntime({ plugin: pluginFile, id: 'auto-stateful', stateDir });
+
+    const step1 = await callRuntime(runtime, 'auth.login', { method_index: 0, start_only: true });
+    assert.equal(step1.response.result.authenticated, false);
+    assert.match(step1.response.result.details, /sess-1/);
+
+    const step2 = await callRuntime(runtime, 'auth.login', { method_index: 0 });
+    assert.equal(step2.response.result.authenticated, true);
+    assert.equal(step2.response.result.account_label, 'device-pro:sess-1:calls=1');
+  });
+
+  it('routes ctx.client.auth.set refreshes to auth.provider when req.provider_id differs and preserves extra OAuth fields', async () => {
+    const root = makeTempDir();
+    const stateDir = path.join(root, 'state');
+
+    const pluginFile = writePluginFixture(
+      root,
+      'oauth-refresh-extra.mjs',
+      `export default async function(ctx) {
+        return {
+          auth: {
+            provider: 'github-copilot',
+            methods: [
+              {
+                type: 'oauth',
+                label: 'Copilot Enterprise OAuth',
+                async authorize() {
+                  return {
+                    url: 'https://ghe.example/device',
+                    instructions: 'Confirm',
+                    method: 'auto',
+                    async callback() {
+                      return {
+                        type: 'success',
+                        access: 'old-access-secret-111111',
+                        refresh: 'keep-refresh-secret-222222',
+                        expires: 1893456000000,
+                        accountId: 'octocat',
+                        enterpriseUrl: 'https://ghe.corp.example',
+                        projectId: 'proj-enterprise-42',
+                      };
+                    },
+                  };
+                },
+              },
+            ],
+            async loader(getAuth, provider) {
+              const auth = await getAuth();
+              return {
+                baseURL: 'https://api.example.com',
+                async fetch() {
+                  await ctx.client.auth.set({
+                    path: { id: provider.id },
+                    body: {
+                      ...auth,
+                      access: 'new-refreshed-secret-999999',
+                      expires: 1993456000000,
+                    },
+                  });
+                  return new Response(JSON.stringify({ enterpriseUrl: auth.enterpriseUrl, projectId: auth.projectId }), {
+                    status: 200,
+                    headers: { 'content-type': 'application/json' },
+                  });
+                },
+              };
+            },
+          },
+        };
+      }`
+    );
+
+    const runtime = createBridgeRuntime({ plugin: pluginFile, id: 'copilot-refresh', stateDir });
+    const loginRes = await callRuntime(runtime, 'auth.login', { method_index: 0 });
+    assert.equal(loginRes.response.result.authenticated, true);
+
+    const initialStored = runtime.authStore.getAuth('github-copilot');
+    assert.equal(initialStored.enterpriseUrl, 'https://ghe.corp.example');
+    assert.equal(initialStored.projectId, 'proj-enterprise-42');
+
+    // Call http.fetch with a different provider_id alias than auth.provider
+    const fetchRes = await callRuntime(runtime, 'http.fetch', {
+      provider_id: 'my-custom-alias',
+      model: 'gpt-4o',
+      method: 'POST',
+      url: 'https://plugin.local/v1/chat/completions',
+      headers: { 'content-type': 'application/json' },
+      body_base64: Buffer.from('{}').toString('base64'),
+      stream: false,
+    });
+    assert.equal(fetchRes.response.result.ok, true);
+
+    const refreshedStored = runtime.authStore.getAuth('github-copilot');
+    assert.equal(refreshedStored.access, 'new-refreshed-secret-999999');
+    assert.equal(refreshedStored.enterpriseUrl, 'https://ghe.corp.example');
+    assert.equal(refreshedStored.projectId, 'proj-enterprise-42');
+    assert.equal(runtime.authStore.getAuth('my-custom-alias'), undefined);
+    assert.equal(
+      runtime.scrub('leak new-refreshed-secret-999999'),
+      'leak [REDACTED]'
+    );
+  });
+
+  it('enforces idle vs total timeouts, cancels readers on stream error, validates HTTP status & model limits, merges overlapping/versioned URLs, and allows Windows drive paths', async () => {
+    const root = makeTempDir();
+    const stateDir = path.join(root, 'state');
+    const cancelMarker = path.join(root, 'cancel-called.txt');
+
+    const pluginFile = writePluginFixture(
+      root,
+      'edge-http-models.mjs',
+      `import fs from 'node:fs';
+      export default async function() {
+        return {
+          auth: {
+            provider: 'edge-pro',
+            methods: [{ type: 'api', label: 'Key' }],
+            async loader(getAuth, provider) {
+              provider.models['bad-limits'] = {
+                id: 'bad-limits',
+                name: 'Bad Limits',
+                limit: { context: -100, output: -1 },
+              };
+              provider.models['zero-and-float'] = {
+                id: 'zero-and-float',
+                name: 'Zero Float',
+                limit: { context: 0, output: 4096.4 },
+              };
+              return {
+                baseURL: 'https://edge.example',
+                async fetch(url) {
+                  const u = new URL(url);
+                  if (u.pathname === '/drip') {
+                    const enc = new TextEncoder();
+                    const stream = new ReadableStream({
+                      async start(ctrl) {
+                        for (let i = 0; i < 4; i += 1) {
+                          await new Promise((r) => setTimeout(r, 60));
+                          ctrl.enqueue(enc.encode('chunk-' + i + '\\n'));
+                        }
+                        ctrl.close();
+                      },
+                    });
+                    return new Response(stream, {
+                      status: 200,
+                      headers: { 'content-type': 'text/plain' },
+                    });
+                  }
+                  if (u.pathname === '/stall') {
+                    const enc = new TextEncoder();
+                    let timerId;
+                    const stream = new ReadableStream({
+                      start(ctrl) {
+                        ctrl.enqueue(enc.encode('first'));
+                        timerId = setTimeout(() => {
+                          try { ctrl.close(); } catch {}
+                        }, 2000);
+                        timerId.unref?.();
+                      },
+                      cancel() {
+                        clearTimeout(timerId);
+                        fs.writeFileSync(${JSON.stringify(cancelMarker)}, 'cancelled', 'utf8');
+                      },
+                    });
+                    return new Response(stream, {
+                      status: 200,
+                      headers: { 'content-type': 'text/plain' },
+                    });
+                  }
+                  if (u.pathname === '/response-error') {
+                    return Response.error();
+                  }
+                  if (u.pathname === '/bad-err-code') {
+                    const e = new Error('weird upstream error');
+                    e.statusCode = 0;
+                    throw e;
+                  }
+                  return new Response('ok', { status: 200 });
+                },
+              };
+            },
+          },
+        };
+      }`
+    );
+
+    const runtime = createBridgeRuntime({ plugin: pluginFile, id: 'edge-http', stateDir });
+
+    // 1. Streaming idle timeout resets per chunk (4 chunks x 60ms = 240ms > 150ms, but inter-chunk < 150ms)
+    const streamOk = await callRuntime(runtime, 'http.fetch', {
+      provider_id: 'edge-pro',
+      method: 'GET',
+      url: 'https://plugin.local/drip',
+      headers: {},
+      stream: true,
+      timeout_ms: 150,
+    });
+    assert.equal(streamOk.response.result.ok, true);
+    assert.equal(streamOk.chunks[0].type, 'head');
+    assert.equal(streamOk.chunks.at(-1).type, 'end');
+
+    // 2. Non-streaming uses a single total deadline (240ms > 150ms -> 504)
+    const nonStreamTimeout = await callRuntime(runtime, 'http.fetch', {
+      provider_id: 'edge-pro',
+      method: 'GET',
+      url: 'https://plugin.local/drip',
+      headers: {},
+      stream: false,
+      timeout_ms: 150,
+    });
+    assert.equal(nonStreamTimeout.response.result.ok, false);
+    assert.equal(nonStreamTimeout.chunks.at(-1).type, 'error');
+    assert.equal(nonStreamTimeout.chunks.at(-1).status_code, 504);
+
+    // 3. Stalled streaming response times out with 504 and calls reader.cancel()
+    const stallTimeout = await callRuntime(runtime, 'http.fetch', {
+      provider_id: 'edge-pro',
+      method: 'GET',
+      url: 'https://plugin.local/stall',
+      headers: {},
+      stream: true,
+      timeout_ms: 80,
+    });
+    assert.equal(stallTimeout.response.result.ok, false);
+    assert.equal(stallTimeout.chunks.at(-1).type, 'error');
+    assert.equal(stallTimeout.chunks.at(-1).status_code, 504);
+    assert.equal(fs.readFileSync(cancelMarker, 'utf8'), 'cancelled');
+
+    // 4. Response.error() (status 0) rejected as 502 with NO head chunk emitted
+    const respErr = await callRuntime(runtime, 'http.fetch', {
+      provider_id: 'edge-pro',
+      method: 'GET',
+      url: 'https://plugin.local/response-error',
+      headers: {},
+    });
+    assert.equal(respErr.response.result.ok, false);
+    assert.equal(respErr.chunks.length, 1);
+    assert.equal(respErr.chunks[0].type, 'error');
+    assert.equal(respErr.chunks[0].status_code, 502);
+
+    // 5. Invalid err.statusCode (0) normalized to 502
+    const badErrCode = await callRuntime(runtime, 'http.fetch', {
+      provider_id: 'edge-pro',
+      method: 'GET',
+      url: 'https://plugin.local/bad-err-code',
+      headers: {},
+    });
+    assert.equal(badErrCode.response.result.ok, false);
+    assert.equal(badErrCode.chunks[0].type, 'error');
+    assert.equal(badErrCode.chunks[0].status_code, 502);
+
+    // 6. Negative model limits are omitted; 0 & floats are normalized to non-negative ints
+    const modelsRes = await callRuntime(runtime, 'models.list');
+    const badLimits = modelsRes.response.result.find((m) => m.id === 'bad-limits');
+    assert.deepEqual(badLimits, { id: 'bad-limits', display_name: 'Bad Limits' });
+    const zeroFloat = modelsRes.response.result.find((m) => m.id === 'zero-and-float');
+    assert.deepEqual(zeroFloat, {
+      id: 'zero-and-float',
+      display_name: 'Zero Float',
+      context_window: 0,
+      max_output_tokens: 4096,
+    });
+
+    // 7. mergeBaseUrl overlapping basePath and /v4 vs synthetic /v1
+    assert.equal(
+      mergeBaseUrl('https://open.bigmodel.cn/api/paas/v4', 'https://plugin.local/v1/chat/completions').toString(),
+      'https://open.bigmodel.cn/api/paas/v4/chat/completions'
+    );
+    assert.equal(
+      mergeBaseUrl('https://open.bigmodel.cn/api/paas/v4', 'https://open.bigmodel.cn/api/paas/v4/chat/completions').toString(),
+      'https://open.bigmodel.cn/api/paas/v4/chat/completions'
+    );
+    assert.equal(
+      mergeBaseUrl('https://chatgpt.com/backend-api', 'https://chatgpt.com/backend-api/responses').toString(),
+      'https://chatgpt.com/backend-api/responses'
+    );
+    assert.equal(
+      mergeBaseUrl('https://api.example.com/custom/v1', 'https://plugin.local/v1/files').toString(),
+      'https://api.example.com/custom/v1/files'
+    );
+
+    // 8. Windows drive-letter paths pass URL scheme validation (reach file existence check)
+    assert.throws(
+      () => validateLocalPluginPath('C:\\plugins\\my-plugin.mjs'),
+      /Plugin file not found/
+    );
+    assert.throws(
+      () => validateLocalPluginPath('D:/plugins/my-plugin.mjs'),
+      /Plugin file not found/
+    );
+    assert.throws(
+      () => validateLocalPluginPath('data:text/javascript,export default {}'),
+      /Remote URLs and package specifiers are not allowed/
+    );
+  });
+
+  it('handles corrupted opencode-auth.json cleanly with JSON-RPC error instead of crashing', async () => {
+    const root = makeTempDir();
+    const stateDir = path.join(root, 'state');
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(path.join(stateDir, 'opencode-auth.json'), '{corrupted-json!!!', 'utf8');
+
+    const pluginFile = writePluginFixture(
+      root,
+      'corrupt-auth-plugin.mjs',
+      `export default async function() {
+        return {
+          auth: {
+            provider: 'corrupt-pro',
+            methods: [{ type: 'api', label: 'Key' }],
+            async loader() { return {}; },
+          },
+        };
+      }`
+    );
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let outText = '';
+    let errText = '';
+    stdout.on('data', (d) => {
+      outText += d.toString('utf8');
+    });
+    stderr.on('data', (d) => {
+      errText += d.toString('utf8');
+    });
+
+    const bridgePromise = runStdioBridge(
+      ['--plugin', pluginFile, '--id', 'corrupt-test', '--state-dir', stateDir],
+      { stdin, stdout, stderr }
+    );
+
+    stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'auth.status', params: null })}\n`);
+    stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'plugin.manifest', params: null })}\n`);
+    stdin.end();
+
+    await bridgePromise;
+
+    const frames = outText
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    const statusErr = frames.find((f) => f.id === 1);
+    assert.ok(statusErr.error, 'expected JSON-RPC error for corrupted auth store');
+    assert.equal(statusErr.error.code, -32000);
+    assert.match(errText, /error in auth\.status/);
+
+    const manifestOk = frames.find((f) => f.id === 2);
+    assert.equal(manifestOk.result.id, 'corrupt-test');
+  });
+
+  it('covers secret scrubbing variants, safe expires formatting, loader-only supports_login, string-array models, prototype-safe getAuth, CLI arg errors, versionless Gemini headers, and backpressure drain', async () => {
+    const root = makeTempDir();
+    const stateDir = path.join(root, 'state');
+
+    // 1. Secret scrubbing variants
+    const scrubbed = scrubSecrets(
+      [
+        'Authorization: Basic dXNlcjpwYXNz',
+        'Authorization: Token tok_secret_98765',
+        'Authorization: ApiKey key_secret_54321',
+        'x-api-key: ant-secret-value',
+        'x-goog-api-key: goog-secret-value',
+        'gho_1234567890abcdef',
+        'github_pat_11ABCDEFG_0123456789abcdef',
+      ].join(' | ')
+    );
+    assert.match(scrubbed, /Authorization: Basic \[REDACTED\]/);
+    assert.match(scrubbed, /Authorization: Token \[REDACTED\]/);
+    assert.match(scrubbed, /Authorization: ApiKey \[REDACTED\]/);
+    assert.match(scrubbed, /x-api-key: \[REDACTED\]/);
+    assert.match(scrubbed, /x-goog-api-key: \[REDACTED\]/);
+    assert.equal(scrubbed.includes('dXNlcjpwYXNz'), false);
+    assert.equal(scrubbed.includes('tok_secret_98765'), false);
+    assert.equal(scrubbed.includes('key_secret_54321'), false);
+    assert.equal(scrubbed.includes('ant-secret-value'), false);
+    assert.equal(scrubbed.includes('goog-secret-value'), false);
+    assert.equal(scrubbed.includes('gho_1234567890abcdef'), false);
+    assert.equal(scrubbed.includes('github_pat_11ABCDEFG_0123456789abcdef'), false);
+
+    // 2. sanitizePluginId('.') and prototype-safe AuthStore.getAuth('toString')
+    assert.throws(() => sanitizePluginId('.'), /Invalid plugin id/);
+    const store = new AuthStore(path.join(stateDir, 'proto'));
+    store.setAuth('real-provider', { type: 'api', key: 'sk-real-12345678' });
+    assert.equal(store.getAuth('toString'), undefined);
+    assert.equal(store.getAuth('constructor'), undefined);
+
+    // 3. parseBridgeArgs missing value errors
+    assert.throws(() => parseBridgeArgs(['--plugin']), /Missing value for --plugin/);
+    assert.throws(() => parseBridgeArgs(['--state-dir']), /Missing value for --state-dir/);
+    assert.throws(() => parseBridgeArgs(['--unknown']), /Unknown CLI flag: --unknown/);
+
+    // 4. Loader-only plugin: supports_login=false, string-array models, safe expires: 0 and out-of-range
+    const loaderOnlyPlugin = writePluginFixture(
+      root,
+      'loader-only.mjs',
+      `export default async function() {
+        return {
+          auth: {
+            provider: 'loader-only-pro',
+            async loader() {
+              return { models: ['str-model-1', 'str-model-2'] };
+            },
+          },
+        };
+      }`
+    );
+
+    const loaderRt = createBridgeRuntime({
+      plugin: loaderOnlyPlugin,
+      id: 'loader-only',
+      stateDir: path.join(stateDir, 'loader-only'),
+    });
+    const manifest = await callRuntime(loaderRt, 'plugin.manifest');
+    assert.equal(manifest.response.result.supports_login, false);
+
+    const models = await callRuntime(loaderRt, 'models.list');
+    assert.deepEqual(models.response.result, [
+      { id: 'str-model-1', display_name: 'str-model-1' },
+      { id: 'str-model-2', display_name: 'str-model-2' },
+    ]);
+
+    loaderRt.authStore.setAuth('loader-only-pro', {
+      type: 'oauth',
+      access: 'tok-zero-exp-123456',
+      refresh: 'ref-zero-exp-123456',
+      expires: 0,
+    });
+    const statusZero = await callRuntime(loaderRt, 'auth.status');
+    assert.equal(statusZero.response.result.authenticated, true);
+    assert.equal(statusZero.response.result.details.includes('1970-01-01'), false);
+    assert.equal(statusZero.response.result.details.includes('expires='), false);
+
+    loaderRt.authStore.setAuth('loader-only-pro', {
+      type: 'oauth',
+      access: 'tok-huge-exp-123456',
+      refresh: 'ref-huge-exp-123456',
+      expires: 1e20,
+    });
+    const statusHuge = await callRuntime(loaderRt, 'auth.status');
+    assert.equal(statusHuge.response.result.authenticated, true);
+    assert.equal(statusHuge.response.result.details.includes('expires='), false);
+
+    // 5. Versionless Gemini /models/ path injects x-goog-api-key even when provider_id is generic
+    let seenHeaders = null;
+    const upstream = await startTestServer((req, res) => {
+      seenHeaders = { ...req.headers };
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{}');
+    });
+    try {
+      const gemVersionlessPlugin = writePluginFixture(
+        root,
+        'gem-versionless.mjs',
+        `export default async function() {
+          return {
+            auth: {
+              provider: 'custom-proxy',
+              methods: [{ type: 'api', label: 'Key' }],
+              async loader(getAuth) {
+                const auth = await getAuth();
+                return { apiKey: auth?.key, baseURL: ${JSON.stringify(upstream.url)} };
+              },
+            },
+          };
+        }`
+      );
+      const gemRt = createBridgeRuntime({
+        plugin: gemVersionlessPlugin,
+        id: 'gem-vl',
+        stateDir: path.join(stateDir, 'gem-vl'),
+      });
+      await callRuntime(gemRt, 'auth.login', { api_key: 'AIzaVersionlessKey1234567' });
+      const gemRes = await callRuntime(gemRt, 'http.fetch', {
+        provider_id: 'custom-proxy',
+        method: 'POST',
+        url: 'https://plugin.local/v1beta/models/gemini-2.5-pro:generateContent',
+        headers: { 'content-type': 'application/json' },
+        body_base64: Buffer.from('{}').toString('base64'),
+      });
+      assert.equal(gemRes.response.result.ok, true);
+      assert.equal(seenHeaders['x-goog-api-key'], 'AIzaVersionlessKey1234567');
+    } finally {
+      await upstream.close();
+    }
+
+    // 6. Backpressure: writeFrame awaits 'drain' when stdout.write returns false
+    const bpStdin = new PassThrough();
+    const bpStderr = new PassThrough();
+    const bpStdout = new EventEmitter();
+    const writtenLines = [];
+    let drainWaits = 0;
+    bpStdout.write = (line) => {
+      writtenLines.push(line);
+      if (writtenLines.length === 1) {
+        drainWaits += 1;
+        setTimeout(() => bpStdout.emit('drain'), 15);
+        return false;
+      }
+      return true;
+    };
+
+    const bpBridge = runStdioBridge(
+      ['--plugin', loaderOnlyPlugin, '--id', 'bp-test', '--state-dir', path.join(stateDir, 'bp')],
+      { stdin: bpStdin, stdout: bpStdout, stderr: bpStderr }
+    );
+    bpStdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'plugin.manifest', params: null })}\n`);
+    bpStdin.end();
+    await bpBridge;
+
+    assert.equal(drainWaits, 1);
+    assert.equal(writtenLines.length, 1);
+    assert.equal(JSON.parse(writtenLines[0]).result.id, 'bp-test');
   });
 });

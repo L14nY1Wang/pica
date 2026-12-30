@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const MAX_STICKY_ENTRIES: usize = 10_000;
-const MAX_STICKY_TTL_SECS: u64 = 86_400 * 7;
+pub const MAX_STICKY_TTL_SECS: u64 = 86_400 * 7;
 
 /// Minimum cache or input tokens for long-lived prompt-cache affinity in [`StickyMode::Auto`].
 pub const AUTO_CACHE_TOKEN_THRESHOLD: u64 = 1024;
@@ -166,6 +166,10 @@ impl StickyCache {
 
     pub fn clear_dirty(&mut self) {
         self.dirty = false;
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
     }
 
     fn ensure_capacity(&mut self, key: &(String, String), now: DateTime<Utc>) {
@@ -482,11 +486,12 @@ impl StickyCache {
         out
     }
 
-    /// Replaces cache state with entries from a snapshot, dropping expired records, capping at
-    /// `MAX_STICKY_ENTRIES`, and leaving `dirty = false`.
+    /// Replaces cache state with entries from a snapshot, dropping expired records, clamping
+    /// future timestamps, capping at `MAX_STICKY_ENTRIES`, and leaving `dirty = false`.
     pub fn import_snapshot(&mut self, entries: Vec<StickySnapshotEntry>, now: DateTime<Utc>) {
         self.entries.clear();
 
+        let max_expires_at = now.checked_add_signed(Duration::seconds(MAX_STICKY_TTL_SECS as i64));
         let mut deduped: HashMap<(String, String), StickyEntry> = HashMap::new();
         for item in entries {
             if item.expires_at <= now
@@ -497,10 +502,12 @@ impl StickyCache {
                 continue;
             }
             let key = (item.scope_id, item.session_fingerprint);
+            let clamped_expires_at =
+                max_expires_at.map_or(item.expires_at, |cap| item.expires_at.min(cap));
             let candidate = StickyEntry {
                 member_key: item.member_key,
-                expires_at: item.expires_at,
-                last_activity_at: item.last_activity_at,
+                expires_at: clamped_expires_at,
+                last_activity_at: item.last_activity_at.min(now),
                 provider_id: item.provider_id,
                 model_id: item.model_id,
                 cache_worth_tokens: item.cache_worth_tokens,

@@ -1659,3 +1659,109 @@ done
         1
     );
 }
+
+#[tokio::test]
+async fn http_fetch_rejects_invalid_http_status_and_evicts_broken_worker() {
+    let tmp = TempDir::new().expect("tempdir");
+    let script = write_executable_script(
+        &tmp,
+        "http-bad-status.sh",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && id=1
+  case "$line" in
+    *'"model":"head-status-0"'*)
+      printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"head","status":0,"headers":{}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+    *'"model":"head-status-99"'*)
+      printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"head","status":99,"headers":{}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+    *'"model":"head-status-600"'*)
+      printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"head","status":600,"headers":{}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+    *'"model":"head-status-9999"'*)
+      printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"head","status":9999,"headers":{}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+    *'"model":"unary-status-0"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"status":0,"headers":{},"body_base64":""}}\n' "$id"
+      ;;
+    *'"model":"unary-status-9999"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"status":9999,"headers":{},"body_base64":""}}\n' "$id"
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"head","status":200,"headers":{"x-worker-pid":"%s"}}}\n' "$$"
+      printf '{"jsonrpc":"2.0","method":"http.chunk","params":{"type":"end"}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+    );
+    let mut entry = make_entry(&script);
+    entry.id = "http-bad-status".to_string();
+    let host = PluginHost::default();
+
+    // Establish a healthy pooled worker and record its PID.
+    let mut ok_rx1 = host
+        .http_fetch_stream(&entry, &sample_http_fetch_req("ok"))
+        .await
+        .expect("initial ok stream");
+    let pid1 = match ok_rx1.recv().await.unwrap().unwrap() {
+        PluginHttpStreamEvent::Head { headers, .. } => headers["x-worker-pid"].clone(),
+        other => panic!("expected Head, got {other:?}"),
+    };
+    assert_eq!(ok_rx1.recv().await.unwrap().unwrap(), PluginHttpStreamEvent::End);
+    assert!(ok_rx1.recv().await.is_none());
+
+    // Invalid unary status must return ProtocolError AND evict the broken persistent worker.
+    let mut bad_unary_rx = host
+        .http_fetch_stream(&entry, &sample_http_fetch_req("unary-status-0"))
+        .await
+        .expect("start unary-status-0");
+    match bad_unary_rx.recv().await.expect("error frame") {
+        Err(PluginError::ProtocolError(msg)) => {
+            assert!(msg.contains("invalid HTTP status 0"), "unexpected msg: {msg}");
+        }
+        other => panic!("expected ProtocolError for unary status 0, got: {other:?}"),
+    }
+
+    // Subsequent valid call must spawn a fresh worker PID because the broken one was evicted.
+    let mut ok_rx2 = host
+        .http_fetch_stream(&entry, &sample_http_fetch_req("ok"))
+        .await
+        .expect("post-eviction ok stream");
+    let pid2 = match ok_rx2.recv().await.unwrap().unwrap() {
+        PluginHttpStreamEvent::Head { headers, .. } => headers["x-worker-pid"].clone(),
+        other => panic!("expected Head, got {other:?}"),
+    };
+    assert_ne!(
+        pid1, pid2,
+        "broken pooled worker returning invalid unary status must be evicted"
+    );
+    assert_eq!(ok_rx2.recv().await.unwrap().unwrap(), PluginHttpStreamEvent::End);
+
+    // Every out-of-range streamed Head and unary status is rejected as ProtocolError.
+    for model in [
+        "head-status-0",
+        "head-status-99",
+        "head-status-600",
+        "head-status-9999",
+        "unary-status-9999",
+    ] {
+        let mut rx = host
+            .http_fetch_stream(&entry, &sample_http_fetch_req(model))
+            .await
+            .expect("start stream");
+        let frame = rx.recv().await.expect("error frame");
+        assert!(
+            matches!(frame, Err(PluginError::ProtocolError(ref m)) if m.contains("invalid HTTP status")),
+            "expected invalid HTTP status ProtocolError for '{model}', got: {frame:?}"
+        );
+    }
+}

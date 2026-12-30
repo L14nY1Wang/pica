@@ -44,7 +44,6 @@ export function RoutingView({
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [hoverFocus, setHoverFocus] = useState<HoverFocus | null>(null);
   const [selectedNode, setSelectedNode] = useState<TopologySelectedNode | null>(null);
-  const [drawerNowMs, setDrawerNowMs] = useState<number>(() => Date.now());
 
   const [showGroupModal, setShowGroupModal] = useState(false);
   const [editingGroup, setEditingGroup] = useState<RoutingGroup | null>(null);
@@ -54,6 +53,7 @@ export function RoutingView({
     overview,
     groups,
     providers,
+    providersLoadedAtMs,
     agents,
     quotas,
     usageRecent,
@@ -119,13 +119,6 @@ export function RoutingView({
         : graph.providers.some((p) => p.id === selectedNode.providerId);
     if (!stillPresent) setSelectedNode(null);
   }, [selectedNode, graph.sources, graph.providers]);
-
-  useEffect(() => {
-    if (!selectedNode) return;
-    setDrawerNowMs(Date.now());
-    const id = window.setInterval(() => setDrawerNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, [selectedNode]);
 
   const effectiveFocus = useMemo<HoverFocus | null>(() => {
     if (hoverFocus) return hoverFocus;
@@ -352,12 +345,13 @@ export function RoutingView({
           graph={graph}
           groups={groups}
           providers={providers}
+          providersLoadedAtMs={providersLoadedAtMs}
           agents={agents}
           healthList={healthList}
           quotas={quotas}
           decisions={decisions}
           usageRecent={usageRecent}
-          nowMs={Math.max(liveNowMs, drawerNowMs)}
+          baseNowMs={liveNowMs}
           onClose={() => setSelectedNode(null)}
           onEditGroup={openEditGroup}
         />

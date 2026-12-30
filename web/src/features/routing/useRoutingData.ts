@@ -41,6 +41,7 @@ export function useRoutingData({
   const [usageRecent, setUsageRecent] = useState<UsageRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
+  const [providersLoadedAtMs, setProvidersLoadedAtMs] = useState<number>(() => Date.now());
   const [burstKeys, setBurstKeys] = useState<Set<string>>(() => new Set());
 
   const mountedRef = useMountedRef();
@@ -157,15 +158,17 @@ export function useRoutingData({
           }),
         ]);
         if (effectiveSignal.aborted || !mountedRef.current) return;
+        const loadedAt = Date.now();
         setOverview(ov);
         setGroups(g);
         setLoaded(true);
         setProviders(p);
+        setProvidersLoadedAtMs(loadedAt);
         setAgents(a);
         setQuotas(q.length > 0 ? q : ov.quotas || []);
         const recentReqs = (u?.recent_requests || []).filter((r) => r.source !== 'local');
         setUsageRecent(recentReqs);
-        setLiveNowMs(Date.now());
+        setLiveNowMs(loadedAt);
         applyBurstDetection(ov.recent_decisions || [], recentReqs, g);
       } catch (err) {
         if (effectiveSignal.aborted || isAbortError(err) || !mountedRef.current) return;
@@ -235,6 +238,7 @@ export function useRoutingData({
     overview,
     groups,
     providers,
+    providersLoadedAtMs,
     agents,
     quotas,
     usageRecent,

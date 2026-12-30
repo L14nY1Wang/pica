@@ -380,12 +380,50 @@ pub fn scan_json_for_secrets(
                     return;
                 }
             }
-            if !is_redaction_rule_field(path) && looks_like_raw_secret_value(s) {
-                findings.push(format!("{path}: value matches raw secret pattern"));
+            if !is_redaction_rule_field(path) {
+                if has_url_embedded_password(s) {
+                    findings.push(format!("{path}: URL contains embedded password"));
+                } else if looks_like_raw_secret_value(s) {
+                    findings.push(format!("{path}: value matches raw secret pattern"));
+                }
             }
         }
         _ => {}
     }
+}
+
+fn has_url_embedded_password(s: &str) -> bool {
+    s.split_whitespace().any(token_has_url_embedded_password)
+}
+
+fn token_has_url_embedded_password(token: &str) -> bool {
+    let t = token.trim_matches(|c: char| {
+        matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '<' | '>')
+    });
+    let Some((scheme, rest)) = t.split_once("://") else {
+        return false;
+    };
+    let mut scheme_chars = scheme.chars();
+    let Some(first) = scheme_chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic()
+        || !scheme_chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return false;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some((userinfo, host_part)) = authority.rsplit_once('@') else {
+        return false;
+    };
+    if host_part.is_empty() {
+        return false;
+    }
+    let Some((_user, password)) = userinfo.split_once(':') else {
+        return false;
+    };
+    !password.is_empty()
 }
 
 fn looks_like_raw_secret_value(s: &str) -> bool {
@@ -1330,5 +1368,62 @@ mod tests {
             find_check(&passed, "Plugin binary verification").status,
             DoctorStatus::Pass
         );
+    }
+
+    #[test]
+    fn scan_json_for_secrets_detects_url_embedded_passwords_without_false_positives() {
+        // URLs with non-empty passwords must be detected without echoing the credential.
+        for bad_url in [
+            "http://alice:s3cr3tPass@proxy.example.com:8080",
+            "https://:onlypass@proxy.example.com:8443/path",
+            "socks5h://user:p@ss:word@127.0.0.1:1080",
+            "postgres://dbuser:DbPass99@db.internal:5432/app",
+            "proxy is http://u:p@127.0.0.1:7890 here",
+        ] {
+            let val = serde_json::json!({
+                "gateway": { "default_proxy": bad_url }
+            });
+            let mut findings = Vec::new();
+            scan_json_for_secrets(&val, "$", None, &mut findings);
+            assert_eq!(
+                findings.len(),
+                1,
+                "expected embedded URL password finding for '{bad_url}', got {findings:?}"
+            );
+            assert!(
+                findings[0].contains("$.gateway.default_proxy"),
+                "unexpected finding path: {:?}",
+                findings
+            );
+            assert!(
+                !findings[0].contains("s3cr3tPass")
+                    && !findings[0].contains("onlypass")
+                    && !findings[0].contains("DbPass99"),
+                "finding must never echo raw password: {:?}",
+                findings
+            );
+        }
+
+        // Clean URLs, username-only URLs, empty passwords, and `@` in path/query must NOT trigger.
+        for clean_url in [
+            "http://proxy.example.com:8080",
+            "socks5h://127.0.0.1:1080",
+            "http://***@proxy.example.com:8080",
+            "http://alice@proxy.example.com:8080",
+            "http://alice:@proxy.example.com:8080",
+            "https://example.com/user:pass@segment",
+            "https://example.com/api?email=a:b@example.com",
+            "mailto:alice@example.com",
+        ] {
+            let val = serde_json::json!({
+                "gateway": { "default_proxy": clean_url }
+            });
+            let mut findings = Vec::new();
+            scan_json_for_secrets(&val, "$", None, &mut findings);
+            assert!(
+                findings.is_empty(),
+                "clean URL '{clean_url}' triggered false positive: {findings:?}"
+            );
+        }
     }
 }

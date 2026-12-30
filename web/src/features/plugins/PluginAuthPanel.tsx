@@ -1,21 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, api } from '../../lib/api';
+import { useMountedRef } from '../../lib/hooks';
 import type {
   PluginAccountSummary,
   PluginAuthStatus,
   PluginLoginRequest,
   PluginProbeResponse,
 } from '../../lib/types';
-import { PluginAccountList, formatCheckinBadge } from './PluginAccountList';
+import { PluginAccountList } from './PluginAccountList';
 import styles from './plugins.module.css';
-
-export { formatCheckinBadge };
 
 export interface PluginAuthPanelProps {
   pluginId: string;
   defaultSite?: string;
-  initialProbe?: PluginProbeResponse | null;
-  onProbeUpdate?: (probe: PluginProbeResponse) => void;
   onNotify?: (msg: string, kind?: 'ok' | 'danger' | 'info') => void;
 }
 
@@ -74,14 +71,12 @@ const FEEDBACK_TONE_CLASS: Record<'ok' | 'info' | 'danger', string> = {
 export function PluginAuthPanel({
   pluginId,
   defaultSite,
-  initialProbe = null,
-  onProbeUpdate,
   onNotify,
 }: PluginAuthPanelProps) {
   const trimmedId = pluginId.trim();
   const [probing, setProbing] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [probe, setProbe] = useState<PluginProbeResponse | null>(initialProbe);
+  const [probe, setProbe] = useState<PluginProbeResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedSite, setSelectedSite] = useState<string>(defaultSite || '');
   const [credExpanded, setCredExpanded] = useState(false);
@@ -90,13 +85,8 @@ export function PluginAuthPanel({
   const [methodIndex, setMethodIndex] = useState('');
   const [feedback, setFeedback] = useState<{ tone: 'ok' | 'info' | 'danger'; text: string } | null>(null);
 
+  const mountedRef = useMountedRef();
   const reqSeqRef = useRef(0);
-  const onProbeUpdateRef = useRef(onProbeUpdate);
-  onProbeUpdateRef.current = onProbeUpdate;
-
-  useEffect(() => {
-    if (initialProbe) setProbe(initialProbe);
-  }, [initialProbe]);
 
   const runProbe = useCallback(async (targetId: string) => {
     const id = targetId.trim();
@@ -111,33 +101,35 @@ export function PluginAuthPanel({
     setError(null);
     try {
       const res = await api.probePlugin(id);
-      if (reqSeqRef.current !== seq) return;
+      if (!mountedRef.current || reqSeqRef.current !== seq) return;
       setProbe(res);
       setError(null);
-      onProbeUpdateRef.current?.(res);
     } catch (err) {
-      if (reqSeqRef.current !== seq) return;
+      if (!mountedRef.current || reqSeqRef.current !== seq) return;
       setProbe(null);
       setError(friendlyPluginError(id, err));
     } finally {
-      if (reqSeqRef.current === seq) setProbing(false);
+      if (mountedRef.current && reqSeqRef.current === seq) setProbing(false);
     }
-  }, []);
+  }, [mountedRef]);
 
   useEffect(() => {
+    reqSeqRef.current += 1;
     setFeedback(null);
     setCredValue('');
+    setBusyAction(null);
+    setProbe(null);
+    setError(null);
+    setProbing(false);
     if (!trimmedId) {
-      reqSeqRef.current += 1;
-      setProbe(null);
-      setError(null);
-      setProbing(false);
       return;
     }
-    if (initialProbe) return;
     const timer = window.setTimeout(() => void runProbe(trimmedId), 180);
-    return () => window.clearTimeout(timer);
-  }, [trimmedId, initialProbe, runProbe]);
+    return () => {
+      window.clearTimeout(timer);
+      reqSeqRef.current += 1;
+    };
+  }, [trimmedId, runProbe]);
 
   const providers = useMemo(() => manifestProviders(probe), [probe]);
 
@@ -153,14 +145,17 @@ export function PluginAuthPanel({
 
   async function runLoginAction(actionKey: string, payload?: PluginLoginRequest, successHint?: string) {
     if (!trimmedId || busyAction) return;
+    const targetId = trimmedId;
+    const seq = ++reqSeqRef.current;
+    setProbing(false);
     setBusyAction(actionKey);
     setFeedback(null);
     setError(null);
     try {
-      const res = await api.loginPlugin(trimmedId, payload);
+      const res = await api.loginPlugin(targetId, payload);
+      if (!mountedRef.current || reqSeqRef.current !== seq) return;
       const nextProbe: PluginProbeResponse = { manifest: res.manifest, auth_status: res.auth_status };
       setProbe(nextProbe);
-      onProbeUpdateRef.current?.(nextProbe);
 
       const promptHint = detectCredentialPrompt(res.auth_status.details);
       if (!res.auth_status.authenticated && promptHint) {
@@ -183,11 +178,14 @@ export function PluginAuthPanel({
         onNotify?.(msg, 'info');
       }
     } catch (err) {
-      const msg = friendlyPluginError(trimmedId, err);
+      if (!mountedRef.current || reqSeqRef.current !== seq) return;
+      const msg = friendlyPluginError(targetId, err);
       setFeedback({ tone: 'danger', text: msg });
       onNotify?.(msg, 'danger');
     } finally {
-      setBusyAction(null);
+      if (mountedRef.current && reqSeqRef.current === seq) {
+        setBusyAction(null);
+      }
     }
   }
 
@@ -230,13 +228,13 @@ export function PluginAuthPanel({
 
   const loginDisabled = !trimmedId || Boolean(busyAction) || Boolean(error) || supportsLogin === false;
 
-  function handleSubmitCredential(e: Event) {
-    e.preventDefault();
+  async function handleSubmitCredential() {
+    if (loginDisabled) return;
     const trimmedCred = credValue.trim();
     if (!trimmedCred) return;
     const rawIdx = methodIndex.trim();
     const parsedMethodIdx = rawIdx !== '' && Number.isInteger(Number(rawIdx)) ? Number(rawIdx) : undefined;
-    void runLoginAction(
+    await runLoginAction(
       'cred-login',
       {
         ...(credMode === 'api_key' ? { api_key: trimmedCred } : { code: trimmedCred }),
@@ -245,6 +243,14 @@ export function PluginAuthPanel({
       },
       '插件凭证已提交'
     );
+  }
+
+  function handleCredKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      void handleSubmitCredential();
+    }
   }
 
   return (
@@ -337,7 +343,7 @@ export function PluginAuthPanel({
       </div>
 
       {showInlineCredForm && supportsLogin !== false && (
-        <form class={styles.pluginCredForm} onSubmit={handleSubmitCredential}>
+        <div class={styles.pluginCredForm}>
           <div class={styles.pluginCredRow}>
             <div class="seg-group">
               <button
@@ -363,6 +369,7 @@ export function PluginAuthPanel({
               placeholder="method #0"
               title="可选：auth.methods 索引（默认 0）"
               onInput={(e) => setMethodIndex((e.currentTarget as HTMLInputElement).value)}
+              onKeyDown={handleCredKeyDown}
             />
             <input
               type={credMode === 'api_key' ? 'password' : 'text'}
@@ -371,8 +378,14 @@ export function PluginAuthPanel({
               placeholder={credMode === 'api_key' ? '输入上游 API Key…' : '粘贴 OAuth 授权码 (code)…'}
               autoComplete="off"
               onInput={(e) => setCredValue((e.currentTarget as HTMLInputElement).value)}
+              onKeyDown={handleCredKeyDown}
             />
-            <button type="submit" class="btn btn-primary btn-sm" disabled={loginDisabled || !credValue.trim()}>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              disabled={loginDisabled || !credValue.trim()}
+              onClick={() => void handleSubmitCredential()}
+            >
               {busyAction === 'cred-login' ? '提交中…' : '提交登录'}
             </button>
           </div>
@@ -384,7 +397,7 @@ export function PluginAuthPanel({
               </a>
             </div>
           )}
-        </form>
+        </div>
       )}
 
       <PluginAccountList accounts={accounts} busy={Boolean(busyAction)} onAction={runLoginAction} />

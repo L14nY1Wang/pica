@@ -1,50 +1,11 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { api, isAbortError } from '../../lib/api';
 import type { QuotaCard, QuotaWindowCard } from '../../lib/types';
-import { clampPct, computeWindowPaceRemainingPct } from '../../lib/utils/index.ts';
-
-export type QuotaPaceKind = 'ahead' | 'steady' | 'tail';
-
-export interface QuotaPaceSummary {
-  kind: QuotaPaceKind;
-  deltaPct: number;
-  elapsedPct: number;
-  label: string;
-}
-
-export function classifyQuotaPace(
-  remainingPct: number,
-  windowSecs: number | undefined | null,
-  resetsAt: string | undefined | null,
-  nowMs: number
-): QuotaPaceSummary | null {
-  const pace = computeWindowPaceRemainingPct(windowSecs, resetsAt, nowMs);
-  if (!pace) return null;
-  const rem = clampPct(remainingPct);
-  const deltaPct = pace.remainingPacePct - rem;
-  if (pace.elapsedPct >= 95) {
-    return {
-      kind: 'tail',
-      deltaPct,
-      elapsedPct: pace.elapsedPct,
-      label: '末段释放',
-    };
-  }
-  if (deltaPct > 2) {
-    return {
-      kind: 'ahead',
-      deltaPct,
-      elapsedPct: pace.elapsedPct,
-      label: `节奏超前 +${Math.round(deltaPct)}%`,
-    };
-  }
-  return {
-    kind: 'steady',
-    deltaPct,
-    elapsedPct: pace.elapsedPct,
-    label: '节拍稳健',
-  };
-}
+import {
+  type QuotaPaceSummary,
+  clampPct,
+  classifyQuotaPace,
+} from '../../lib/utils/index.ts';
 
 export interface TightestQuotaSnapshot {
   card: QuotaCard;
@@ -66,11 +27,12 @@ export function useUsageQuotas(refreshSignal = 0): UsageQuotasState {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
+    if (cards.length === 0) return;
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
     }, 30_000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [cards.length]);
 
   useEffect(() => {
     const ac = new AbortController();

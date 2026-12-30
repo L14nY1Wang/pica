@@ -1,3 +1,14 @@
+function toNonNegativeInt(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return undefined;
+  }
+  const rounded = Math.round(value);
+  if (!Number.isSafeInteger(rounded) || rounded < 0) {
+    return undefined;
+  }
+  return rounded === 0 ? 0 : rounded;
+}
+
 function normalizeModelEntry(idHint, raw) {
   if (!raw || typeof raw !== 'object') {
     const id = String(idHint || '').trim();
@@ -32,11 +43,13 @@ function normalizeModelEntry(idHint, raw) {
     id,
     display_name: displayName,
   };
-  if (typeof contextWindow === 'number' && Number.isFinite(contextWindow)) {
-    out.context_window = Math.trunc(contextWindow);
+  const safeContextWindow = toNonNegativeInt(contextWindow);
+  if (safeContextWindow !== undefined) {
+    out.context_window = safeContextWindow;
   }
-  if (typeof maxOutputTokens === 'number' && Number.isFinite(maxOutputTokens)) {
-    out.max_output_tokens = Math.trunc(maxOutputTokens);
+  const safeMaxOutputTokens = toNonNegativeInt(maxOutputTokens);
+  if (safeMaxOutputTokens !== undefined) {
+    out.max_output_tokens = safeMaxOutputTokens;
   }
   if (typeof supportsVision === 'boolean') {
     out.supports_vision = supportsVision;
@@ -54,7 +67,8 @@ function collectModels(container, outMap) {
   if (!container) return;
   if (Array.isArray(container)) {
     for (const item of container) {
-      const normalized = normalizeModelEntry(item?.id, item);
+      const idHint = typeof item === 'string' ? item : item?.id;
+      const normalized = normalizeModelEntry(idHint, item);
       if (normalized) outMap.set(normalized.id, normalized);
     }
     return;

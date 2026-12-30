@@ -200,7 +200,6 @@ export function ProviderColumn({
 
                         const candCls = [
                           styles.topoCandRow,
-                          cand.active && cand.enabled ? styles.isCandActive : '',
                           cand.cooling && cand.enabled ? styles.isCandCooling : '',
                           cand.failing && cand.enabled ? styles.isCandError : '',
                           !cand.enabled ? styles.isDisabled : '',

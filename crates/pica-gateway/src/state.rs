@@ -1609,41 +1609,35 @@ impl GatewayState {
         self.router.mark_sticky_clean();
         let entries = self.router.export_sticky_snapshot(Utc::now());
         let path = self.paths.affinity_file();
-        tokio::task::spawn_blocking(move || {
+        let write_res: Result<()> = match tokio::task::spawn_blocking(move || {
             let payload = StickySnapshotFile {
-                version: 1,
+                version: STICKY_SNAPSHOT_VERSION,
                 entries,
             };
             let bytes = serde_json::to_vec(&payload)?;
             write_atomic_secure(&path, &bytes)
         })
         .await
-        .map_err(|e| {
-            CoreError::Io(std::io::Error::other(format!(
+        {
+            Ok(inner) => inner,
+            Err(e) => Err(CoreError::Io(std::io::Error::other(format!(
                 "sticky affinity flush task failed: {e}"
-            )))
-        })??;
+            )))),
+        };
+        if let Err(err) = write_res {
+            self.router.mark_sticky_dirty();
+            return Err(err);
+        }
         Ok(())
     }
 }
 
+const STICKY_SNAPSHOT_VERSION: u32 = 1;
+
 #[derive(Debug, Serialize, Deserialize)]
 struct StickySnapshotFile {
-    #[serde(default = "default_affinity_version")]
     version: u32,
-    #[serde(default)]
     entries: Vec<StickySnapshotEntry>,
-}
-
-fn default_affinity_version() -> u32 {
-    1
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum StickySnapshotDiskFormat {
-    Wrapped(StickySnapshotFile),
-    Bare(Vec<StickySnapshotEntry>),
 }
 
 fn load_sticky_snapshot_file(path: &Path) -> Result<Vec<StickySnapshotEntry>> {
@@ -1651,11 +1645,17 @@ fn load_sticky_snapshot_file(path: &Path) -> Result<Vec<StickySnapshotEntry>> {
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let parsed: StickySnapshotDiskFormat = serde_json::from_str(&raw)?;
-    Ok(match parsed {
-        StickySnapshotDiskFormat::Wrapped(file) => file.entries,
-        StickySnapshotDiskFormat::Bare(entries) => entries,
-    })
+    let file: StickySnapshotFile = serde_json::from_str(&raw)?;
+    if file.version != STICKY_SNAPSHOT_VERSION {
+        return Err(CoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "unsupported sticky affinity snapshot version {} (expected {})",
+                file.version, STICKY_SNAPSHOT_VERSION
+            ),
+        )));
+    }
+    Ok(file.entries)
 }
 
 fn next_free_k_ref(
@@ -2366,5 +2366,86 @@ mod tests {
             state.verify_token_fast(raw_v2.as_str()),
             TokenVerifyResult::Valid(AuthPrincipal::ClientKey { id: ck_id })
         );
+    }
+
+    #[test]
+    fn sticky_snapshot_rejects_corrupt_or_bad_version_without_crashing_startup() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let paths = AppPaths::from_root(tmp.path().join("pica-home"));
+        paths.ensure_dirs().expect("dirs");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+
+        for bad_json in [
+            r#"{"corrupt":true}"#,
+            r#"{"version":2,"entries":[]}"#,
+            r#"{"version":0,"entries":[]}"#,
+            r#"[]"#,
+        ] {
+            std::fs::write(paths.affinity_file(), bad_json).expect("write bad affinity");
+            assert!(
+                load_sticky_snapshot_file(&paths.affinity_file()).is_err(),
+                "expected error for invalid affinity snapshot: {bad_json}"
+            );
+
+            let db = Arc::new(UsageDb::open_in_memory().expect("db"));
+            let state = GatewayState::new_custom(
+                paths.clone(),
+                home.clone(),
+                AppConfig::default(),
+                Arc::new(pica_core::MemorySecretStore::new()),
+                Arc::new(
+                    LocalAuthManager::from_key("pica-local-afftest0123456789abcdef")
+                        .expect("auth"),
+                ),
+                db,
+            )
+            .expect("startup must succeed with empty sticky cache on corrupt snapshot");
+            assert!(state.router.export_sticky_snapshot(Utc::now()).is_empty());
+            assert!(!state.router.is_sticky_dirty());
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_sticky_affinity_restores_dirty_flag_on_write_failure() {
+        let (_tmp, _db, state) = make_test_state();
+        let now = Utc::now();
+        state.router.import_sticky_snapshot(
+            vec![StickySnapshotEntry {
+                scope_id: "coding".to_string(),
+                session_fingerprint: "fp-retry".to_string(),
+                member_key: "openai:gpt-4o:k1".to_string(),
+                expires_at: now + chrono::Duration::minutes(10),
+                last_activity_at: now,
+                provider_id: Some("openai".to_string()),
+                model_id: Some("gpt-4o".to_string()),
+                cache_worth_tokens: Some(2048),
+            }],
+            now,
+        );
+        state.router.mark_sticky_dirty();
+        assert!(state.router.is_sticky_dirty());
+
+        // Blocking directory at affinity.json forces atomic rename to fail deterministically.
+        let affinity_path = state.paths.affinity_file();
+        std::fs::create_dir_all(&affinity_path).expect("create blocking dir");
+        let err = state.flush_sticky_affinity_async().await;
+        assert!(err.is_err(), "expected write_atomic_secure to fail onto dir");
+        assert!(
+            state.router.is_sticky_dirty(),
+            "dirty flag must be restored after failed flush so subsequent flushes retry"
+        );
+
+        // Removing the blocking directory lets the next flush succeed and clear dirty.
+        std::fs::remove_dir_all(&affinity_path).expect("remove blocking dir");
+        state
+            .flush_sticky_affinity_async()
+            .await
+            .expect("retry flush succeeds");
+        assert!(!state.router.is_sticky_dirty());
+
+        let loaded = load_sticky_snapshot_file(&affinity_path).expect("reload flushed snapshot");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].session_fingerprint, "fp-retry");
     }
 }

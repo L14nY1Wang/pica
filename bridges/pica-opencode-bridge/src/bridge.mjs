@@ -10,6 +10,14 @@ import { OpenCodeAuthAdapter } from './opencode-adapter.mjs';
 export const BRIDGE_VERSION = '0.1.2';
 export const PROTOCOL_VERSION = 1;
 
+const CLI_VALUE_FLAGS = {
+  '--plugin': 'plugin',
+  '--id': 'id',
+  '--provider': 'provider',
+  '--state-dir': 'stateDir',
+  '--config': 'config',
+};
+
 export function parseBridgeArgs(argv = []) {
   const opts = {
     plugin: '',
@@ -21,28 +29,21 @@ export function parseBridgeArgs(argv = []) {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--plugin' && i + 1 < argv.length) {
-      opts.plugin = argv[++i];
-    } else if (arg.startsWith('--plugin=')) {
-      opts.plugin = arg.slice('--plugin='.length);
-    } else if (arg === '--id' && i + 1 < argv.length) {
-      opts.id = argv[++i];
-    } else if (arg.startsWith('--id=')) {
-      opts.id = arg.slice('--id='.length);
-    } else if (arg === '--provider' && i + 1 < argv.length) {
-      opts.provider = argv[++i];
-    } else if (arg.startsWith('--provider=')) {
-      opts.provider = arg.slice('--provider='.length);
-    } else if (arg === '--state-dir' && i + 1 < argv.length) {
-      opts.stateDir = argv[++i];
-    } else if (arg.startsWith('--state-dir=')) {
-      opts.stateDir = arg.slice('--state-dir='.length);
-    } else if (arg === '--config' && i + 1 < argv.length) {
-      opts.config = argv[++i];
-    } else if (arg.startsWith('--config=')) {
-      opts.config = arg.slice('--config='.length);
-    } else if (arg.startsWith('--')) {
+    if (!arg.startsWith('--')) continue;
+
+    const eqIdx = arg.indexOf('=');
+    const flag = eqIdx >= 0 ? arg.slice(0, eqIdx) : arg;
+    const key = Object.hasOwn(CLI_VALUE_FLAGS, flag) ? CLI_VALUE_FLAGS[flag] : null;
+    if (!key) {
       throw new Error(`Unknown CLI flag: ${arg}`);
+    }
+    if (eqIdx >= 0) {
+      opts[key] = arg.slice(eqIdx + 1);
+    } else {
+      if (i + 1 >= argv.length) {
+        throw new Error(`Missing value for ${arg}`);
+      }
+      opts[key] = argv[++i];
     }
   }
 
@@ -95,17 +96,19 @@ export function createBridgeRuntime(rawOptions = {}) {
     return adapter;
   }
 
+  const scrub = (text) => (adapter ? adapter.scrub(text) : scrubSecrets(text));
+
   async function handleRequest(req, writeFrame) {
     const id = req?.id ?? null;
     const method = req?.method;
     const params = req?.params ?? {};
 
-    const sendResult = (result) => {
-      writeFrame({ jsonrpc: '2.0', id, result });
+    const sendResult = async (result) => {
+      await writeFrame({ jsonrpc: '2.0', id, result });
     };
-    const sendError = (code, message) => {
-      const safeMessage = adapter ? adapter.scrub(message) : scrubSecrets(message);
-      writeFrame({ jsonrpc: '2.0', id, error: { code, message: safeMessage } });
+    const sendError = async (code, message, alreadyScrubbed = false) => {
+      const safeMessage = alreadyScrubbed ? String(message ?? '') : scrub(message);
+      await writeFrame({ jsonrpc: '2.0', id, error: { code, message: safeMessage } });
     };
 
     if (!req || req.jsonrpc !== '2.0' || typeof method !== 'string') {
@@ -125,7 +128,7 @@ export function createBridgeRuntime(rawOptions = {}) {
             protocol_version: PROTOCOL_VERSION,
             providers: activeAdapter.getAdvertisedProviders(),
             supports_quota: false,
-            supports_login: true,
+            supports_login: activeAdapter.hasAuthMethods(),
             supports_http_fetch: true,
           });
         }
@@ -143,19 +146,13 @@ export function createBridgeRuntime(rawOptions = {}) {
           return sendResult([]);
 
         case 'http.fetch': {
-          const emitHttpChunk = (chunkParams) => {
+          const emitHttpChunk = (chunkParams) =>
             writeFrame({
               jsonrpc: '2.0',
               method: 'http.chunk',
               params: chunkParams,
             });
-          };
-          const result = await executeHttpPassthrough(
-            params,
-            activeAdapter,
-            emitHttpChunk,
-            rawOptions.fetchOptions
-          );
+          const result = await executeHttpPassthrough(params, activeAdapter, emitHttpChunk);
           return sendResult(result);
         }
 
@@ -170,11 +167,11 @@ export function createBridgeRuntime(rawOptions = {}) {
       }
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
-      const safeMsg = adapter ? adapter.scrub(rawMsg) : scrubSecrets(rawMsg);
+      const safeMsg = scrub(rawMsg);
       if (rawOptions.stderr) {
         rawOptions.stderr.write(`[${pluginId}] error in ${method}: ${safeMsg}\n`);
       }
-      return sendError(-32000, safeMsg);
+      return sendError(-32000, safeMsg, true);
     }
   }
 
@@ -183,6 +180,7 @@ export function createBridgeRuntime(rawOptions = {}) {
     stateDir,
     authStore,
     ensureAdapter,
+    scrub,
     handleRequest,
   };
 }
@@ -194,63 +192,130 @@ export async function runStdioBridge(argv = [], io = {}) {
   const env = io.env || process.env;
   const bridgeRootDir = io.bridgeRootDir || '';
 
-  const writeFrame = (frame) => {
-    stdout.write(`${JSON.stringify(frame)}\n`);
+  const hijackProcessStdout = stdout === process.stdout;
+  const origStdoutWrite = hijackProcessStdout ? process.stdout.write : null;
+  const rawStdoutWrite = origStdoutWrite
+    ? origStdoutWrite.bind(process.stdout)
+    : stdout.write.bind(stdout);
+
+  let runtime = null;
+  const scrubText = (text) => (runtime ? runtime.scrub(text) : scrubSecrets(text));
+
+  if (hijackProcessStdout) {
+    process.stdout.write = (chunk, encoding, callback) => {
+      const cb = typeof encoding === 'function' ? encoding : callback;
+      const enc = typeof encoding === 'string' ? encoding : 'utf8';
+      const raw =
+        typeof chunk === 'string'
+          ? chunk
+          : chunk instanceof Uint8Array
+            ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString(enc)
+            : String(chunk ?? '');
+      const safe = scrubText(raw);
+      return typeof cb === 'function' ? stderr.write(safe, cb) : stderr.write(safe);
+    };
+  }
+
+  const writeFrame = async (frame) => {
+    const ok = rawStdoutWrite(`${JSON.stringify(frame)}\n`);
+    if (
+      ok === false &&
+      typeof stdout.once === 'function' &&
+      !stdout.destroyed &&
+      !stdout.writableEnded
+    ) {
+      await new Promise((resolve) => {
+        const off = (ev, fn) => {
+          if (typeof stdout.off === 'function') stdout.off(ev, fn);
+          else if (typeof stdout.removeListener === 'function') stdout.removeListener(ev, fn);
+        };
+        const onDone = () => {
+          off('drain', onDone);
+          off('close', onDone);
+          off('error', onDone);
+          resolve();
+        };
+        stdout.once('drain', onDone);
+        stdout.once('close', onDone);
+        stdout.once('error', onDone);
+      });
+    }
   };
 
-  let opts;
   try {
-    opts = parseBridgeArgs(argv);
-  } catch (err) {
-    const msg = scrubSecrets(err instanceof Error ? err.message : String(err));
-    stderr.write(`[pica-opencode-bridge] argument error: ${msg}\n`);
-    process.exitCode = 2;
-    return;
-  }
-
-  let runtime;
-  try {
-    runtime = createBridgeRuntime({
-      ...opts,
-      env,
-      stderr,
-      bridgeRootDir,
-    });
-  } catch (err) {
-    const msg = scrubSecrets(err instanceof Error ? err.message : String(err));
-    stderr.write(`[pica-opencode-bridge] startup error: ${msg}\n`);
-    process.exitCode = 1;
-    return;
-  }
-
-  const rl = readline.createInterface({ input: stdin, crlfDelay: Infinity });
-  const pending = new Set();
-
-  rl.on('line', (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    let req;
+    let opts;
     try {
-      req = JSON.parse(trimmed);
+      opts = parseBridgeArgs(argv);
     } catch (err) {
-      writeFrame({
-        jsonrpc: '2.0',
-        id: null,
-        error: { code: -32700, message: `parse error: ${err.message}` },
-      });
+      const msg = scrubSecrets(err instanceof Error ? err.message : String(err));
+      stderr.write(`[pica-opencode-bridge] argument error: ${msg}\n`);
+      process.exitCode = 2;
       return;
     }
 
-    const task = runtime.handleRequest(req, writeFrame).finally(() => {
-      pending.delete(task);
-    });
-    pending.add(task);
-  });
+    try {
+      runtime = createBridgeRuntime({
+        ...opts,
+        env,
+        stderr,
+        bridgeRootDir,
+      });
+    } catch (err) {
+      const msg = scrubSecrets(err instanceof Error ? err.message : String(err));
+      stderr.write(`[pica-opencode-bridge] startup error: ${msg}\n`);
+      process.exitCode = 1;
+      return;
+    }
 
-  await new Promise((resolve) => {
-    rl.once('close', () => resolve());
-  });
-  if (pending.size > 0) {
-    await Promise.allSettled(Array.from(pending));
+    const rl = readline.createInterface({ input: stdin, crlfDelay: Infinity });
+    const pending = new Set();
+
+    rl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let req;
+      try {
+        req = JSON.parse(trimmed);
+      } catch (err) {
+        const errTask = Promise.resolve(
+          writeFrame({
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32700, message: `parse error: ${err.message}` },
+          })
+        )
+          .catch((writeErr) => {
+            const msg = scrubText(writeErr instanceof Error ? writeErr.message : String(writeErr));
+            stderr.write(`[pica-opencode-bridge] write error: ${msg}\n`);
+          })
+          .finally(() => {
+            pending.delete(errTask);
+          });
+        pending.add(errTask);
+        return;
+      }
+
+      const task = runtime
+        .handleRequest(req, writeFrame)
+        .catch((err) => {
+          const msg = scrubText(err instanceof Error ? err.message : String(err));
+          stderr.write(`[pica-opencode-bridge] unhandled request error: ${msg}\n`);
+        })
+        .finally(() => {
+          pending.delete(task);
+        });
+      pending.add(task);
+    });
+
+    await new Promise((resolve) => {
+      rl.once('close', () => resolve());
+    });
+    if (pending.size > 0) {
+      await Promise.allSettled(Array.from(pending));
+    }
+  } finally {
+    if (origStdoutWrite) {
+      process.stdout.write = origStdoutWrite;
+    }
   }
 }

@@ -1626,8 +1626,8 @@ export function computeIdealRemainingPctAt(
   const dur = quotaWindowDurationSecs(windowName);
   if (!dur) return null;
   const t = Date.parse(resetsAt);
-  if (!Number.isFinite(t)) return null;
-  const remainingSec = Math.max(0, (t - nowMs) / 1000);
+  if (!Number.isFinite(t) || t <= nowMs) return null;
+  const remainingSec = (t - nowMs) / 1000;
   return clampPct((remainingSec / dur) * 100);
 }
 
@@ -1647,6 +1647,7 @@ export interface BuildProviderDiagnosticsInput {
   quotas: QuotaSignal[];
   decisions: RoutingDecisionRecord[];
   nowMs?: number;
+  providersLoadedAtMs?: number;
 }
 
 export function buildProviderDiagnostics({
@@ -1657,6 +1658,7 @@ export function buildProviderDiagnostics({
   quotas,
   decisions,
   nowMs = Date.now(),
+  providersLoadedAtMs = nowMs,
 }: BuildProviderDiagnosticsInput): ProviderNodeDiagnostics {
   const provider =
     node.kind === 'provider'
@@ -1672,7 +1674,17 @@ export function buildProviderDiagnostics({
     ? groups.find((g) => g.id === subgroupId) ?? null
     : null;
 
-  const keyStatuses = provider?.key_statuses ?? [];
+  const elapsedSinceProvidersLoadSecs = Math.max(0, nowMs - providersLoadedAtMs) / 1000;
+  const keyStatuses: ProviderKeyStatus[] = (provider?.key_statuses ?? []).map((k) => {
+    if (k.cooldown_remaining_secs == null || k.cooldown_remaining_secs <= 0) return k;
+    return {
+      ...k,
+      cooldown_remaining_secs: Math.max(
+        0,
+        Math.ceil(k.cooldown_remaining_secs - elapsedSinceProvidersLoadSecs)
+      ),
+    };
+  });
   const keyCount = provider
     ? keyStatuses.length > 0
       ? keyStatuses.length
@@ -1844,8 +1856,11 @@ export function buildSourceDiagnostics({
     wiredAgentIds ??
     new Set(agents.filter((a) => a.wired && !a.port_drifted).map((a) => a.id));
 
+  const WINDOW_24H_MS = 24 * 3_600_000;
   const matchingUsage = usageRecent.filter((rec) => {
     if (rec.source === 'local') return false;
+    const ms = Date.parse(rec.ts);
+    if (!Number.isFinite(ms) || nowMs - ms > WINDOW_24H_MS) return false;
     if (node.kind === 'agent') {
       return rec.agent_id === node.agentId;
     }

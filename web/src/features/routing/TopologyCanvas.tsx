@@ -68,7 +68,6 @@ function renderTopoEdge(
     styles.topoEdgeGroup,
     c.phase === 'exiting' ? styles.isExiting : '',
     isDimmed ? styles.isDimmed : '',
-    isHighlighted ? styles.isHighlighted : '',
   ]
     .filter(Boolean)
     .join(' ');

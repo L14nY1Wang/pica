@@ -227,12 +227,18 @@ pub async fn serve(state: Arc<GatewayState>, host: &str, port: u16) -> CoreResul
     });
 
     let affinity_state = Arc::clone(&state);
+    let affinity_stop = Arc::new(tokio::sync::Notify::new());
+    let affinity_stop_rx = Arc::clone(&affinity_stop);
     let affinity_handle = tokio::spawn(async move {
         let mut interval = tokio::time::interval(STICKY_AFFINITY_FLUSH_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         loop {
-            interval.tick().await;
+            tokio::select! {
+                biased;
+                _ = affinity_stop_rx.notified() => break,
+                _ = interval.tick() => {}
+            }
             if let Err(err) = affinity_state.flush_sticky_affinity_async().await {
                 tracing::warn!(error = %err, "periodic sticky affinity flush failed");
             }
@@ -306,8 +312,9 @@ pub async fn serve(state: Arc<GatewayState>, host: &str, port: u16) -> CoreResul
     watch_handle.abort();
     local_sync_handle.abort();
     startup_plugin_handle.abort();
-    affinity_handle.abort();
     maintenance_handle.abort();
+    affinity_stop.notify_one();
+    let _ = affinity_handle.await;
     if let Err(err) = exit_state.flush_sticky_affinity_async().await {
         tracing::warn!(error = %err, "shutdown sticky affinity flush failed");
     }

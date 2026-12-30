@@ -3138,6 +3138,97 @@ async fn config_export_and_import_cli_redacted_and_validated() {
             .name,
         "Restored OpenAI"
     );
+
+    // Reject empty `{}`, unrelated `package.json`, malformed envelopes, and `schema_version != 1`.
+    for (label, payload) in [
+        ("empty-obj", serde_json::json!({})),
+        (
+            "package-json",
+            serde_json::json!({"name": "app", "version": "2.0.0"}),
+        ),
+        ("missing-version", serde_json::json!({"config": {}})),
+        ("empty-config-inner", serde_json::json!({"version": 1, "config": {}})),
+        ("bad-schema-version", {
+            let mut v2 = exported_json.clone();
+            v2["config"]["schema_version"] = serde_json::json!(2);
+            v2
+        }),
+    ] {
+        let p = sandbox._tmp.path().join(format!("reject-{label}.json"));
+        std::fs::write(&p, serde_json::to_string_pretty(&payload).unwrap()).expect("write bad");
+        let res = sandbox.run(&["config", "import", p.to_str().expect("utf8")]);
+        assert!(
+            !res.status.success(),
+            "config import must reject {label}: stdout={} stderr={}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    // Proxy credentials are stripped on export, re-import cleanly, and raw proxy passwords are rejected on import.
+    sandbox.write_config(|cfg| {
+        cfg.gateway.default_proxy = Some("http://gwuser:GwProxyPass99@127.0.0.1:7890".to_string());
+        if let Some(p) = cfg.find_provider_mut("openai") {
+            p.proxy = Some("http://leguser:LegProxyPass88@127.0.0.1:7891".to_string());
+            p.proxy_mode = pica_core::ProxyMode::Custom {
+                url: "http://provuser:ProvProxyPass77@127.0.0.1:7892".to_string(),
+            };
+            if let Some(k) = p.keys.first_mut() {
+                k.proxy_mode = pica_core::ProxyMode::Custom {
+                    url: "socks5h://keyuser:KeyProxyPass66@127.0.0.1:1080".to_string(),
+                };
+            }
+        }
+    });
+
+    let proxy_export_path = sandbox._tmp.path().join("proxy-backup.json");
+    sandbox.run_ok(&[
+        "config",
+        "export",
+        "-o",
+        proxy_export_path.to_str().expect("utf8"),
+    ]);
+    let proxy_export_raw = std::fs::read_to_string(&proxy_export_path).expect("read proxy export");
+    for secret in [
+        "GwProxyPass99",
+        "LegProxyPass88",
+        "ProvProxyPass77",
+        "KeyProxyPass66",
+    ] {
+        assert!(
+            !proxy_export_raw.contains(secret),
+            "exported config must strip proxy password '{secret}'"
+        );
+    }
+    assert!(proxy_export_raw.contains("http://127.0.0.1:7890"));
+    assert!(proxy_export_raw.contains("socks5h://127.0.0.1:1080"));
+
+    // Stripped export re-imports cleanly.
+    sandbox.run_ok(&[
+        "config",
+        "import",
+        proxy_export_path.to_str().expect("utf8"),
+    ]);
+    assert_eq!(
+        sandbox.read_config().gateway.default_proxy.as_deref(),
+        Some("http://127.0.0.1:7890")
+    );
+
+    // Import containing an embedded proxy password must be rejected.
+    let mut bad_proxy_json: Value = serde_json::from_str(&proxy_export_raw).expect("parse");
+    bad_proxy_json["config"]["gateway"]["default_proxy"] =
+        serde_json::json!("http://alice:InjectedProxyPass123@127.0.0.1:7890");
+    let bad_proxy_path = sandbox._tmp.path().join("bad-proxy-import.json");
+    std::fs::write(
+        &bad_proxy_path,
+        serde_json::to_string_pretty(&bad_proxy_json).unwrap(),
+    )
+    .expect("write bad proxy");
+    let bad_proxy_res = sandbox.run(&["config", "import", bad_proxy_path.to_str().expect("utf8")]);
+    assert!(
+        !bad_proxy_res.status.success(),
+        "config import must reject URL with embedded proxy password"
+    );
 }
 
 #[tokio::test]

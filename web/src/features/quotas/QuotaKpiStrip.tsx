@@ -1,8 +1,8 @@
 import { useMemo } from 'preact/hooks';
 import type { QuotaCard, QuotaWindowCard } from '../../lib/types';
 import {
-  clampPct,
-  computeWindowPaceRemainingPct,
+  type QuotaPaceTone,
+  classifyQuotaPace,
   formatCountdownCompact,
   formatQuotaPct,
   formatResetCountdown,
@@ -15,6 +15,13 @@ function toneClass(tone: 'ok' | 'warn' | 'danger' | null): string {
   if (tone === 'warn') return styles.toneWarn;
   if (tone === 'danger') return styles.toneDanger;
   return '';
+}
+
+function pacePillClass(tone: QuotaPaceTone): string {
+  if (tone === 'tail') return `${styles.qcPacePill} ${styles.isTail}`;
+  if (tone === 'danger') return `${styles.qcPacePill} ${styles.isDanger}`;
+  if (tone === 'warn') return `${styles.qcPacePill} ${styles.isWarn}`;
+  return `${styles.qcPacePill} ${styles.isOk}`;
 }
 
 export interface QuotaKpiStripProps {
@@ -69,16 +76,13 @@ export function QuotaKpiStrip({ cards, nowMs }: QuotaKpiStripProps) {
     ? quotaRemainingTone(kpiMetrics.tightest.window.remaining_pct)
     : null;
   const tightestPace = kpiMetrics.tightest
-    ? computeWindowPaceRemainingPct(
+    ? classifyQuotaPace(
+        kpiMetrics.tightest.window.remaining_pct,
         kpiMetrics.tightest.window.window_secs,
         kpiMetrics.tightest.window.resets_at,
         nowMs
       )
     : null;
-  const tightestPaceDelta =
-    kpiMetrics.tightest && tightestPace
-      ? tightestPace.remainingPacePct - clampPct(kpiMetrics.tightest.window.remaining_pct)
-      : null;
 
   const soonestCountdown = kpiMetrics.soonest
     ? formatCountdownCompact(kpiMetrics.soonest.window.resets_at)
@@ -111,23 +115,9 @@ export function QuotaKpiStrip({ cards, nowMs }: QuotaKpiStripProps) {
               ? `${formatQuotaPct(kpiMetrics.tightest.window.remaining_pct)}%`
               : '—'}
           </div>
-          {tightestPace && tightestPaceDelta !== null && (
-            <span
-              class={
-                tightestPace.elapsedPct >= 95
-                  ? `${styles.qcPacePill} ${styles.isTail}`
-                  : tightestPaceDelta > 2
-                    ? tightestPaceDelta > 15
-                      ? `${styles.qcPacePill} ${styles.isDanger}`
-                      : `${styles.qcPacePill} ${styles.isWarn}`
-                    : `${styles.qcPacePill} ${styles.isOk}`
-              }
-            >
-              {tightestPace.elapsedPct >= 95
-                ? '末段释放'
-                : tightestPaceDelta > 2
-                  ? `超前 +${Math.round(tightestPaceDelta)}%`
-                  : '节拍稳健'}
+          {tightestPace && (
+            <span class={pacePillClass(tightestPace.tone)}>
+              {tightestPace.shortLabel}
             </span>
           )}
         </div>

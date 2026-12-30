@@ -314,18 +314,6 @@
   color: var(--text);
 }
 
-.qc-forecast-headline.tone-ok {
-  color: var(--ok);
-}
-
-.qc-forecast-headline.tone-warn {
-  color: var(--warn);
-}
-
-.qc-forecast-headline.tone-danger {
-  color: var(--danger);
-}
-
 .qc-forecast-headline.tone-muted {
   color: var(--text-muted);
   font-weight: 500;
@@ -596,22 +584,6 @@
   font-weight: 550;
   white-space: nowrap;
   cursor: help;
-}
-
-.qc-win-forecast-hint.tone-ok {
-  color: var(--ok);
-}
-
-.qc-win-forecast-hint.tone-warn {
-  color: var(--warn);
-}
-
-.qc-win-forecast-hint.tone-danger {
-  color: var(--danger);
-}
-
-.qc-win-forecast-hint.tone-muted {
-  color: var(--text-subtle);
 }
 
 /* Compact multi-account / multi-key breakdown */

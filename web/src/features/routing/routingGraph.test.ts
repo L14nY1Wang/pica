@@ -578,10 +578,15 @@ test('formatCooldownCountdown, formatDurationSecsCompact, and computeIdealRemain
     computeIdealRemainingPctAt('5h', '2026-12-29T12:30:00Z', nowMs),
     50
   );
-  // Daily window expired -> 0%
+  // Daily window expired -> null
   assert.equal(
     computeIdealRemainingPctAt('daily', '2026-12-29T09:00:00Z', nowMs),
-    0
+    null
+  );
+  // Exact boundary (t === nowMs) -> null
+  assert.equal(
+    computeIdealRemainingPctAt('daily', '2026-12-29T10:00:00Z', nowMs),
+    null
   );
   assert.equal(computeIdealRemainingPctAt('unknown', '2026-12-29T12:00:00Z', nowMs), null);
 });
@@ -800,6 +805,26 @@ test('buildSourceDiagnostics aggregates agent and API-direct gateway traffic whi
       reasoning_tokens: 0,
       cost_usd: 0,
       latency_ms: 200,
+      redacted_count: 0,
+      streamed: false,
+    },
+    {
+      id: 'gw-omp-stale-3d',
+      ts: '2026-12-26T10:00:00Z', // 3 days old -> excluded from 24h source diagnostics
+      source: 'gateway',
+      provider_id: 'anthropic',
+      model_id: 'claude-sonnet-4',
+      group_id: 'coding',
+      agent_id: 'omp',
+      protocol: 'anthropic',
+      status_code: 500,
+      input_tokens: 5000,
+      output_tokens: 2000,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      reasoning_tokens: 0,
+      cost_usd: 1.5,
+      latency_ms: 9999,
       redacted_count: 0,
       streamed: false,
     },
@@ -1033,4 +1058,80 @@ test('buildProviderDiagnostics clears expired cooldowns when nowMs advances past
   assert.equal(diagAtT1.candidates[0].cooldownRemainingSecs, null);
   assert.equal(diagAtT1.healthSummary.coolingCount, 0);
   assert.equal(diagAtT1.healthSummary.healthyCount, 1);
+});
+
+test('buildProviderDiagnostics decays key cooldowns relative to providersLoadedAtMs and clears once expired', () => {
+  const loadedAt = Date.parse('2026-12-29T10:00:00Z');
+  const anthropic: ProviderWithStatus = {
+    ...makeProvider('anthropic', ['claude-sonnet-4']),
+    key_count: 2,
+    key_refs: ['provider:anthropic:k1', 'provider:anthropic:k2'],
+    key_statuses: [
+      {
+        key_ref: 'provider:anthropic:k1',
+        label: 'primary',
+        enabled: true,
+        has_secret: true,
+        cooldown_remaining_secs: 90,
+        proxy_mode: { mode: 'inherit' },
+        weight: 1,
+      },
+      {
+        key_ref: 'provider:anthropic:k2',
+        label: 'backup',
+        enabled: true,
+        has_secret: true,
+        cooldown_remaining_secs: null,
+        proxy_mode: { mode: 'inherit' },
+        weight: 1,
+      },
+    ],
+  };
+  const group = makeGroup('coding', [
+    { provider_id: 'anthropic', model_id: 'claude-sonnet-4', weight: 1, enabled: true },
+  ]);
+  const graph = buildRoutingGraph({
+    groups: [group],
+    providers: [anthropic],
+    wiredAgents: [],
+    decisions: [],
+    usageRecent: [],
+    healthList: [],
+    quotas: [],
+    scope: 'all',
+    nowMs: loadedAt,
+  });
+  const node = graph.providers.find((p) => p.id === 'anthropic');
+  assert.ok(node);
+
+  // 30.2s after providers loaded -> ceil(90 - 30.2) = 60s remaining
+  const midDiag = buildProviderDiagnostics({
+    node,
+    providers: [anthropic],
+    groups: [group],
+    healthList: [],
+    quotas: [],
+    decisions: [],
+    nowMs: loadedAt + 30_200,
+    providersLoadedAtMs: loadedAt,
+  });
+  assert.equal(midDiag.keyStatuses[0].cooldown_remaining_secs, 60);
+  assert.equal(midDiag.keyStatuses[1].cooldown_remaining_secs, null);
+  assert.equal(midDiag.coolingKeyCount, 1);
+  assert.equal(midDiag.healthSummary.nextCooldownExpirySecs, 60);
+
+  // 95s after providers loaded -> cooldown expired
+  const expiredDiag = buildProviderDiagnostics({
+    node,
+    providers: [anthropic],
+    groups: [group],
+    healthList: [],
+    quotas: [],
+    decisions: [],
+    nowMs: loadedAt + 95_000,
+    providersLoadedAtMs: loadedAt,
+  });
+  assert.equal(expiredDiag.keyStatuses[0].cooldown_remaining_secs, 0);
+  assert.equal(expiredDiag.coolingKeyCount, 0);
+  assert.equal(expiredDiag.healthSummary.nextCooldownExpirySecs, null);
 });

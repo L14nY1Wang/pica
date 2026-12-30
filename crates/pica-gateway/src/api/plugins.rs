@@ -116,6 +116,9 @@ const MAX_PACKAGE_JSON_BYTES: u64 = 64 * 1024;
 /// (`<exe_dir>/package.json` or `<exe_dir>/../package.json`), returning `(None, None)` if absent.
 fn read_plugin_package_meta(executable: &str) -> (Option<String>, Option<String>) {
     let exe_path = PathBuf::from(executable.trim());
+    if !exe_path.is_absolute() {
+        return (None, None);
+    }
     let Some(parent) = exe_path.parent() else {
         return (None, None);
     };
@@ -390,8 +393,16 @@ pub async fn refresh_plugin_quotas(
             continue;
         }
         state.router.ingest_quota(signal.clone());
-        state.upsert_quota_async(signal.clone()).await?;
         quotas.push(signal);
+    }
+    if !quotas.is_empty() {
+        let db = Arc::clone(&state.db);
+        let batch = quotas.clone();
+        tokio::task::spawn_blocking(move || db.upsert_quotas_batch(&batch))
+            .await
+            .map_err(|e| {
+                GatewayError::ServiceUnavailable(format!("quota batch upsert task failed: {e}"))
+            })??;
     }
     let updated = quotas.len();
     Ok(Json(PluginQuotasResponse { updated, quotas }))
@@ -436,4 +447,54 @@ pub async fn delete_plugin(
         return Err(GatewayError::NotFound(format!("plugin not found: {id}")));
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_plugin_package_meta_checks_sibling_parent_and_rejects_relative_paths() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+
+        // 1. Sibling package.json alongside executable.
+        let sibling_dir = tmp.path().join("sibling-plugin");
+        std::fs::create_dir_all(&sibling_dir).expect("mkdir sibling");
+        let sibling_exe = sibling_dir.join("plugin.mjs");
+        std::fs::write(&sibling_exe, "#!/usr/bin/env node\n").expect("write sibling exe");
+        std::fs::write(
+            sibling_dir.join("package.json"),
+            r#"{"name":"sibling","version":"1.2.3","description":"Sibling plugin"}"#,
+        )
+        .expect("write sibling package.json");
+        assert_eq!(
+            read_plugin_package_meta(sibling_exe.to_str().expect("utf8")),
+            (Some("1.2.3".to_string()), Some("Sibling plugin".to_string()))
+        );
+
+        // 2. Parent package.json (`<pkg>/bin/plugin.mjs` -> `<pkg>/package.json`).
+        let parent_pkg = tmp.path().join("parent-plugin");
+        let parent_bin = parent_pkg.join("bin");
+        std::fs::create_dir_all(&parent_bin).expect("mkdir bin");
+        let parent_exe = parent_bin.join("plugin.mjs");
+        std::fs::write(&parent_exe, "#!/usr/bin/env node\n").expect("write parent exe");
+        std::fs::write(
+            parent_pkg.join("package.json"),
+            r#"{"name":"parent","version":"2.4.0","description":"Parent plugin"}"#,
+        )
+        .expect("write parent package.json");
+        assert_eq!(
+            read_plugin_package_meta(parent_exe.to_str().expect("utf8")),
+            (Some("2.4.0".to_string()), Some("Parent plugin".to_string()))
+        );
+
+        // 3. Relative executable paths must be rejected cleanly (returning `(None, None)`).
+        for rel in ["plugin.mjs", "bin/plugin.mjs", "./package.json", "../web/package.json"] {
+            assert_eq!(
+                read_plugin_package_meta(rel),
+                (None, None),
+                "relative path '{rel}' must return (None, None)"
+            );
+        }
+    }
 }

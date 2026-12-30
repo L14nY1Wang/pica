@@ -126,7 +126,7 @@
 ### 1. 环境要求与快速上手
 
 - **前置条件**：本机已安装 Node.js >= 20（`node --version`），且你已手动在本地准备好兼容 `@opencode-ai/plugin` 的本地插件文件（`.mjs` / `.js`）。
-- **步骤 1：注册桥接插件**（通过重复 `--arg` 传递桥接参数，`pica` 自动计算并锁定 `pica-opencode-bridge.mjs` 的 SHA-256）：
+- **步骤 1：注册桥接插件**（通过重复 `--arg` 传递桥接参数，`pica` 自动计算并锁定 `bin/pica-opencode-bridge.mjs` 启动脚本的 SHA-256）：
 
 ```sh
 pica plugin add opencode-demo \
@@ -173,7 +173,8 @@ pica plugin models opencode-demo
 4. **URL 版本前缀智能合并 & Fail-Closed**：
    - 遵循 OpenCode（Vercel AI SDK）语义：当 `auth.loader` 返回 `baseURL` 时，既会去重重复的 `/v1`、`/v1beta` 等版本前缀（例如 `.../v1` + `https://plugin.local/v1/chat/completions` -> `.../v1/chat/completions`），也会对不带版本段的定制 `baseURL`（如 `https://chatgpt.com/backend-api`、`https://api.githubcopilot.com`）剥离 `pica-gateway` 合成的前置 `/v1`、`/v1beta`，保留查询参数。
    - 若解析后目标主机仍为 `plugin.local`（即插件未返回 `baseURL` 且 Provider 未配置 `base_url`），桥接器立即 Fail-Closed 返回 `http.chunk` `error`（`status_code: 400`）。
-5. **敏感信息脱敏**：`auth.status` 仅返回掩码后的摘要；捕获的 `fetch` 异常与 `stderr` 日志均会剥离 `Bearer`、常见 API Key 及查询参数密钥。
+5. **敏感信息脱敏**：`auth.status` 仅返回掩码后的摘要；捕获的 `fetch` 异常、`stderr` 日志以及被桥接插件意外输出到 `stdout` 的内容均会剥离 `Bearer` / `Basic` / `Token` / `ApiKey`、`x-api-key`、`x-goog-api-key`、常见 API/GitHub 令牌及查询参数密钥。
+6. **SHA-256 校验边界**：通过 `pica plugin add` 注册 `bin/pica-opencode-bridge.mjs` 时，宿主仅锁定该**启动器脚本**本身（及 `bin/` 同目录 `SHA256SUMS` 清单内列出的文件）。启动器运行期加载的 `../src/*.mjs` 模块与通过 `--plugin <path>` 动态 `import()` 的目标插件文件（及其本地依赖）**不在**仅针对 `bin/` 的哈希校验覆盖范围内；如需端到端完整性保护，请对 `bridges/pica-opencode-bridge/src/*.mjs` 与 `--plugin` 目标文件单独校验哈希（或将其置于只读受控目录 / 打包为单一受锁定的入口文件）。
 
 ### 3. 兼容性范围声明
 

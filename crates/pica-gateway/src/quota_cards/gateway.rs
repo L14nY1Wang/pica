@@ -12,9 +12,9 @@ use tokio::time::timeout;
 use tracing::debug;
 
 use crate::quota_cards::{
-    clamp_pct, infer_window_secs, infer_window_secs_with_reset, key_account_label, mask_if_email,
-    parse_timestamp_value, round2, value_as_f64, value_as_u64, window_label, QuotaCard,
-    QuotaWindowCard, MULTI_ACCOUNT_POOL_LABEL,
+    clamp_pct, earliest_reset, infer_window_secs, infer_window_secs_with_reset, key_account_label,
+    mask_if_email, parse_timestamp_value, round2, value_as_f64, value_as_u64, window_label,
+    QuotaCard, QuotaWindowCard, MULTI_ACCOUNT_POOL_LABEL,
 };
 use crate::state::GatewayState;
 
@@ -104,13 +104,19 @@ async fn fetch_single_plugin_cards(
     let now = Utc::now();
     match timeout(PLUGIN_QUOTA_TIMEOUT, state.plugins.fetch_quotas(entry)).await {
         Ok(Ok(signals)) => {
+            let mut db_batch = Vec::with_capacity(signals.len());
             for sig in &signals {
                 let pid = plugin_signal_provider_id(sig, &entry.id);
                 if !is_configured_plugin_provider(config, &entry.id, pid) {
                     continue;
                 }
                 state.router.ingest_quota(sig.clone());
-                let _ = state.upsert_quota_async(sig.clone()).await;
+                db_batch.push(sig.clone());
+            }
+            if !db_batch.is_empty() {
+                let db = std::sync::Arc::clone(&state.db);
+                let _ =
+                    tokio::task::spawn_blocking(move || db.upsert_quotas_batch(&db_batch)).await;
             }
             let auth_status = if manifest.supports_login {
                 timeout(PLUGIN_AUTH_STATUS_TIMEOUT, state.plugins.auth_status(entry))
@@ -351,41 +357,6 @@ fn matched_plugin_accounts_for_provider(
     matched
 }
 
-fn common_or_first_plan(plans: impl Iterator<Item = Option<String>>) -> Option<String> {
-    let mut first: Option<String> = None;
-    for plan in plans.flatten() {
-        let trimmed = plan.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if first.is_none() {
-            first = Some(trimmed.to_string());
-        }
-    }
-    first
-}
-
-fn earliest_reset(
-    resets: impl Iterator<Item = Option<DateTime<Utc>>>,
-    now: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
-    let mut earliest_future: Option<DateTime<Utc>> = None;
-    let mut earliest_any: Option<DateTime<Utc>> = None;
-    for r in resets.flatten() {
-        earliest_any = Some(match earliest_any {
-            Some(prev) => prev.min(r),
-            None => r,
-        });
-        if r > now {
-            earliest_future = Some(match earliest_future {
-                Some(prev) => prev.min(r),
-                None => r,
-            });
-        }
-    }
-    earliest_future.or(earliest_any)
-}
-
 fn windows_from_plugin_accounts(
     accounts: &[ParsedPluginAccountQuota],
     now: DateTime<Utc>,
@@ -492,7 +463,13 @@ fn windows_from_plugin_accounts(
         });
     }
 
-    let plan = common_or_first_plan(accounts.iter().map(|a| a.plan.clone()));
+    let plan = accounts.iter().find_map(|a| {
+        a.plan
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    });
     let account = Some(format!("{} 个账号", accounts.len()));
     (plan, account, windows)
 }

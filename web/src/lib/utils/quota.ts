@@ -107,6 +107,63 @@ export function computeWindowPaceRemainingPct(
   return { remainingPacePct, elapsedPct };
 }
 
+export type QuotaPaceKind = 'ahead' | 'steady' | 'tail';
+export type QuotaPaceTone = 'ok' | 'warn' | 'danger' | 'tail';
+
+export interface QuotaPaceSummary {
+  kind: QuotaPaceKind;
+  tone: QuotaPaceTone;
+  remainingPacePct: number;
+  deltaPct: number;
+  elapsedPct: number;
+  label: string;
+  shortLabel: string;
+}
+
+export function classifyQuotaPace(
+  remainingPct: number,
+  windowSecs: number | undefined | null,
+  resetsAt: string | undefined | null,
+  nowMs: number = Date.now()
+): QuotaPaceSummary | null {
+  const pace = computeWindowPaceRemainingPct(windowSecs, resetsAt, nowMs);
+  if (!pace) return null;
+  const rem = clampPct(remainingPct);
+  const deltaPct = pace.remainingPacePct - rem;
+  if (pace.elapsedPct >= 95) {
+    return {
+      kind: 'tail',
+      tone: 'tail',
+      remainingPacePct: pace.remainingPacePct,
+      deltaPct,
+      elapsedPct: pace.elapsedPct,
+      label: '末段释放',
+      shortLabel: '末段释放',
+    };
+  }
+  if (deltaPct > 2) {
+    const deltaRounded = Math.round(deltaPct);
+    return {
+      kind: 'ahead',
+      tone: deltaPct > 15 ? 'danger' : 'warn',
+      remainingPacePct: pace.remainingPacePct,
+      deltaPct,
+      elapsedPct: pace.elapsedPct,
+      label: `节奏超前 +${deltaRounded}%`,
+      shortLabel: `超前 +${deltaRounded}%`,
+    };
+  }
+  return {
+    kind: 'steady',
+    tone: 'ok',
+    remainingPacePct: pace.remainingPacePct,
+    deltaPct,
+    elapsedPct: pace.elapsedPct,
+    label: '节拍稳健',
+    shortLabel: '节拍稳健',
+  };
+}
+
 export function formatResetCountdown(
   resetsAt: string | undefined | null,
   nowMs: number = Date.now()

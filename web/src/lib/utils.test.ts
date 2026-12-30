@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   actionDotTone,
   buildRestartRedirectUrl,
+  classifyQuotaPace,
   computeWindowPaceRemainingPct,
   fmtCount,
   formatClockTime,
@@ -599,4 +600,56 @@ test('formatWindowApiPriceEstimate formats observed and peer API valuations in U
   assert.equal(isMemberBreakdownPool('分账号明细'), true);
   assert.equal(isMemberBreakdownPool('分 Key 明细'), true);
   assert.equal(isMemberBreakdownPool('Gemini Models'), false);
+});
+
+test('classifyQuotaPace handles tail (95%), steady (+2%), warn (+2.1%), danger (+15.1%), and expired/missing windows', () => {
+  const nowMs = Date.parse('2026-12-29T10:00:00Z');
+  const windowSecs = 10_000;
+  // Halfway through window -> 50% elapsed, 50% ideal remaining
+  const halfwayReset = new Date(nowMs + 5_000 * 1000).toISOString();
+
+  // +2.0% delta (remaining = 48%) -> steady / ok
+  const steadyBoundary = classifyQuotaPace(48, windowSecs, halfwayReset, nowMs);
+  assert.ok(steadyBoundary);
+  assert.equal(steadyBoundary.kind, 'steady');
+  assert.equal(steadyBoundary.tone, 'ok');
+  assert.equal(steadyBoundary.label, '节拍稳健');
+  assert.equal(steadyBoundary.shortLabel, '节拍稳健');
+
+  // +2.1% delta (remaining = 47.9%) -> ahead / warn
+  const warnBoundary = classifyQuotaPace(47.9, windowSecs, halfwayReset, nowMs);
+  assert.ok(warnBoundary);
+  assert.equal(warnBoundary.kind, 'ahead');
+  assert.equal(warnBoundary.tone, 'warn');
+  assert.equal(warnBoundary.label, '节奏超前 +2%');
+  assert.equal(warnBoundary.shortLabel, '超前 +2%');
+
+  // +15.0% delta (remaining = 35%) -> still warn
+  const warnUpper = classifyQuotaPace(35, windowSecs, halfwayReset, nowMs);
+  assert.ok(warnUpper);
+  assert.equal(warnUpper.kind, 'ahead');
+  assert.equal(warnUpper.tone, 'warn');
+
+  // +15.1% delta (remaining = 34.9%) -> ahead / danger
+  const dangerBoundary = classifyQuotaPace(34.9, windowSecs, halfwayReset, nowMs);
+  assert.ok(dangerBoundary);
+  assert.equal(dangerBoundary.kind, 'ahead');
+  assert.equal(dangerBoundary.tone, 'danger');
+  assert.equal(dangerBoundary.label, '节奏超前 +15%');
+  assert.equal(dangerBoundary.shortLabel, '超前 +15%');
+
+  // 95% elapsed (5% remaining time = 500s) -> tail regardless of high delta
+  const tailReset = new Date(nowMs + 500 * 1000).toISOString();
+  const tail = classifyQuotaPace(0, windowSecs, tailReset, nowMs);
+  assert.ok(tail);
+  assert.equal(tail.kind, 'tail');
+  assert.equal(tail.tone, 'tail');
+  assert.equal(tail.label, '末段释放');
+  assert.equal(tail.shortLabel, '末段释放');
+
+  // Expired or missing inputs -> null
+  assert.equal(classifyQuotaPace(50, windowSecs, new Date(nowMs).toISOString(), nowMs), null);
+  assert.equal(classifyQuotaPace(50, windowSecs, new Date(nowMs - 1000).toISOString(), nowMs), null);
+  assert.equal(classifyQuotaPace(50, null, halfwayReset, nowMs), null);
+  assert.equal(classifyQuotaPace(50, windowSecs, null, nowMs), null);
 });

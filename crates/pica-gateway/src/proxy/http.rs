@@ -13,7 +13,7 @@ use pica_core::{
 };
 use pica_proto::{
     decode_response, encode_request, encode_response, extract_upstream_error_details,
-    upstream_path, CanonicalRequest, CanonicalUsage, StreamDecoder,
+    upstream_path, CanonicalRequest, CanonicalResponse, CanonicalUsage, StreamDecoder,
 };
 use pica_redact::RedactionEngine;
 use pica_router::{
@@ -36,6 +36,233 @@ use crate::transport::{
 use crate::GatewayState;
 
 const MAX_UPSTREAM_ERROR_SNIPPET_BYTES: usize = 4096;
+
+pub(crate) struct UpstreamErrorInfo {
+    pub status_code: Option<u16>,
+    pub retry_after_secs: Option<u64>,
+    pub message: Option<String>,
+    pub error_type: Option<String>,
+    pub error_code: Option<String>,
+    pub error_kind: &'static str,
+}
+
+/// Extracts and persists rate-limit quota signals from response headers.
+pub(crate) async fn ingest_ratelimit_headers(
+    state: &GatewayState,
+    member_key: &str,
+    header_pairs: &[(String, String)],
+    now: DateTime<Utc>,
+) {
+    let signals = parse_ratelimit_headers(member_key, header_pairs, now);
+    for signal in signals {
+        state.router.ingest_quota(signal.clone());
+        if let Err(err) = state.upsert_quota_async(signal).await {
+            tracing::warn!(error = %err, "failed to persist quota signal");
+        }
+    }
+}
+
+/// Shared non-2xx / upstream-error failover and usage accounting handler.
+///
+/// Validates `status_code` against `100..=599` before failover classification and usage
+/// recording so out-of-range status codes (e.g. `0` or `9999`) never block failover or
+/// pollute `usage.db`.
+pub(crate) async fn handle_upstream_error_outcome(
+    state: &GatewayState,
+    candidate: &RouteCandidate,
+    plan: &RoutePlan,
+    usage_ctx: UsageContext<'_>,
+    err_info: UpstreamErrorInfo,
+) -> CandidateOutcome {
+    let valid_status = err_info.status_code.filter(|c| (100..=599).contains(c));
+    if let Some(code) = valid_status {
+        if !should_failover(Some(code), &plan.failover_on_statuses) {
+            let mapped = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
+            let msg = err_info
+                .message
+                .unwrap_or_else(|| format!("upstream returned HTTP {code}"));
+            record_usage(
+                state,
+                usage_ctx,
+                code,
+                CanonicalUsage::default(),
+                0.0,
+                None,
+                Some(err_info.error_kind),
+            )
+            .await;
+            return CandidateOutcome::Fatal(GatewayError::upstream(
+                mapped,
+                msg,
+                err_info.error_type,
+                err_info.error_code,
+            ));
+        }
+    }
+
+    let failure_status = valid_status.or(Some(502));
+    record_candidate_failure(
+        &state.router,
+        candidate,
+        failure_status,
+        err_info.retry_after_secs,
+        plan,
+        Utc::now(),
+    );
+    let err = if valid_status == Some(429) {
+        GatewayError::upstream(
+            StatusCode::TOO_MANY_REQUESTS,
+            err_info
+                .message
+                .unwrap_or_else(|| "upstream rate limited (HTTP 429)".to_string()),
+            err_info.error_type,
+            err_info.error_code,
+        )
+    } else {
+        let fallback = match valid_status {
+            Some(code) => format!("upstream error (HTTP {code})"),
+            None => "upstream error".to_string(),
+        };
+        GatewayError::upstream(
+            StatusCode::BAD_GATEWAY,
+            err_info.message.unwrap_or(fallback),
+            err_info.error_type,
+            err_info.error_code,
+        )
+    };
+    CandidateOutcome::Retry(err)
+}
+
+/// Shared non-streaming response finalizer: encodes `CanonicalResponse` to `in_proto`,
+/// records route success and usage, builds the HTTP 200 JSON response, and attaches
+/// gateway telemetry headers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn finalize_canonical_response(
+    state: &GatewayState,
+    candidate: &RouteCandidate,
+    group_cfg: Option<&RoutingGroup>,
+    plan: &RoutePlan,
+    model_info: Option<&ModelInfo>,
+    canonical_resp: CanonicalResponse,
+    usage_ctx: UsageContext<'_>,
+    session_fp: &str,
+) -> CandidateOutcome {
+    // Encode downstream response BEFORE recording route success & usage so encode failures
+    // never emit premature/duplicate req_id rows on failover retry.
+    let encoded = match encode_response(usage_ctx.in_proto, &canonical_resp) {
+        Ok(b) => b,
+        Err(err) => {
+            record_candidate_failure(
+                &state.router,
+                candidate,
+                Some(502),
+                None,
+                plan,
+                Utc::now(),
+            );
+            return CandidateOutcome::Retry(GatewayError::BadGateway(format!(
+                "failed to encode downstream response: {err}"
+            )));
+        }
+    };
+
+    let req_id = usage_ctx.req_id;
+    let cost_usd = estimate_usage_cost(model_info, &canonical_resp.usage);
+    record_route_success(
+        &state.router,
+        candidate,
+        group_cfg,
+        session_fp,
+        &canonical_resp.usage,
+        Utc::now(),
+    );
+    record_usage(
+        state,
+        usage_ctx,
+        200,
+        canonical_resp.usage,
+        cost_usd,
+        None,
+        None,
+    )
+    .await;
+
+    let mut response = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(encoded))
+        .unwrap_or_else(|_| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": "failed to build response" })),
+            )
+                .into_response()
+        });
+    attach_telemetry_headers(
+        &mut response,
+        &candidate.provider_id,
+        &candidate.model_id,
+        req_id,
+        candidate.group_id.as_deref(),
+    );
+    CandidateOutcome::Done(response)
+}
+
+/// Decodes raw upstream non-streaming response bytes into [`CanonicalResponse`], restores
+/// redacted placeholders if redaction is active, and delegates to [`finalize_canonical_response`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn finalize_non_stream_body(
+    state: &GatewayState,
+    upstream_proto: WireProtocol,
+    decode_label: &str,
+    body_bytes: &[u8],
+    candidate: &RouteCandidate,
+    group_cfg: Option<&RoutingGroup>,
+    plan: &RoutePlan,
+    model_info: Option<&ModelInfo>,
+    redactor_engine: Option<&RedactionEngine>,
+    redaction_active: bool,
+    redaction_fp: &str,
+    usage_ctx: UsageContext<'_>,
+    session_fp: &str,
+) -> CandidateOutcome {
+    let mut canonical_resp = match decode_response(upstream_proto, body_bytes, &candidate.model_id) {
+        Ok(r) => r,
+        Err(err) => {
+            record_candidate_failure(
+                &state.router,
+                candidate,
+                Some(502),
+                None,
+                plan,
+                Utc::now(),
+            );
+            return CandidateOutcome::Retry(GatewayError::BadGateway(format!(
+                "failed to decode {decode_label}: {err}"
+            )));
+        }
+    };
+
+    if redaction_active {
+        if let Some(engine) = redactor_engine {
+            canonical_resp.walk_text_mut(|s| {
+                *s = engine.restore_text(redaction_fp, s);
+            });
+        }
+    }
+
+    finalize_canonical_response(
+        state,
+        candidate,
+        group_cfg,
+        plan,
+        model_info,
+        canonical_resp,
+        usage_ctx,
+        session_fp,
+    )
+    .await
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn try_http_candidate(
@@ -226,13 +453,7 @@ pub(crate) async fn try_http_candidate(
     // Extract & ingest rate-limit headers on every response (success or error).
     let now = Utc::now();
     let header_pairs = collect_headers(resp.headers());
-    let signals = parse_ratelimit_headers(&candidate.member_key, &header_pairs, now);
-    for signal in signals {
-        state.router.ingest_quota(signal.clone());
-        if let Err(err) = state.upsert_quota_async(signal).await {
-            tracing::warn!(error = %err, "failed to persist quota signal");
-        }
-    }
+    ingest_ratelimit_headers(state, &candidate.member_key, &header_pairs, now).await;
 
     let status = resp.status();
 
@@ -266,42 +487,10 @@ pub(crate) async fn try_http_candidate(
                 None => (None, None, None),
             };
 
-        if should_failover(Some(status_u16), &plan.failover_on_statuses) {
-            record_candidate_failure(
-                &state.router,
-                candidate,
-                Some(status_u16),
-                retry_after_secs,
-                plan,
-                Utc::now(),
-            );
-            let err = if status_u16 == 429 {
-                GatewayError::upstream(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    upstream_msg.unwrap_or_else(|| "upstream rate limited (HTTP 429)".to_string()),
-                    upstream_type,
-                    upstream_code,
-                )
-            } else {
-                GatewayError::upstream(
-                    StatusCode::BAD_GATEWAY,
-                    upstream_msg.unwrap_or_else(|| format!("upstream error (HTTP {status_u16})")),
-                    upstream_type,
-                    upstream_code,
-                )
-            };
-            return CandidateOutcome::Retry(err);
-        }
-
-        let mapped_status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
-        let err = GatewayError::upstream(
-            mapped_status,
-            upstream_msg.unwrap_or_else(|| format!("upstream returned HTTP {status_u16}")),
-            upstream_type,
-            upstream_code,
-        );
-        record_usage(
+        return handle_upstream_error_outcome(
             state,
+            candidate,
+            plan,
             UsageContext {
                 req_id,
                 ts: request_ts,
@@ -315,14 +504,16 @@ pub(crate) async fn try_http_candidate(
                 streamed: canonical_req.stream,
                 request_started,
             },
-            status_u16,
-            CanonicalUsage::default(),
-            0.0,
-            None,
-            Some("upstream_error"),
+            UpstreamErrorInfo {
+                status_code: Some(status_u16),
+                retry_after_secs,
+                message: upstream_msg,
+                error_type: upstream_type,
+                error_code: upstream_code,
+                error_kind: "upstream_error",
+            },
         )
         .await;
-        return CandidateOutcome::Fatal(err);
     }
 
     if !canonical_req.stream {
@@ -338,65 +529,18 @@ pub(crate) async fn try_http_candidate(
             }
         };
 
-        let mut canonical_resp = match decode_response(
+        return finalize_non_stream_body(
+            state,
             provider.protocol,
+            "upstream response",
             &body_bytes,
-            &candidate.model_id,
-        ) {
-            Ok(r) => r,
-            Err(err) => {
-                record_candidate_failure(
-                    &state.router,
-                    candidate,
-                    Some(502),
-                    None,
-                    plan,
-                    Utc::now(),
-                );
-                return CandidateOutcome::Retry(GatewayError::BadGateway(format!(
-                    "failed to decode upstream response: {err}"
-                )));
-            }
-        };
-
-        if redaction_active {
-            if let Some(engine) = redactor_engine.as_ref() {
-                canonical_resp.walk_text_mut(|s| {
-                    *s = engine.restore_text(redaction_fp, s);
-                });
-            }
-        }
-
-        // Encode downstream response BEFORE recording route success & usage so encode failures
-        // never emit premature/duplicate req_id rows on failover retry.
-        let encoded = match encode_response(in_proto, &canonical_resp) {
-            Ok(b) => b,
-            Err(err) => {
-                record_candidate_failure(
-                    &state.router,
-                    candidate,
-                    Some(502),
-                    None,
-                    plan,
-                    Utc::now(),
-                );
-                return CandidateOutcome::Retry(GatewayError::BadGateway(format!(
-                    "failed to encode downstream response: {err}"
-                )));
-            }
-        };
-
-        let cost_usd = estimate_usage_cost(model_info.as_ref(), &canonical_resp.usage);
-        record_route_success(
-            &state.router,
             candidate,
             group_cfg.as_ref(),
-            session_fp,
-            &canonical_resp.usage,
-            Utc::now(),
-        );
-        record_usage(
-            state,
+            plan,
+            model_info.as_ref(),
+            redactor_engine.as_deref(),
+            redaction_active,
+            redaction_fp,
             UsageContext {
                 req_id,
                 ts: request_ts,
@@ -410,33 +554,9 @@ pub(crate) async fn try_http_candidate(
                 streamed: false,
                 request_started,
             },
-            200,
-            canonical_resp.usage,
-            cost_usd,
-            None,
-            None,
+            session_fp,
         )
         .await;
-
-        let mut response = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(encoded))
-            .unwrap_or_else(|_| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "error": "failed to build response" })),
-                )
-                    .into_response()
-            });
-        attach_telemetry_headers(
-            &mut response,
-            &candidate.provider_id,
-            &candidate.model_id,
-            req_id,
-            candidate.group_id.as_deref(),
-        );
-        return CandidateOutcome::Done(response);
     }
 
     // Streaming SSE path.

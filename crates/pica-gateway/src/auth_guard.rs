@@ -186,7 +186,14 @@ fn parse_host_header(raw: &str) -> Option<(String, Option<u16>)> {
     }
     if let Some(rest) = trimmed.strip_prefix('[') {
         let (host, after) = rest.split_once(']')?;
-        let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        if host.is_empty() {
+            return None;
+        }
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':')?.parse::<u16>().ok()?)
+        };
         return Some((host.to_string(), port));
     }
     match trimmed.rsplit_once(':') {
@@ -505,5 +512,64 @@ pub fn principal_session_id(principal: &Option<AuthPrincipal>) -> String {
         Some(AuthPrincipal::ClientKey { id }) => format!("ck:{id}"),
         Some(AuthPrincipal::LocalAdmin) => "local-admin".to_string(),
         None => "anonymous".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_host_header_handles_valid_and_rejects_malformed_bracketed_ipv6() {
+        assert_eq!(parse_host_header("[::1]"), Some(("::1".to_string(), None)));
+        assert_eq!(
+            parse_host_header("[::1]:3426"),
+            Some(("::1".to_string(), Some(3426)))
+        );
+        assert_eq!(
+            parse_host_header("[fd00::1]:8080"),
+            Some(("fd00::1".to_string(), Some(8080)))
+        );
+
+        // Fail closed on malformed suffixes / invalid ports / missing brackets / empty host.
+        assert_eq!(parse_host_header("[fd00::1]:99999"), None);
+        assert_eq!(parse_host_header("[fd00::1]garbage"), None);
+        assert_eq!(parse_host_header("[fd00::1]:"), None);
+        assert_eq!(parse_host_header("[fd00::1]:abc"), None);
+        assert_eq!(parse_host_header("[fd00::1"), None);
+        assert_eq!(parse_host_header("[]"), None);
+        assert_eq!(parse_host_header("[] :80"), None);
+
+        // Verify is_origin_allowed rejects malformed bracketed IPv6 Host headers (cannot fall
+        // back to port 80 and match http://[fd00::1]).
+        let mut cfg = GatewayConfig::default();
+        cfg.host = "::".to_string();
+        cfg.port = 3426;
+        cfg.allow_lan_admin = true;
+        assert!(is_origin_allowed(
+            "http://[fd00::1]",
+            &cfg,
+            Some("[fd00::1]")
+        ));
+        assert!(is_origin_allowed(
+            "http://[fd00::1]:3426",
+            &cfg,
+            Some("[fd00::1]:3426")
+        ));
+        assert!(!is_origin_allowed(
+            "http://[fd00::1]",
+            &cfg,
+            Some("[fd00::1]:99999")
+        ));
+        assert!(!is_origin_allowed(
+            "http://[fd00::1]",
+            &cfg,
+            Some("[fd00::1]garbage")
+        ));
+        assert!(!is_origin_allowed(
+            "http://[::1]",
+            &cfg,
+            Some("[::1]:99999")
+        ));
     }
 }

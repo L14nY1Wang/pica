@@ -10,7 +10,14 @@ export const AUTH_FILE_NAME = 'opencode-auth.json';
  */
 export function sanitizePluginId(pluginId) {
   const id = String(pluginId || '').trim();
-  if (!id || id.includes('/') || id.includes('\\') || id.includes('..') || id.includes('\0')) {
+  if (
+    !id ||
+    id === '.' ||
+    id.includes('/') ||
+    id.includes('\\') ||
+    id.includes('..') ||
+    id.includes('\0')
+  ) {
     throw new Error(`Invalid plugin id: ${JSON.stringify(pluginId)}`);
   }
   return id;
@@ -65,11 +72,18 @@ export function scrubSecrets(text, knownSecrets = []) {
       out = out.split(secret).join('[REDACTED]');
     }
   }
-  // Bearer tokens & Authorization headers
+  // Bearer tokens, Authorization headers & API key headers
   out = out.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[REDACTED]');
-  out = out.replace(/(authorization\s*[:=]\s*["']?)[^\s"',;]+/gi, '$1[REDACTED]');
+  out = out.replace(
+    /(authorization["']?\s*[:=]\s*["']?(?:(?:Bearer|Basic|Token|ApiKey)\s+)?)[^\s"',;]+/gi,
+    '$1[REDACTED]'
+  );
+  out = out.replace(/(x-(?:goog-)?api-key["']?\s*[:=]\s*["']?)[^\s"',;]+/gi, '$1[REDACTED]');
   // Common provider/API secret token shapes
-  out = out.replace(/\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|AIza[0-9A-Za-z_-]{10,})\b/g, '[REDACTED]');
+  out = out.replace(
+    /\b(sk-[A-Za-z0-9_-]{8,}|(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}|AIza[0-9A-Za-z_-]{10,})\b/g,
+    '[REDACTED]'
+  );
   // Query-string credentials (?key=..., &api_key=..., &token=..., &access_token=...)
   out = out.replace(/([?&](?:key|api_key|apikey|token|access_token|secret|auth)=)[^&\s"'<>]+/gi, '$1[REDACTED]');
   return out;
@@ -126,7 +140,6 @@ export class AuthStore {
       fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
       fs.chmodSync(tmpPath, 0o600);
       fs.renameSync(tmpPath, this.authFile);
-      fs.chmodSync(this.authFile, 0o600);
     } catch (err) {
       try {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
@@ -141,6 +154,7 @@ export class AuthStore {
     const key = String(providerKey || '').trim();
     if (!key) return undefined;
     const all = this.#readAll();
+    if (!Object.hasOwn(all.providers, key)) return undefined;
     const record = all.providers[key];
     return record ? structuredClone(record) : undefined;
   }

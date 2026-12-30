@@ -2429,3 +2429,71 @@ fn router_engine_sticky_snapshot_survives_restart() {
     assert_eq!(plan2[0].member_key, chosen.member_key);
     assert!(engine2.recent_decisions(1)[0].sticky_hit);
 }
+
+#[test]
+fn sticky_import_snapshot_clamps_skewed_future_timestamps_and_marks_dirty() {
+    let now = base_time();
+    let max_ttl = Duration::seconds(pica_router::sticky::MAX_STICKY_TTL_SECS as i64);
+
+    let skewed = StickySnapshotEntry {
+        scope_id: "coding".to_string(),
+        session_fingerprint: "fp_skewed".to_string(),
+        member_key: "anthropic:claude-sonnet:key:a1".to_string(),
+        expires_at: now + Duration::days(365),
+        last_activity_at: now + Duration::hours(48),
+        provider_id: Some("anthropic".to_string()),
+        model_id: Some("claude-sonnet".to_string()),
+        cache_worth_tokens: Some(4096),
+    };
+    let normal = StickySnapshotEntry {
+        scope_id: "coding".to_string(),
+        session_fingerprint: "fp_normal".to_string(),
+        member_key: "openai:gpt-4o:key:oai".to_string(),
+        expires_at: now + Duration::minutes(15),
+        last_activity_at: now - Duration::minutes(2),
+        provider_id: Some("openai".to_string()),
+        model_id: Some("gpt-4o".to_string()),
+        cache_worth_tokens: Some(2048),
+    };
+
+    let mut cache = StickyCache::new();
+    cache.import_snapshot(vec![skewed, normal.clone()], now);
+    assert!(!cache.is_dirty());
+
+    let exported = cache.export_snapshot(now);
+    assert_eq!(exported.len(), 2);
+
+    let restored_normal = exported
+        .iter()
+        .find(|e| e.session_fingerprint == "fp_normal")
+        .expect("normal entry");
+    assert_eq!(restored_normal.expires_at, normal.expires_at);
+    assert_eq!(restored_normal.last_activity_at, normal.last_activity_at);
+
+    let restored_skewed = exported
+        .iter()
+        .find(|e| e.session_fingerprint == "fp_skewed")
+        .expect("skewed entry");
+    assert_eq!(
+        restored_skewed.expires_at,
+        now + max_ttl,
+        "expires_at must be clamped to now + MAX_STICKY_TTL_SECS"
+    );
+    assert_eq!(
+        restored_skewed.last_activity_at, now,
+        "future last_activity_at must be clamped to now"
+    );
+
+    // Verify StickyCache::mark_dirty and RouterEngine::mark_sticky_dirty restore dirty flag.
+    cache.mark_dirty();
+    assert!(cache.is_dirty());
+    cache.clear_dirty();
+    assert!(!cache.is_dirty());
+
+    let engine = RouterEngine::new();
+    assert!(!engine.is_sticky_dirty());
+    engine.mark_sticky_dirty();
+    assert!(engine.is_sticky_dirty());
+    engine.mark_sticky_clean();
+    assert!(!engine.is_sticky_dirty());
+}

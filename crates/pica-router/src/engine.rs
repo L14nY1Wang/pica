@@ -980,6 +980,10 @@ impl RouterEngine {
         lock_mutex(&self.sticky, "sticky").clear_dirty();
     }
 
+    pub fn mark_sticky_dirty(&self) {
+        lock_mutex(&self.sticky, "sticky").mark_dirty();
+    }
+
     /// Returns up to `limit` most recent routing decisions, newest first.
     pub fn recent_decisions(&self, limit: usize) -> Vec<RoutingDecisionRecord> {
         if limit == 0 {

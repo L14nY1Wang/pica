@@ -1,8 +1,10 @@
 import { useState } from 'preact/hooks';
 import type { QuotaWindowCard } from '../../lib/types';
 import {
+  type QuotaPaceSummary,
+  type QuotaPaceTone,
   clampPct,
-  computeWindowPaceRemainingPct,
+  classifyQuotaPace,
   formatQuotaAmount,
   formatQuotaPct,
   formatResetCountdown,
@@ -16,11 +18,28 @@ import styles from './quotas.module.css';
 const DEFAULT_VISIBLE_MEMBERS = 4;
 const DEFAULT_LABEL_SUFFIX = ' · 默认';
 
-function toneClass(tone: 'ok' | 'warn' | 'danger' | 'muted'): string {
+function toneClass(tone: 'ok' | 'warn' | 'danger'): string {
   if (tone === 'ok') return styles.toneOk;
   if (tone === 'warn') return styles.toneWarn;
-  if (tone === 'danger') return styles.toneDanger;
-  return styles.toneMuted;
+  return styles.toneDanger;
+}
+
+function pacePillClass(tone: QuotaPaceTone): string {
+  if (tone === 'tail') return `${styles.qcPacePill} ${styles.isTail}`;
+  if (tone === 'danger') return `${styles.qcPacePill} ${styles.isDanger}`;
+  if (tone === 'warn') return `${styles.qcPacePill} ${styles.isWarn}`;
+  return `${styles.qcPacePill} ${styles.isOk}`;
+}
+
+function formatPaceTooltip(w: QuotaWindowCard, pace: QuotaPaceSummary): string {
+  const elapsedRounded = Math.round(pace.elapsedPct);
+  if (pace.kind === 'tail') {
+    return `窗口已走过 ${elapsedRounded}%，接近重置`;
+  }
+  if (pace.kind === 'ahead') {
+    return `消耗超前线性进度 ${Math.round(pace.deltaPct)}%（已用 ${formatQuotaPct(w.used_pct)}% vs 已过时间 ${elapsedRounded}%）`;
+  }
+  return `消耗节奏稳健（已用 ${formatQuotaPct(w.used_pct)}% vs 已过时间 ${elapsedRounded}%）`;
 }
 
 function splitDefaultMemberLabel(raw: string): { name: string; isDefault: boolean } {
@@ -43,45 +62,6 @@ function resetsDifferSignificantly(
   const tb = Date.parse(b);
   if (!Number.isFinite(ta) || !Number.isFinite(tb)) return a !== b;
   return Math.abs(ta - tb) > 5 * 60 * 1000;
-}
-
-interface WindowPaceBadge {
-  text: string;
-  cls: string;
-  title: string;
-}
-
-function getWindowPaceBadge(
-  w: QuotaWindowCard,
-  remPct: number,
-  pace: { remainingPacePct: number; elapsedPct: number } | null
-): WindowPaceBadge | null {
-  if (!pace) return null;
-  const paceDelta = pace.remainingPacePct - remPct;
-  const elapsedRounded = Math.round(pace.elapsedPct);
-  if (pace.elapsedPct >= 95) {
-    return {
-      text: '末段释放',
-      cls: `${styles.qcPacePill} ${styles.isTail}`,
-      title: `窗口已走过 ${elapsedRounded}%，接近重置`,
-    };
-  }
-  if (paceDelta > 2) {
-    const deltaRounded = Math.round(paceDelta);
-    return {
-      text: `节奏超前 +${deltaRounded}%`,
-      cls:
-        paceDelta > 15
-          ? `${styles.qcPacePill} ${styles.isDanger}`
-          : `${styles.qcPacePill} ${styles.isWarn}`,
-      title: `消耗超前线性进度 ${deltaRounded}%（已用 ${formatQuotaPct(w.used_pct)}% vs 已过时间 ${elapsedRounded}%）`,
-    };
-  }
-  return {
-    text: '节拍稳健',
-    cls: `${styles.qcPacePill} ${styles.isOk}`,
-    title: `消耗节奏稳健（已用 ${formatQuotaPct(w.used_pct)}% vs 已过时间 ${elapsedRounded}%）`,
-  };
 }
 
 export interface QuotaWindowListProps {
@@ -229,12 +209,12 @@ export function QuotaWindowList({
               const tone = quotaRemainingTone(remPct);
               const tc = toneClass(tone);
               const amountText = formatQuotaAmount(w);
-              const pace = computeWindowPaceRemainingPct(
+              const pace = classifyQuotaPace(
+                remPct,
                 w.window_secs,
                 w.resets_at,
                 nowMs
               );
-              const paceBadge = getWindowPaceBadge(w, remPct, pace);
               const resetInfo = formatResetCountdown(w.resets_at, nowMs);
               const inlineApiPrice =
                 !w.aside && primaryCount > 1
@@ -256,9 +236,12 @@ export function QuotaWindowList({
                         {w.label || w.name}
                       </span>
                       {w.aside && <span class={styles.qcAsidePill}>附加</span>}
-                      {paceBadge && (
-                        <span class={paceBadge.cls} title={paceBadge.title}>
-                          {paceBadge.text}
+                      {pace && (
+                        <span
+                          class={pacePillClass(pace.tone)}
+                          title={formatPaceTooltip(w, pace)}
+                        >
+                          {pace.label}
                         </span>
                       )}
                     </div>

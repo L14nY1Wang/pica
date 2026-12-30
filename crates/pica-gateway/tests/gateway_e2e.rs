@@ -9128,10 +9128,12 @@ async fn plugin_http_fetch_passthrough_streaming_non_streaming_failover_and_reda
 
     let tmp = TempDir::new().expect("tempdir");
     let captured_req_path = tmp.path().join("captured_http_fetch.ndjson");
+    let pid_log_path = tmp.path().join("plugin_pids.log");
     let script_path = tmp.path().join("http-fetch-plugin.sh");
 
     let script = format!(
         r#"#!/bin/sh
+echo "$$" >> '{pid_log}'
 b64dec() {{
   base64 -d 2>/dev/null || base64 -D 2>/dev/null
 }}
@@ -9152,15 +9154,31 @@ while IFS= read -r line; do
       if [ -z "$ph" ]; then
         ph="NO_PLACEHOLDER"
       fi
-      case "$decoded" in
-        *trigger-429*)
-          err_json=$(printf '{{"error":{{"message":"Upstream rate limit for %s","type":"rate_limit_error","code":"rate_limit"}}}}' "$ph")
-          err_b64=$(printf '%s' "$err_json" | b64enc)
-          printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"head","status":429,"headers":{{"content-type":"application/json","retry-after":"30","anthropic-ratelimit-requests-remaining":"0","anthropic-ratelimit-requests-limit":"100"}}}}}}\n'
-          printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"body_chunk","data_base64":"%s"}}}}\n' "$err_b64"
-          printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"end"}}}}\n'
-          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "$id"
+      case "$line" in
+        *'"provider_id":"hf-prov"'*)
+          case "$decoded" in
+            *trigger-400*)
+              err_json='{{"error":{{"message":"Bad request on primary","type":"invalid_request_error"}}}}'
+              err_b64=$(printf '%s' "$err_json" | b64enc)
+              printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"head","status":400,"headers":{{"content-type":"application/json"}}}}}}\n'
+              printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"body_chunk","data_base64":"%s"}}}}\n' "$err_b64"
+              printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"end"}}}}\n'
+              printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "$id"
+              continue
+              ;;
+            *trigger-429*)
+              err_json=$(printf '{{"error":{{"message":"Upstream rate limit for %s","type":"rate_limit_error","code":"rate_limit"}}}}' "$ph")
+              err_b64=$(printf '%s' "$err_json" | b64enc)
+              printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"head","status":429,"headers":{{"content-type":"application/json","retry-after":"30","anthropic-ratelimit-requests-remaining":"0","anthropic-ratelimit-requests-limit":"100"}}}}}}\n'
+              printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"body_chunk","data_base64":"%s"}}}}\n' "$err_b64"
+              printf '{{"jsonrpc":"2.0","method":"http.chunk","params":{{"type":"end"}}}}\n'
+              printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "$id"
+              continue
+              ;;
+          esac
           ;;
+      esac
+      case "$decoded" in
         *"\"stream\":true"*)
           c1=$(printf 'event: message_start\ndata: {{"type":"message_start","message":{{"id":"msg_s1","type":"message","role":"assistant","model":"claude-sonnet-4-20250514","content":[],"usage":{{"input_tokens":15,"output_tokens":0}}}}}}\n\n' | b64enc)
           c2=$(printf 'event: content_block_start\ndata: {{"type":"content_block_start","index":0,"content_block":{{"type":"thinking","thinking":""}}}}\n\nevent: content_block_delta\ndata: {{"type":"content_block_delta","index":0,"delta":{{"type":"thinking_delta","thinking":"think %s"}}}}\n\nevent: content_block_stop\ndata: {{"type":"content_block_stop","index":0}}\n\n' "$ph" | b64enc)
@@ -9189,6 +9207,7 @@ while IFS= read -r line; do
 done
 "#,
         captured = captured_req_path.display(),
+        pid_log = pid_log_path.display(),
     );
     std::fs::write(&script_path, script).expect("write script");
     std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -9362,7 +9381,106 @@ done
         "https://custom-plugin.example.test/v1/messages"
     );
 
-    // 4. Non-2xx Head { status: 429 } -> bounded error snippet restored + protocol-native Anthropic error envelope.
+    // 4. POST /api/providers/hf-prov/test with model_id must drain stream to End and keep pooled worker alive.
+    let pids_before: Vec<String> = std::fs::read_to_string(&pid_log_path)
+        .expect("pid log")
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    let probe_res = env
+        .client
+        .post(env.url("/api/providers/hf-prov/test"))
+        .header(header::AUTHORIZATION, format!("Bearer {LOCAL_KEY}"))
+        .json(&json!({ "model_id": "claude-sonnet-4-20250514" }))
+        .send()
+        .await
+        .expect("test plugin provider");
+    assert_eq!(probe_res.status(), 200);
+    let probe_json: Value = probe_res.json().await.expect("probe json");
+    assert_eq!(probe_json["ok"], true, "probe_json={probe_json}");
+    assert_eq!(probe_json["status"], 200);
+
+    // 5. RoutingGroup failover (while hf-prov is healthy, before retry-after cooldown):
+    //    400 is Fatal (no fallback), 429 fails over from hf-prov -> hf-nonempty.
+    env.state
+        .mutate_config_async(|c| {
+            c.upsert_group(RoutingGroup {
+                id: "hf-group".to_string(),
+                name: "HF Group".to_string(),
+                strategy: RoutingStrategy::Order,
+                members: vec![
+                    GroupMember {
+                        provider_id: "hf-prov".to_string(),
+                        model_id: "claude-sonnet-4-20250514".to_string(),
+                        weight: 1,
+                        enabled: true,
+                        key_ref: None,
+                        target_group: None,
+                        max_rpm: None,
+                    },
+                    GroupMember {
+                        provider_id: "hf-nonempty".to_string(),
+                        model_id: "claude-sonnet-4-20250514".to_string(),
+                        weight: 1,
+                        enabled: true,
+                        key_ref: None,
+                        target_group: None,
+                        max_rpm: None,
+                    },
+                ],
+                sticky_ttl_secs: 0,
+                sticky_mode: StickyMode::Off,
+                max_retries: 2,
+                failover_on_statuses: vec![429, 500, 502, 503, 504],
+                quota_reserve_pct: 0.0,
+                ..RoutingGroup::default()
+            });
+            Ok(())
+        })
+        .await
+        .expect("add hf-group");
+
+    // 400 on primary must NOT fail over to hf-nonempty.
+    let fatal_res = env
+        .client
+        .post(env.url("/v1/messages"))
+        .header("x-api-key", LOCAL_KEY)
+        .json(&json!({
+            "model": "hf-group",
+            "max_tokens": 64,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "trigger-400" }]
+        }))
+        .send()
+        .await
+        .expect("400 fatal");
+    assert_eq!(fatal_res.status(), 400);
+
+    // 429 on primary MUST fail over to hf-nonempty (200 OK).
+    let failover_res = env
+        .client
+        .post(env.url("/v1/messages"))
+        .header("x-api-key", LOCAL_KEY)
+        .json(&json!({
+            "model": "hf-group",
+            "max_tokens": 64,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "trigger-429" }]
+        }))
+        .send()
+        .await
+        .expect("429 failover");
+    assert_eq!(failover_res.status(), 200);
+    assert_eq!(
+        failover_res
+            .headers()
+            .get("x-pica-provider")
+            .and_then(|v| v.to_str().ok()),
+        Some("hf-nonempty"),
+        "429 on primary http.fetch member must fail over to hf-nonempty"
+    );
+
+    // 6. Direct non-2xx Head { status: 429 } -> bounded error snippet restored + protocol-native Anthropic error envelope.
     let err_res = env
         .client
         .post(env.url("/v1/messages"))
@@ -9386,6 +9504,18 @@ done
             .unwrap_or("")
             .contains(prompt_secret),
         "err body: {err_body}"
+    );
+
+    // Confirm pooled worker was NOT killed/respawned during test_plugin_provider or failover!
+    let pids_after: Vec<String> = std::fs::read_to_string(&pid_log_path)
+        .expect("pid log after")
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        pids_before.len(),
+        pids_after.len(),
+        "pooled http.fetch worker must stay alive across test_plugin_provider and requests: before={pids_before:?} after={pids_after:?}"
     );
 }
 
@@ -9695,6 +9825,7 @@ async fn sticky_affinity_json_persistence_across_gateway_restart() {
 #[tokio::test]
 async fn config_export_and_import_redacted_and_validated() {
     let mut cfg = AppConfig::default();
+    cfg.gateway.default_proxy = Some("http://alice:SecretProxyPass@proxy.example:8080".to_string());
     let (raw_ck, ck) = {
         let auth = LocalAuthManager::from_key(LOCAL_KEY).expect("auth");
         auth.issue_client_key("export-client", None, None, None)
@@ -9720,7 +9851,7 @@ async fn config_export_and_import_redacted_and_validated() {
         .expect("ck export");
     assert_eq!(ck_res.status(), 403);
 
-    // 2. LocalAdmin /api/config/export returns version=1 and zero raw secrets.
+    // 2. LocalAdmin /api/config/export returns version=1 and zero raw secrets (including proxy creds).
     let exp_res = env
         .client
         .get(env.url("/api/config/export"))
@@ -9731,10 +9862,45 @@ async fn config_export_and_import_redacted_and_validated() {
     assert_eq!(exp_res.status(), 200);
     let exp_text = exp_res.text().await.expect("export text");
     assert!(!exp_text.contains("sk-secret-value-never-exported"));
+    assert!(!exp_text.contains("SecretProxyPass"));
     assert!(!exp_text.contains(LOCAL_KEY));
     let mut exported: Value = serde_json::from_str(&exp_text).expect("export json");
     assert_eq!(exported["version"], 1);
     assert_eq!(exported["config"]["providers"][0]["id"], "openai");
+    assert_eq!(
+        exported["config"]["gateway"]["default_proxy"],
+        "http://proxy.example:8080"
+    );
+
+    // 2b. Reject empty {}, unrelated package.json, missing-version wrapper, and proxy password on import.
+    for bogus in [
+        json!({}),
+        json!({ "name": "unrelated-pkg", "version": "1.0.0" }),
+        json!({ "config": {} }),
+        json!({ "version": 1, "config": {} }),
+    ] {
+        let res = env
+            .client
+            .post(env.url("/api/config/import"))
+            .header(header::AUTHORIZATION, &admin_auth)
+            .json(&bogus)
+            .send()
+            .await
+            .expect("bogus import");
+        assert_eq!(res.status(), 400, "bogus payload must be rejected: {bogus}");
+    }
+    let mut bad_proxy = exported.clone();
+    bad_proxy["config"]["gateway"]["default_proxy"] =
+        json!("http://bob:LeakedPass@proxy.example:8080");
+    let res = env
+        .client
+        .post(env.url("/api/config/import"))
+        .header(header::AUTHORIZATION, &admin_auth)
+        .json(&bad_proxy)
+        .send()
+        .await
+        .expect("bad proxy");
+    assert_eq!(res.status(), 400);
 
     // 3. Reject raw secret injection.
     let mut bad_secret = exported.clone();

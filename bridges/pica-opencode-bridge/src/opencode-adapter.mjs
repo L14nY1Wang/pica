@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url';
 
 import { extractSecretsFromAuth, maskSecret, scrubSecrets } from './auth-store.mjs';
 
-const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]+:/;
 
 /**
  * Validates that `rawPath` is an explicit local file path.
@@ -156,7 +156,7 @@ export class OpenCodeAuthAdapter {
       client: {
         auth: {
           set: async (input) => {
-            const targetProvider = input?.path?.id || this.authProvider || this.providerOverride;
+            const targetProvider = this.authProvider || this.providerOverride || input?.path?.id;
             if (targetProvider && input?.body) {
               this.authStore.setAuth(targetProvider, input.body);
             }
@@ -220,6 +220,10 @@ export class OpenCodeAuthAdapter {
     return this.authProvider;
   }
 
+  hasAuthMethods() {
+    return Array.isArray(this.authHook?.methods) && this.authHook.methods.length > 0;
+  }
+
   getAdvertisedProviders() {
     const set = new Set();
     if (this.providerOverride) set.add(this.providerOverride);
@@ -238,8 +242,12 @@ export class OpenCodeAuthAdapter {
   }
 
   scrub(text) {
-    const record = this.authStore.getAuth(this.authProvider);
-    return scrubSecrets(text, extractSecretsFromAuth(record));
+    try {
+      const record = this.authStore.getAuth(this.authProvider);
+      return scrubSecrets(text, extractSecretsFromAuth(record));
+    } catch {
+      return scrubSecrets(text);
+    }
   }
 
   #formatMethodsSummary() {
@@ -279,10 +287,17 @@ export class OpenCodeAuthAdapter {
     if (record.type === 'oauth' || typeof record.access === 'string' || typeof record.refresh === 'string') {
       const hasToken = Boolean(record.access || record.refresh);
       const maskedAccess = record.access ? maskSecret(record.access) : '';
-      const expiresIso =
-        typeof record.expires === 'number' && Number.isFinite(record.expires)
-          ? new Date(record.expires).toISOString()
-          : '';
+      let expiresIso = '';
+      if (
+        typeof record.expires === 'number' &&
+        Number.isFinite(record.expires) &&
+        record.expires > 0
+      ) {
+        const d = new Date(record.expires);
+        if (!Number.isNaN(d.getTime())) {
+          expiresIso = d.toISOString();
+        }
+      }
       const label = record.accountId
         ? `${this.authProvider}:${String(record.accountId)}`
         : maskedAccess
@@ -370,9 +385,10 @@ export class OpenCodeAuthAdapter {
       const code = typeof params?.code === 'string' ? params.code.trim() : '';
       const startOnly = params?.start_only === true;
 
+      const pending = this.pendingOAuth.get(methodIndex);
       let authRes;
-      if (code && this.pendingOAuth.has(methodIndex)) {
-        authRes = this.pendingOAuth.get(methodIndex);
+      if (!startOnly && pending && (Boolean(code) || pending.method === 'auto')) {
+        authRes = pending;
       } else {
         authRes = await method.authorize(inputs);
       }
@@ -438,7 +454,9 @@ export class OpenCodeAuthAdapter {
         updated_at: new Date().toISOString(),
       });
     } else {
+      const { type: _t, ...extra } = cbRes;
       await this.setAuth({
+        ...extra,
         type: 'oauth',
         refresh: cbRes.refresh ?? '',
         access: cbRes.access ?? '',

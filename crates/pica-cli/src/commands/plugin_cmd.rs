@@ -261,7 +261,17 @@ async fn try_login_via_daemon(
     }
     let resp = match req.send().await {
         Ok(r) => r,
-        Err(_) => return Ok(None),
+        Err(err) if err.is_connect() => return Ok(None),
+        Err(err) if err.is_timeout() => {
+            bail!(
+                "plugin '{id}' login via local daemon timed out (avoiding duplicate local login): {err}"
+            );
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("plugin '{id}' login request to local daemon failed after connecting")
+            });
+        }
     };
     let status = resp.status();
     if status.is_success() {

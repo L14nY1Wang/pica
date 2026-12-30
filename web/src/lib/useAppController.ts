@@ -127,33 +127,39 @@ export function useAppController() {
   }, []);
 
   const loadAuxCounts = useCallback((signal?: AbortSignal) => {
-    api
-      .plugins(signal)
-      .then((list) => {
-        if (signal?.aborted) return;
-        setNavCounts((prev) => ({ ...prev, plugins: list.length }));
-      })
-      .catch(() => {
-        // ignore plugin count fetch failures
-      });
-    api
-      .clientKeys(signal)
-      .then((list) => {
-        if (signal?.aborted) return;
-        setNavCounts((prev) => ({ ...prev, gateway: list.length }));
-      })
-      .catch(() => {
-        // ignore client key count fetch failures
-      });
-    api
-      .quotaCards(signal)
-      .then((res) => {
-        if (signal?.aborted) return;
-        setNavCounts((prev) => ({ ...prev, quotas: res.cards.length }));
-      })
-      .catch(() => {
-        // ignore quota card count fetch failures
-      });
+    if (activeTabRef.current !== 'plugins') {
+      api
+        .plugins(signal)
+        .then((list) => {
+          if (signal?.aborted) return;
+          setNavCounts((prev) => ({ ...prev, plugins: list.length }));
+        })
+        .catch(() => {
+          // ignore plugin count fetch failures
+        });
+    }
+    if (activeTabRef.current !== 'gateway') {
+      api
+        .clientKeys(signal)
+        .then((list) => {
+          if (signal?.aborted) return;
+          setNavCounts((prev) => ({ ...prev, gateway: list.length }));
+        })
+        .catch(() => {
+          // ignore client key count fetch failures
+        });
+    }
+    if (activeTabRef.current !== 'quotas') {
+      api
+        .quotaCards(signal)
+        .then((res) => {
+          if (signal?.aborted) return;
+          setNavCounts((prev) => ({ ...prev, quotas: res.cards.length }));
+        })
+        .catch(() => {
+          // ignore quota card count fetch failures
+        });
+    }
   }, []);
 
   useEffect(() => {

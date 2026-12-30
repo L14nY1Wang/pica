@@ -13,10 +13,10 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::quota_cards::{
-    clamp_pct, duration_after, format_plan_name, infer_window_secs, infer_window_secs_with_reset,
-    key_account_label, name_and_label_from_secs, parse_timestamp_value,
-    resolve_provider_enabled_keys, round2, send_json_request, value_as_f64, value_as_u64,
-    window_label, QuotaCard, QuotaWindowCard, MAX_PLAN_KEYS, MULTI_KEY_POOL_LABEL,
+    clamp_pct, duration_after, earliest_reset, format_plan_name, infer_window_secs,
+    infer_window_secs_with_reset, key_account_label, name_and_label_from_secs,
+    parse_timestamp_value, resolve_provider_enabled_keys, round2, send_json_request, value_as_f64,
+    value_as_u64, window_label, QuotaCard, QuotaWindowCard, MAX_PLAN_KEYS, MULTI_KEY_POOL_LABEL,
 };
 use crate::state::GatewayState;
 
@@ -403,23 +403,7 @@ fn aggregate_multi_key_plan_cards(
                 (None, None, avg_rem, round2(100.0 - avg_rem))
             };
 
-        let mut earliest_future: Option<DateTime<Utc>> = None;
-        let mut earliest_any: Option<DateTime<Utc>> = None;
-        for m in members {
-            if let Some(r) = m.resets_at {
-                earliest_any = Some(match earliest_any {
-                    Some(prev) => prev.min(r),
-                    None => r,
-                });
-                if r > now {
-                    earliest_future = Some(match earliest_future {
-                        Some(prev) => prev.min(r),
-                        None => r,
-                    });
-                }
-            }
-        }
-        let resets_at = earliest_future.or(earliest_any);
+        let resets_at = earliest_reset(members.iter().map(|m| m.resets_at), now);
         let window_secs = members
             .iter()
             .find_map(|m| m.window_secs)
@@ -514,6 +498,7 @@ pub(super) async fn sync_plan_card_to_router(
         return;
     }
 
+    let mut batch = Vec::new();
     for model in provider.models.iter().filter(|m| m.enabled) {
         let member_key = format_member_key(&provider.id, &model.id, Some(key_ref));
         for w in &primary_windows {
@@ -526,8 +511,12 @@ pub(super) async fn sync_plan_card_to_router(
                 updated_at: now,
             };
             state.router.ingest_quota(sig.clone());
-            let _ = state.upsert_quota_async(sig).await;
+            batch.push(sig);
         }
+    }
+    if !batch.is_empty() {
+        let db = std::sync::Arc::clone(&state.db);
+        let _ = tokio::task::spawn_blocking(move || db.upsert_quotas_batch(&batch)).await;
     }
 }
 

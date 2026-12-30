@@ -1,5 +1,5 @@
 import type { ComponentChildren } from 'preact';
-import { useEffect, useMemo, useRef } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type {
   AgentStatus,
   MemberHealthSnapshot,
@@ -37,9 +37,9 @@ import {
 } from './routingGraph';
 import styles from './routing.module.css';
 
-function KpiCell({ label, value, sub }: { label: string; value: string; sub: string }) {
+function KpiCell({ label, value, sub, title }: { label: string; value: string; sub: string; title?: string }) {
   return (
-    <div class={styles.topoDiagKpiCell}>
+    <div class={styles.topoDiagKpiCell} title={title}>
       <span class={styles.topoDiagKpiLabel}>{label}</span>
       <span class={`${styles.topoDiagKpiValue} mono`}>{value}</span>
       <span class={styles.topoDiagKpiSub}>{sub}</span>
@@ -113,7 +113,7 @@ function ProviderDiagBody({ diag, groups, providers }: { diag: ProviderNodeDiagn
                 <div key={k.key_ref} class={styles.topoDiagRow}>
                   <div class={styles.topoDiagRowMain}>
                     <span class={`status-dot ${tone}`} />
-                    <span class="mono">{k.label || k.key_ref}</span>
+                    <span class="mono privacy-sensitive">{k.label || k.key_ref}</span>
                     {!k.has_secret && <span class="badge badge-danger">未配置密钥</span>}
                   </div>
                   <div class={`${styles.topoDiagRowMeta} mono`}>
@@ -202,7 +202,12 @@ function SourceDiagBody({ diag, groups, providers, onClose, onEditGroup }: {
   return (
     <>
       <div class={styles.topoDiagKpiGrid}>
-        <KpiCell label="24h 请求" value={String(ts.recentHits)} sub={`10m 活跃 ${ts.liveHits}`} />
+        <KpiCell
+          label="24h 样本请求"
+          value={String(ts.recentHits)}
+          sub={`近 50 条 · 10m 活跃 ${ts.liveHits}`}
+          title="基于最近 50 条网关请求中 24 小时内的样本统计"
+        />
         <KpiCell label="异常次数" value={String(ts.errorHits)} sub="HTTP ≥ 400" />
         <KpiCell label="Token / 费用" value={formatTokens(ts.totalTokens)} sub={formatUsd(ts.totalCostUsd)} />
         <KpiCell label="平均延迟" value={ts.avgLatencyMs > 0 ? `${ts.avgLatencyMs}ms` : '—'} sub="网关往返" />
@@ -210,12 +215,12 @@ function SourceDiagBody({ diag, groups, providers, onClose, onEditGroup }: {
 
       <DiagSection title="接线与目标路由">
         <div class={styles.topoDiagMetaBox}>
-          <div class={styles.topoDiagKV}>
+          <div class={styles.topoDiagKv}>
             <span class="muted-text">当前目标</span>
             <span class="mono">{diag.targetSummary}</span>
           </div>
           {diag.targetGroups.length > 0 && (
-            <div class={styles.topoDiagKV}>
+            <div class={styles.topoDiagKv}>
               <span class="muted-text">关联路由组</span>
               <div class="row-wrap" style={{ gap: '6px' }}>
                 {diag.targetGroups.map((g) => (
@@ -227,10 +232,10 @@ function SourceDiagBody({ diag, groups, providers, onClose, onEditGroup }: {
             </div>
           )}
           {diag.agent?.wired_gateway_url && (
-            <div class={styles.topoDiagKV}><span class="muted-text">网关地址</span><span class="mono">{diag.agent.wired_gateway_url}</span></div>
+            <div class={styles.topoDiagKv}><span class="muted-text">网关地址</span><span class="mono">{diag.agent.wired_gateway_url}</span></div>
           )}
           {diag.agent?.config_paths && diag.agent.config_paths.length > 0 && (
-            <div class={styles.topoDiagKV}><span class="muted-text">配置文件</span><span class="mono">{diag.agent.config_paths.map(shortenHomePath).join(', ')}</span></div>
+            <div class={styles.topoDiagKv}><span class="muted-text">配置文件</span><span class="mono privacy-sensitive">{diag.agent.config_paths.map(shortenHomePath).join(', ')}</span></div>
           )}
         </div>
       </DiagSection>
@@ -259,12 +264,13 @@ export interface TopologyNodeDrawerProps {
   graph: RoutingGraphData;
   groups: RoutingGroup[];
   providers: ProviderWithStatus[];
+  providersLoadedAtMs: number;
   agents: AgentStatus[];
   healthList: MemberHealthSnapshot[];
   quotas: QuotaSignal[];
   decisions: RoutingDecisionRecord[];
   usageRecent: UsageRecord[];
-  nowMs: number;
+  baseNowMs: number;
   onClose: () => void;
   onEditGroup: (g: RoutingGroup) => void;
 }
@@ -274,18 +280,28 @@ export function TopologyNodeDrawer({
   graph,
   groups,
   providers,
+  providersLoadedAtMs,
   agents,
   healthList,
   quotas,
   decisions,
   usageRecent,
-  nowMs,
+  baseNowMs,
   onClose,
   onEditGroup,
 }: TopologyNodeDrawerProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const [drawerNowMs, setDrawerNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    setDrawerNowMs(Date.now());
+    const id = window.setInterval(() => setDrawerNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const nowMs = Math.max(baseNowMs, drawerNowMs);
 
   useEffect(() => {
     const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -312,8 +328,19 @@ export function TopologyNodeDrawer({
   const providerDiag = useMemo(() => {
     if (selectedNode.kind !== 'provider') return null;
     const node = graph.providers.find((p) => p.id === selectedNode.providerId);
-    return node ? buildProviderDiagnostics({ node, providers, groups, healthList, quotas, decisions, nowMs }) : null;
-  }, [selectedNode, graph.providers, providers, groups, healthList, quotas, decisions, nowMs]);
+    return node
+      ? buildProviderDiagnostics({
+          node,
+          providers,
+          groups,
+          healthList,
+          quotas,
+          decisions,
+          nowMs,
+          providersLoadedAtMs,
+        })
+      : null;
+  }, [selectedNode, graph.providers, providers, providersLoadedAtMs, groups, healthList, quotas, decisions, nowMs]);
 
   const sourceDiag = useMemo(() => {
     if (selectedNode.kind !== 'source') return null;
